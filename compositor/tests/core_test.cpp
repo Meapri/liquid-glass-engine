@@ -1,4 +1,5 @@
 #include "../core.hpp"
+#include "../reveal.hpp"
 #include "check.hpp"
 
 #include <cmath>
@@ -526,6 +527,23 @@ void rims() {
     CHECK(area * 100 < paint.area() * 8); // a settings card: under 8 %
 }
 
+// Windows out of the lock screen: they only ever grow, never beyond their size, and end exactly there.
+void windowReveal() {
+    using namespace reveal;
+    for (const double out : {0.0, 0.5, 1.0, 1.7}) {
+        const auto first = pose(0, out), last = pose(total, out);
+        CHECK(first.scale == smallest && first.alpha == 0 && first.blur == 0);
+        CHECK(last.scale == 1 && last.alpha == 1 && last.blur == 1);
+        auto before = first;
+        for (double t = 0; t <= total; t += 0.001) {
+            const auto now = pose(t, out);
+            CHECK(now.scale >= before.scale && now.alpha >= before.alpha && now.blur >= before.blur && now.scale <= 1 && now.alpha <= 1);
+            before = now;
+        }
+    }
+    CHECK(pose(wait + 0.02, 1).alpha > pose(wait + 0.02, 0).alpha); // what lies further out is seen first
+}
+
 void blocks() {
     const auto palette = defaultPalette();
     auto l = makeLens(card(1, 100, 100, 300, 200, 22), Profile::balancedOptical, 0, {}, 1);
@@ -717,6 +735,7 @@ int main() {
     palettes();
     shadows();
     rims();
+    windowReveal();
     blocks();
     adaptiveTone();
     toneFades();

@@ -221,7 +221,7 @@ void pointerOrbit(GlesPipeline& gl) {
     };
     const char* names[]{"TL", "TR", "BR", "BL"};
     for (int k = 0; k < 4; ++k) {
-        const double px = k == 0 || k == 3 ? 0 : W, py = k < 2 ? 0 : H;
+        const double px = k == 0 || k == 3 ? 112 : W - 112, py = k < 2 ? 92 : H - 92; // 8 px off the card's box
         const auto light = pointerLight(px, py, 320, 200, 400, 200, restingLight);
         const auto out = lit(light);
         const double at0 = corner(out, k), across = corner(out, (k + 2) % 4), beside = std::max(corner(out, (k + 1) % 4), corner(out, (k + 3) % 4));
@@ -261,10 +261,10 @@ void bevelCatchlight(GlesPipeline& gl) {
     const auto night = pair(Style::lightInk, 0, {-q, -q}, 1.5F);
     const double toward = arc(night, -1, -1), across = arc(night, 1, 1), beside = std::max(arc(night, 1, -1), arc(night, -1, 1));
     std::printf("  catchlight, dark: %.2f toward the pointer, %.2f across, %.2f beside\n", toward, across, beside);
-    CHECK(toward > 0.76 && toward < 0.92 && across < 0.12 && beside > 0.05 && beside < 0.22);
+    CHECK(toward > 0.68 && toward < 0.92 && across < 0.12 && beside > 0.05 && beside < 0.22);
     std::vector<double> tops;
     // A long bar lights up before the pointer only, over it and above it, and follows.
-    for (const auto& [name, px, py] : {std::tuple{"over", 200, 175}, {"over", 440, 175}, {"above", 200, 90}, {"far above", 200, -900}}) {
+    for (const auto& [name, px, py] : {std::tuple{"over", 200, 175}, {"over", 440, 175}, {"above", 200, 130}, {"far above", 200, 60}, {"far away", 200, -900}}) {
         const auto bar = island(Style::lightInk, Profile::balancedOptical, 4, 20, 1, {20, 160, 620, 202});
         const auto flat = [](int, int) { return Pixel{0, 0, 0, 255}; };
         gl.view = {1, pointerLight(px, py, 320, 181, 600, 42, {}), 1};
@@ -291,6 +291,10 @@ void bevelCatchlight(GlesPipeline& gl) {
             lit += white(p, x, 160) > 0.5 * top;
         tops.push_back(top);
         std::printf("  bar, pointer %s x=%d: brightest %.2f at x=%d, %d of 600 px at half, ends %.2f and %.2f\n", name, px, top, brightest, lit, white(p, 45, 160), white(p, 594, 160));
+        if (py < 0) { // nothing is left of a light that far away
+            CHECK(top < 0.005);
+            continue;
+        }
         CHECK(std::abs(brightest - px) < 8 && lit > 40 && lit < 260 && step < 0.03);
         CHECK(white(p, px < 320 ? 594 : 45, 160) < 0.15);
         // It leaves the bar right across, dimmer, and nowhere else.
@@ -304,7 +308,7 @@ void bevelCatchlight(GlesPipeline& gl) {
         CHECK(std::abs(leaves - px) < 8 && under > 0.3 * top && under < 0.75 * top && white(p, 640 - px, 201) < 0.15);
     }
     // The nearer the pointer, the brighter.
-    CHECK(tops[0] > 0.85 && tops[2] < tops[0] - 0.1 && tops[3] < tops[2] - 0.1 && tops[3] > 0.4);
+    CHECK(tops[0] > 0.85 && tops[2] < tops[0] - 0.1 && tops[2] > 0.6 && tops[3] < tops[2] - 0.3);
     // Across the left edge, lit from the left: the width at half height, and the end of the sheen.
     for (const float scale : {1.0F, 1.5F}) {
         const auto side = pair(Style::lightInk, 0, {-1, 0}, scale);
@@ -332,7 +336,7 @@ void bevelCatchlight(GlesPipeline& gl) {
     CHECK(std::abs(level(cardPx.x1) - level(cardPx.x0 - 1)) < 40); // UiUi's contour holds all round
     // There the light is tinted, pale, clockwise from blue to pink, and only near the pointer.
     // On light ink glass it stays white.
-    for (const auto& [name, style, py] : {std::tuple{"over", Style::darkInk, 175}, {"above", Style::darkInk, 110}, {"far above", Style::darkInk, -900}, {"over, dark", Style::lightInk, 175}}) {
+    for (const auto& [name, style, py] : {std::tuple{"over", Style::darkInk, 175}, {"above", Style::darkInk, 140}, {"far above", Style::darkInk, -900}, {"over, dark", Style::lightInk, 175}}) {
         const auto bar = island(style, Profile::balancedOptical, 4, 20, 1, {20, 160, 620, 202});
         const unsigned char paper = style == Style::darkInk ? 255 : 0;
         gl.view = {1, pointerLight(320, py, 320, 181, 600, 42, {}), 1};
@@ -1022,7 +1026,12 @@ void rimContinuity(GlesPipeline& gl) {
             for (const auto& [px, py] : {std::pair{40.0, -16.0}, {-12.0, -12.0}, {-16.0, std::min(40.0, s.h / 2)}, {18.0, 14.0}, {-30.0, -200.0}, {s.w + 9, s.h - 10}, {s.w / 2, s.h / 2}}) {
                 const auto at = lit(px, py);
                 const auto [low, high] = std::ranges::minmax(at);
-                range = std::min(range, high - low);
+                const double out = std::hypot(px - std::clamp(px, 0.0, double{s.w}), py - std::clamp(py, 0.0, double{s.h}));
+                const double off = out > 0 ? out : std::min({px, py, s.w - px, s.h - py});
+                if (off < 40)
+                    range = std::min(range, high - low);
+                else if (dark && off > 60) // too far away to light anything
+                    CHECK(high - low < 5);
                 for (std::size_t k = 0; k < n; ++k) {
                     steepest = std::max(steepest, std::abs(at[(k + 18) % n] - at[k])); // over 6 points
                     double before = 0, after = 0; // a notch: brighter on both sides of it

@@ -2,13 +2,15 @@
 //
 // Zero idle: no polling, and no frame of our own. The only frames this file
 // asks for follow an applied card list, a palette, a revocation, a pointer that
-// really turned the light on a visible card, or glass on its way between light
-// and dark. The only wait for the GPU is in prepare, before a panel's first
+// really turned the light on a visible card, glass on its way between light and
+// dark, or the half second in which open windows come out of the lock screen.
+// The only wait for the GPU is in prepare, before a panel's first
 // frame. One timer exists. It is armed only while a measured backdrop is on
 // its way from the GPU or a new tone waits to be confirmed.
 #include "gl.hpp"
 #include "lua_config.hpp"
 #include "protocol_shim.h"
+#include "reveal.hpp"
 
 // The host's inline globals (g_pHyprRenderer, ...) must resolve to its own
 // objects. Under -fvisibility=hidden they would become private null copies.
@@ -18,15 +20,21 @@
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
 #include <hyprland/src/desktop/view/Popup.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowEffectsController.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
+#include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/protocols/LayerShell.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/gl/GLFramebuffer.hpp>
+#include <hyprland/src/render/pass/RectPassElement.hpp>
 #include <hyprland/src/render/pass/SurfacePassElement.hpp>
+#include <hyprland/src/render/transformer/TransformerList.hpp>
 #pragma GCC visibility pop
 
 #include <dlfcn.h>
@@ -188,6 +196,50 @@ struct Plane {
     bool fading{};   // drawn between light and dark, or short of where it is going
 };
 
+// Draws one window with its border, shadow and corners as a single picture,
+// smaller and nearer to the middle of the screen. The window itself keeps its
+// place and size: Hyprland would crop a smaller one, not shrink it, and its
+// application hears nothing of this.
+class Growing final : public Render::IWindowTransformer {
+  public:
+    double scale{reveal::smallest};
+    Vector2D towards; // from its center to the middle of the screen
+    bool done{};
+
+    // Boxes come relative to a monitor or to the layout, so only their own center counts.
+    [[nodiscard]] CBox apply(const CBox& b) const {
+        const Vector2D center = b.middle() + towards * (1.0 - scale), size = b.size() * scale;
+        return {center - size / 2.0, size};
+    }
+    bool active() const override { return !done; }
+    CBox transformedExtents(const CBox& current) const override { return apply(current); }
+    Render::SWindowTransformBuffer transform(Render::CRenderContext&, const Render::SWindowTransformBuffer&,
+                                             const Render::SWindowTransformContext&) override;
+};
+
+// One monitor on its way out of the lock. Its windows fade as one picture, never
+// one by one: a window that is half there would show the window behind it.
+struct Reveal {
+    struct Backdrop {
+        SP<Render::IFramebuffer> picture; // the screen before its first window, for the time of one frame
+        double over{};                    // how much of it still lies over the windows
+    };
+    PHLMONITORREF monitor;
+    PHLLSREF curtain;              // os-lock's picture above everything, if it left one
+    CHyprSignalListener lifting;   // until its first commit after the lock, which begins to clear it
+    bool lifted{};
+    bool rehearsed{};
+    std::optional<Time::steady_tp> began;
+    std::vector<PHLWINDOWREF> windows;
+    double out{}; // how far the outermost of them reaches
+    reveal::Pose pose{reveal::pose(0.0, 0.0)};
+    bool stacking{}; // Hyprland is queueing this monitor's windows
+    std::shared_ptr<Backdrop> backdrop;
+    // The first frame is still behind the curtain. All of it is drawn, so that its buffers are there when it counts.
+    [[nodiscard]] bool drawn() const { return pose.alpha > 0.0 || !rehearsed; }
+};
+constexpr char curtainName[] = "os-lock-curtain";
+
 struct Counts {
     u64 frames{}, framesRequested{}, hits{}, misses{}, unknownDamage{}, ownDamage{}, frameMarkers{}, plainCommits{},
         coverageFailures{}, fillFailures{}, lightEvents{}, lightTurns{}, blurSuppressed{}, replays{}, prepared{}, activated{}, rejected{}, revoked{},
@@ -208,6 +260,7 @@ class Host {
     std::vector<CHyprSignalListener> listeners;
     CHyprSignalListener pointer;     // connected while a card is active
     std::optional<Vector2D> cursor;  // global, since it first moved over glass
+    std::vector<std::unique_ptr<Reveal>> reveals; // empty but for the moment after an unlock
     Counts counts;
     bool enabled{}, strict{}, attribution{true}, adaptive{true};
     SP<CEventLoopTimer> timer; // made with the first readback
@@ -295,6 +348,15 @@ class Host {
     std::shared_ptr<Plane> plane(Binding&, CSurfacePassElement&, bool live);
     void draw(Render::CRenderContext&, Plane&);
 
+    // windows after an unlock
+    void unlocked();
+    Reveal* revealOn(const PHLMONITOR&) const;
+    void advance(Reveal&, const PHLMONITOR&);
+    void settle(Reveal&);
+    void settleAll();
+    void stack(const Event::SRenderStageEvent&);
+    bool seen(IPassElement&) const;
+
     // control
     Result configure(const OptionsV1&);
     Result setPalette(Palette&&);
@@ -327,6 +389,68 @@ class Underlay final : public IPassElement {
     std::shared_ptr<Plane> plane_;
 };
 
+// Stands below and above all windows of a monitor. Below, it keeps the screen as
+// it is. Above, it lays that over the windows, which are drawn as they will stay:
+// together a cross-fade from the bare screen to the finished one, in which
+// nothing shines through that will not do so in the end.
+class Fade final : public IPassElement {
+  public:
+    Fade(std::shared_ptr<Reveal::Backdrop> backdrop, bool above) : backdrop_(std::move(backdrop)), above_(above) {}
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+        above_ ? lay(ctx) : keep(ctx);
+        return {};
+    }
+    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
+    const char* passName() override { return "LumenGlassFade"; }
+    ePassElementType type() override { return EK_CUSTOM; }
+    bool undiscardable(Render::CRenderContext&) override { return true; }
+    bool disableSimplification(Render::CRenderContext&) override { return true; } // what a window covers is needed too
+
+  private:
+    std::shared_ptr<Reveal::Backdrop> backdrop_;
+    bool above_;
+
+    void keep(Render::CRenderContext& ctx) const {
+        const auto from = ctx.m_data.currentFB;
+        if (!from || !from->getTexture() || ctx.m_data.damage.empty())
+            return;
+        const auto picture = g_pHyprRenderer->getWorkBuffer(ctx);
+        if (!picture)
+            return; // then the windows are simply there
+        const bool blended = g_pHyprOpenGL->blendEnabled();
+        {
+            Render::GL::CFramebufferBindingGuard bindings{g_pHyprRenderer->glBackend()};
+            const auto state = ctx.saveDrawState();
+            g_pHyprRenderer->bindFB(ctx, picture);
+            ctx.m_data.renderModif = {};
+            ctx.m_data.clipBox = {};
+            ctx.m_data.useNearestNeighbor = true;
+            g_pHyprOpenGL->blend(false);
+            g_pHyprOpenGL->renderOffToMain(ctx, from);
+        }
+        g_pHyprOpenGL->blend(blended);
+        backdrop_->picture = picture;
+    }
+
+    void lay(Render::CRenderContext& ctx) const {
+        const auto picture = std::exchange(backdrop_->picture, nullptr);
+        if (!picture || ctx.m_data.damage.empty())
+            return;
+        const auto state = ctx.saveDrawState();
+        ctx.m_data.renderModif = {};
+        ctx.m_data.clipBox = {};
+        ctx.m_data.useNearestNeighbor = true;
+        ctx.m_data.currentWindow.reset();
+        ctx.m_data.surface.reset();
+        Render::GL::CHyprOpenGLImpl::STextureRenderData how;
+        how.damage = &ctx.m_data.damage;
+        how.a = static_cast<float>(backdrop_->over);
+        how.allowDim = false;
+        g_pHyprOpenGL->renderTexture(ctx, picture->getTexture(), CBox{{}, ctx.m_data.pMonitor->m_transformedSize}, how);
+    }
+};
+
 // ---- hooks ---------------------------------------------------------------
 
 namespace hooks {
@@ -352,6 +476,9 @@ u64 selfTest = 0;
 void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
     const auto original = add.original<AddFn>();
     ++selfTest;
+    if (host && !host->reveals.empty() && element && pass == &g_pHyprRenderer->context().m_pass)
+        if (!host->seen(*element))
+            return;
     if (!host || !host->journaling() || !element) {
         original(pass, std::move(element));
         return;
@@ -1060,7 +1187,9 @@ bool isFurnished(const PHLMONITOR& m) {
 
 void Host::stage(const Event::SRenderStageEvent& event) {
     switch (event.stage) {
-        case RENDER_PRE:
+        case RENDER_PRE: {
+            if (auto* const reveal = revealOn(event.monitor))
+                advance(*reveal, event.monitor); // its damage belongs to this frame
             frame.open = false;
             if (!strict && journaling() && event.monitor) {
                 auto& o = output(event.monitor);
@@ -1071,11 +1200,14 @@ void Host::stage(const Event::SRenderStageEvent& event) {
                     o.snapshots.pop_back();
             }
             break;
+        }
         case RENDER_BEGIN:
             frame.open = false;
             if (journaling() && event.monitor && event.context)
                 begin(event.context->get(), event.monitor);
             break;
+        case RENDER_PRE_WINDOWS: // once more for every special workspace
+        case RENDER_POST_WINDOWS: stack(event); break;
         case RENDER_LAST_MOMENT:
             if (frame.open && event.context)
                 lastMoment(event.context->get());
@@ -1094,6 +1226,13 @@ void Host::stage(const Event::SRenderStageEvent& event) {
                         damageCards(*it->second);
             frame.items.clear();
             frame.planes.clear();
+            if (auto* const reveal = revealOn(event.monitor)) {
+                reveal->rehearsed = true;
+                if (reveal->began) {
+                    ++counts.framesRequested;
+                    event.monitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_ANIMATION);
+                }
+            }
             break;
         default: break;
     }
@@ -1386,6 +1525,151 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
     }
 }
 
+// ---- windows after an unlock ---------------------------------------------
+
+Growing* growing(const PHLWINDOW& w) {
+    const auto& list = w->effects().transformers();
+    return list ? list->get<Growing>() : nullptr;
+}
+
+Render::SWindowTransformBuffer Growing::transform(Render::CRenderContext&, const Render::SWindowTransformBuffer& in,
+                                                  const Render::SWindowTransformContext& context) {
+    if (done || context.standalone || context.renderingSnapshot || !context.monitor || !in.framebuffer)
+        return in;
+    const double px = context.monitor->m_scale;
+    // `in.box` is what the picture covers, whole pixels. Where the window's own box goes, it goes as well.
+    const auto from = context.currentBox.copy().scale(px), to = apply(context.currentBox).scale(px);
+    return {in.framebuffer, {to.middle() + (in.box.pos() - from.middle()) * scale, in.box.size() * scale}, true};
+}
+
+// The lock is about to open. Until the curtain clears the windows wait, unseen.
+void Host::unlocked() {
+    settleAll();
+    if (!g_pSessionLockManager->clientLocked()) // it never covered them
+        return;
+    for (const auto& w : Desktop::windowState()->windows()) {
+        const auto m = w ? w->m_monitor.lock() : nullptr;
+        if (!m || !w->mapped() || w->isHidden() || !g_pHyprRenderer->shouldRenderWindow(w, m))
+            continue;
+        auto* reveal = revealOn(m);
+        if (!reveal) {
+            reveal = reveals.emplace_back(std::make_unique<Reveal>()).get();
+            reveal->monitor = m;
+            for (const auto& layer : m->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY])
+                if (const auto shell = layer ? layer->m_layerSurface.lock() : nullptr;
+                    shell && layer->mapped() && layer->m_namespace == curtainName)
+                    if (const auto surface = shell->m_surface.lock()) {
+                        reveal->curtain = layer;
+                        reveal->lifting = surface->m_events.commit.listen([reveal] { reveal->lifted = true; });
+                    }
+        }
+        const auto box = w->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+        const Vector2D middle = m->m_position + m->m_size / 2.0;
+        const auto reach = [](double low, double size, double at, double half) { return std::max(at - low, low + size - at) / half; };
+        reveal->out = std::max({reveal->out, reach(box.x, box.w, middle.x, m->m_size.x / 2.0), reach(box.y, box.h, middle.y, m->m_size.y / 2.0)});
+        reveal->windows.emplace_back(w);
+        w->effects().transformers()->emplace<Growing>();
+    }
+}
+
+Reveal* Host::revealOn(const PHLMONITOR& m) const {
+    const auto it = std::ranges::find_if(reveals, [&](const auto& r) { return r->monitor == m; });
+    return m && it != reveals.end() ? it->get() : nullptr;
+}
+
+void Host::advance(Reveal& r, const PHLMONITOR& m) {
+    m->m_solitaryClient.reset(); // a fullscreen window does not cover the screen yet
+    const auto curtain = r.curtain.lock();
+    if (!r.lifted && curtain && curtain->mapped())
+        return;
+    const auto now = Time::steadyNow();
+    if (!r.began)
+        r.began = now;
+    const double seconds = std::chrono::duration<double>(now - *r.began).count();
+    if (seconds >= reveal::total)
+        return settle(r); // and that is the end of `r`
+    if (r.pose.alpha < 1.0) // the fade covers whatever comes with the windows, up to a dimmed screen
+        g_pHyprRenderer->damageMonitor(m);
+    r.pose = reveal::pose(seconds, r.out);
+    for (const auto& ref : r.windows) {
+        const auto w = ref.lock();
+        auto* const picture = w ? growing(w) : nullptr;
+        if (!picture)
+            continue;
+        g_pHyprRenderer->damageWindow(w);
+        picture->towards = m->m_position + m->m_size / 2.0 - w->getFullWindowBoundingBox().middle();
+        picture->scale = r.pose.scale;
+        g_pHyprRenderer->damageWindow(w);
+    }
+}
+
+// Back to how Hyprland draws them, with nothing of this left on the windows.
+void Host::settle(Reveal& r) {
+    for (const auto& ref : r.windows)
+        if (const auto w = ref.lock())
+            if (auto* const picture = growing(w)) {
+                g_pHyprRenderer->damageWindow(w);
+                picture->done = true;
+                w->effects().transformers()->removeInactive();
+                g_pHyprRenderer->damageWindow(w);
+            }
+    std::erase_if(reveals, [&](const auto& other) { return other.get() == &r; });
+}
+
+void Host::settleAll() {
+    while (!reveals.empty())
+        settle(*reveals.back());
+}
+
+// Around everything between the bottom layers and the bar.
+void Host::stack(const Event::SRenderStageEvent& event) {
+    auto* const reveal = revealOn(event.monitor);
+    auto& ctx = g_pHyprRenderer->context();
+    if (!reveal || !event.context || &event.context->get() != &ctx)
+        return;
+    const auto add = [&](bool above) {
+        UP<IPassElement> element = makeUnique<Fade>(reveal->backdrop, above);
+        hooks::add.original<hooks::AddFn>()(&ctx.m_pass, std::move(element));
+    };
+    if (event.stage == RENDER_PRE_WINDOWS && !reveal->stacking) {
+        reveal->stacking = true;
+        if (reveal->pose.alpha < 1.0 && reveal->drawn()) {
+            reveal->backdrop = std::make_shared<Reveal::Backdrop>(nullptr, 1.0 - reveal->pose.alpha);
+            add(false);
+        }
+    } else if (event.stage == RENDER_POST_WINDOWS) {
+        if (reveal->backdrop)
+            add(true);
+        reveal->backdrop.reset();
+        reveal->stacking = false;
+    }
+}
+
+// Blur and popups are not part of a window's picture, so they follow it here.
+// False: there is nothing to see of the windows yet, nor of what comes with them.
+bool Host::seen(IPassElement& element) const {
+    const auto& data = g_pHyprRenderer->context().m_data;
+    const auto* const reveal = revealOn(data.pMonitor.lock());
+    if (!reveal || !reveal->stacking)
+        return true;
+    if (!reveal->drawn())
+        return false;
+    const auto w = data.currentWindow.lock();
+    const auto* const picture = w ? growing(w) : nullptr;
+    if (!picture)
+        return true;
+    if (element.type() == EK_TRANSFORMED_WINDOW) {
+        auto& window = static_cast<CTransformedWindowPassElement&>(element).m_data;
+        window.blurA *= static_cast<float>(reveal->pose.blur);
+        window.blur = window.blur && (reveal->pose.blur > 0.0 || !reveal->rehearsed);
+    } else if (element.type() == EK_SURFACE) {
+        auto& popup = static_cast<CSurfacePassElement&>(element).m_data;
+        const auto middle = w->getFullWindowBoundingBox().middle();
+        popup.pos = middle + picture->towards * (1.0 - picture->scale) + (popup.pos - middle) * picture->scale;
+    }
+    return true;
+}
+
 // ---- control -------------------------------------------------------------
 
 Result Host::configure(const OptionsV1& o) {
@@ -1488,6 +1772,7 @@ void Host::shutdown() {
     timer.reset();
     pointer.reset();
     listeners.clear();
+    settleAll(); // Hyprland must not keep a transformer whose code goes away
     bindings.clear();
     if (g_pHyprRenderer)
         g_pHyprRenderer->context().m_pass.removeAllOfType(underlayName);
@@ -1595,7 +1880,7 @@ void start() {
         throw std::runtime_error("[lumen-glass] built for another Hyprland ABI, rebuild it");
     if (runningBuildId() != LUMEN_HOST_BUILD_ID)
         throw std::runtime_error("[lumen-glass] built for another Hyprland binary, rebuild it");
-    if (!g_pHyprOpenGL || !g_pHyprRenderer || !g_pCompositor)
+    if (!g_pHyprOpenGL || !g_pHyprRenderer || !g_pCompositor || !g_pSessionLockManager)
         throw std::runtime_error("[lumen-glass] needs the GLES renderer");
     if (!(shim = loadShim()))
         throw std::runtime_error("[lumen-glass] could not load the protocol library");
@@ -1612,9 +1897,15 @@ void start() {
         if (host)
             host->stage(e);
     }));
+    host->listeners.push_back(g_pSessionLockManager->m_events.unlock.listen([] {
+        if (host)
+            host->unlocked();
+    }));
     const auto forget = [](PHLMONITOR m) {
         if (!host || !m)
             return;
+        if (auto* const reveal = host->revealOn(m))
+            host->settle(*reveal);
         g_pHyprOpenGL->makeEGLCurrent();
         for (auto& [id, b] : host->bindings)
             std::erase_if(b->cards, [&](auto& kv) {

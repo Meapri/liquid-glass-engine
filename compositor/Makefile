@@ -28,7 +28,7 @@ $(B)/shim_blob.o: shim_blob.S $(B)/shim.so
 $(CORE): $(B)/%.o: %.cpp DESIGN.hpp core.hpp gl.hpp lua_config.hpp shaders.hpp | $(B)
 	$(CXX) -std=c++20 $(COMMON) -c $< -o $@
 # Relinks nothing by itself: a new Hyprland needs `make clean all`.
-$(B)/host.o: host.cpp DESIGN.hpp core.hpp gl.hpp lua_config.hpp protocol_shim.h $(HYPRLAND) | $(B)
+$(B)/host.o: host.cpp DESIGN.hpp core.hpp gl.hpp lua_config.hpp protocol_shim.h reveal.hpp $(HYPRLAND) | $(B)
 	test -n "$(BUILD_ID)"
 	$(CXX) -std=c++23 $(COMMON) -fno-gnu-unique $(HOSTFLAGS) -DLUMEN_HOST_BUILD_ID='"$(BUILD_ID)"' -c $< -o $@
 

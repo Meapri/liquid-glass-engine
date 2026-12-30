@@ -409,7 +409,7 @@ float pointLight(vec2 q) {
     float rise = min(spot.w, 120.0) + spot.z;
     vec2 d = spot.xy - q;
     float near = rise * rise / (rise * rise + max(dot(d, d) - spot.w * spot.w, 0.0));
-    return near * near * (1.0 - 0.5 * smoothstep(20.0, 120.0, spot.w)); // half is left for a far pointer
+    return near * near * (1.0 - smoothstep(8.0, 96.0, spot.w)); // nothing is left for a far pointer
 }
 
 // White over the bevel, brighter the nearer the light. A crisp core
