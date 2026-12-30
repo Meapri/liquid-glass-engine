@@ -172,7 +172,9 @@ struct Footprint {
 // D1 reaches one pixel, D2 eight half texels, reconstruction one quarter texel.
 // Allow one more texel at each level for linear filtering.
 inline constexpr i32 filterSupport = (1 + 8 * 2 + 4) + (1 + 2 + 4);
-inline constexpr i32 maxDisplacement = 64; // ceil(max RGB displacement), physical px
+// ceil(max displacement), physical px. UiUi's edge bleed reads 0.35 of a card's shorter side past it and has no
+// limit of its own. This one is for arithmetic: a card would have to be 5,800 px high to meet it.
+inline constexpr i32 maxDisplacement = 2048;
 
 [[nodiscard]] constexpr Footprint footprint(Rect paint, i32 width, i32 height, i32 displacement) noexcept {
     if (width <= 0 || height <= 0 || width > maxExtent || height > maxExtent ||

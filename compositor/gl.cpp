@@ -519,15 +519,15 @@ std::vector<LumaRead> GlesPipeline::collectLuma(u64 patience) noexcept try {
             continue;
         }
         for (i32 i = 0; i < count; ++i) {
-            std::array<u32, 3> sum{};
+            float sum = 0;
             for (i32 k = 0; k < lumaCell * lumaCell; ++k) {
                 const i32 x = i % lumaColumns * lumaCell + k % lumaCell, y = i / lumaColumns * lumaCell + k / lumaCell;
-                for (std::size_t c = 0; c < 3; ++c)
-                    sum[c] += texels[static_cast<std::size_t>((y * stride + x) * 4) + c];
+                const auto* texel = texels + static_cast<std::size_t>((y * stride + x) * 4);
+                const float r = static_cast<float>(texel[0]) / 255, g = static_cast<float>(texel[1]) / 255, b = static_cast<float>(texel[2]) / 255;
+                // As bright as the eye takes it: Rec. 709 weighs light, not display values, or a vivid red counts as dark. Any gray is itself.
+                sum += std::sqrt(0.2126F * r * r + 0.7152F * g * g + 0.0722F * b * b);
             }
-            constexpr float full = 255.0F * lumaCell * lumaCell;
-            what.cells[static_cast<std::size_t>(i)].luma =
-                std::clamp((0.2126F * static_cast<float>(sum[0]) + 0.7152F * static_cast<float>(sum[1]) + 0.0722F * static_cast<float>(sum[2])) / full, 0.0F, 1.0F);
+            what.cells[static_cast<std::size_t>(i)].luma = std::clamp(sum / (lumaCell * lumaCell), 0.0F, 1.0F);
         }
         if (!glUnmapBuffer(GL_PIXEL_PACK_BUFFER))
             continue; // the contents were lost

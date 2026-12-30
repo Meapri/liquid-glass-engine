@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 // E2E client. Reads commands from stdin, prints every glass event.
-//   client window  PATTERN          xdg_toplevel: stripes | white | black | gray | text | split (black above 540)
+//   client window  PATTERN          xdg_toplevel: stripes | white | black | gray | red | orange | blue | text | split (black above 540)
 //   client glass   light|dark [popup]   layer surface with three analytic cards
 // GLASS_LATE=1 asks before it maps and draws nothing before the answer, as a shell's panel does: `unmap` and
 // `remap` close and open it. Its ink is what it was told.
@@ -82,7 +82,8 @@ static void paint_window(void) {
     cairo_t* c = cairo_create(image);
     cairo_scale(c, SCALE, SCALE);
     const int stripes = !strcmp(pattern, "stripes");
-    hex(c, !strcmp(pattern, "black") ? 0x000000 : !strcmp(pattern, "gray") ? 0x808080 : 0xffffff, 1);
+    hex(c, !strcmp(pattern, "black") ? 0x000000 : !strcmp(pattern, "gray") ? 0x808080 : !strcmp(pattern, "red") ? 0xff0000 : !strcmp(pattern, "orange") ? 0xff8c00
+         : !strcmp(pattern, "blue") ? 0x0000ff : 0xffffff, 1);
     cairo_paint(c);
     if (!strcmp(pattern, "split")) { hex(c, 0x000000, 1); cairo_rectangle(c, 0, 0, width, 540); cairo_fill(c); }
     if (stripes)

@@ -81,8 +81,8 @@ struct ResolvedGlass {
     double fixedBackdropScale{}; // 0: perceptual, chosen from the blur
 };
 [[nodiscard]] double tintAmount(Profile) noexcept;
-// clearLiquid is UiUi's Clear at 0.5, balancedOptical Regular at 0.5 with 30 % less blur and, on light glass, 6 % white
-// in place of 20 %, focusedSheet Regular at 0.72.
+// UiUi's own values, number by number: clearLiquid is its Clear at 0.5, balancedOptical its Regular at 0.5 and
+// focusedSheet its Regular at 0.72. Only the light on the rim is ours, see finishBlock().
 [[nodiscard]] ResolvedGlass resolveGlass(Profile, double width, double height, bool dark, double displayScale) noexcept;
 // Light glass at 0 and dark glass at 1, both to the bit. In between every length, weight and angle is on its way.
 [[nodiscard]] ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& dark, double darkMix) noexcept;
@@ -123,6 +123,7 @@ struct Mapping {
 // A tile on a 32 px grid keeps the blur levels still while a card slides. Damage
 // counts only on the source texels the pyramid really reads.
 inline constexpr i32 tileGrid = 32;
+inline constexpr i32 offscreen = 96; // how far a tile may leave the monitor, physical px, before the grid rounds it up
 // Of the card box within `paint`: a shadow samples nothing.
 [[nodiscard]] Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens&) noexcept;
 
@@ -132,7 +133,7 @@ struct FinishBlock {
         frame, shape0, shape1, sourceMap, refraction, outerAndBlur, blurDistances, blurWidths, blurFill,
         faceMatrix, faceAndClamp = faceMatrix + 3, bleedMatrix, bleedParams = bleedMatrix + 3, bleedBand,
         dispersion, directions, rimGeometry, rimStyle, ringGeometry, keyLight, diffuseLight,
-        catchlight, contour, spot, vibrance, dropShadow, slots
+        catchlight, contour, spot, dropShadow, slots
     };
     std::array<Row, slots> v{};
     u32 variant{};
@@ -152,7 +153,7 @@ inline constexpr u32 variantCount = 3; // corner power 2, 4, any other
 
 // ---- adaptive tone -------------------------------------------------------
 
-// Perceptual (display value) luminance of the backdrop. Between the two nothing ever changes.
+// Perceptual luminance of the backdrop, where a gray is its display value. Between the two nothing ever changes.
 inline constexpr float kLightThreshold = 0.62F; // dark glass turns light above
 inline constexpr float kDarkThreshold = 0.38F;  // light glass turns dark below
 inline constexpr double toneFade = 220, toneHold = 100; // ms

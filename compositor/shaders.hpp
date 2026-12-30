@@ -78,7 +78,7 @@ precision highp float;
 uniform sampler2D halfLevel;
 uniform sampler2D quarterLevel; // with mips
 uniform highp vec2 extent;      // the monitor, also read by the vertex stage
-uniform vec4 u[30];
+uniform vec4 u[29];
 // Lengths are points unless a name says px. Distances are negative inside.
 #define frame         u[0]  // paint origin px, backdrop (-1 = opaque plate), px per point
 #define shape0        u[1]  // center and half extents px, relative to the paint origin
@@ -108,8 +108,7 @@ uniform vec4 u[30];
 #define catchlight    u[25] // white next to the light, far from it, unused, px per bevel unit
 #define contour       u[26] // unused, unused, tint around the light, shade behind the gleam
 #define spot          u[27] // light from the center, its height, its distance to the outline
-#define vibrance      u[28] // light glass: backdrop saturation
-#define dropShadow    u[29] // offset down, radius, opacity
+#define dropShadow    u[28] // offset down, radius, opacity
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 mirrorColor; // discarded without an attachment
 
@@ -524,8 +523,6 @@ void main() {
             }
         }
 
-        if (vibrance.x > 0.0) // the white of light glass turns colors chalky
-            face = clamp(mix(vec3(dot(face, kRec709Luma)), face, vibrance.x), 0.0, 1.0);
         face = mix(face, applyFaceTransfer(face), faceAndClamp.x);
 
         if (bleedParams.w > 0.0) {
@@ -595,7 +592,7 @@ precision highp float;
 uniform sampler2D halfLevel;
 uniform sampler2D quarterLevel;
 uniform highp vec2 extent;
-uniform vec4 u[30];
+uniform vec4 u[29];
 uniform vec4 aux; // fillLod, bleedLod, invHalfTex.x, invHalfTex.y
 #define frame         u[0]
 #define shape0        u[1]
@@ -614,7 +611,6 @@ uniform vec4 aux; // fillLod, bleedLod, invHalfTex.x, invHalfTex.y
 #define bleedMatrix2  u[15]
 #define bleedParams   u[16]
 #define bleedBand     u[17]
-#define vibrance      u[28]
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 mirrorColor;
 
@@ -698,8 +694,6 @@ void main() {
     }
 #endif
 
-    if (vibrance.x > 0.0)
-        face = clamp(mix(vec3(dot(face, kRec709Luma)), face, vibrance.x), 0.0, 1.0);
     if (faceAndClamp.x > 0.0) {
         vec3 rolled = face;
         if (faceAndClamp.y < 0.9999) {

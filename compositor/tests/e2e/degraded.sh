@@ -8,7 +8,7 @@ sleep 1; echo "settled, 3 seconds"; delta sleep 3
 expect "zero idle" "D[d1] == 0 && D[finish] == 0 && D[frames] == 0"
 echo "own text"; delta say glass text
 expect "own text cannot be told apart and rebuilds" "D[d1] == 3"
-cycle; echo "gap damage"; delta say back "damage 652 420 10 25 00ffff"
+cycle; echo "gap damage"; delta say back "damage 780 300 10 25 00ffff"
 expect "gap damage still rebuilds nothing" "D[d1] == 0 && D[finish] == 0"
 echo "damage behind card 2"; delta say back "damage 300 300 20 20 00ffff"
 expect "damage behind a card rebuilds that card" "D[d1] == 1"

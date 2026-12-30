@@ -53,7 +53,7 @@ struct Counters {
 struct LumaRead {
     struct Cell {
         u32 card{};
-        float luma{}; // of display values, 0..1
+        float luma{}; // perceptual, 0..1: a gray is its display value
     };
     u64 owner{};
     std::int64_t output{};

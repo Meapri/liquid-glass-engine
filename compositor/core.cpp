@@ -221,22 +221,11 @@ double tintAmount(Profile p) noexcept { return p == Profile::focusedSheet ? 0.72
 ResolvedGlass resolveGlass(Profile p, double width, double height, bool dark, double displayScale) noexcept {
     const double m = std::max(0.0, std::min(width, height));
     auto g = p == Profile::clearLiquid ? resolveClear(m, tintAmount(p)) : resolveRegular(m, dark, tintAmount(p));
-    if (p == Profile::balancedOptical) { // ours: 30 % less blur than UiUi's Regular (5 and 8)
-        g.blurRadius = 3.5;
-        g.blurFillRadius = 5.6;
-        if (!dark) // and less white than its 0.2, which hides the colors behind light glass
-            g.faceFillOpacity = 0.06;
-    }
     // withPixelLengthLighting(): a one pixel contour just outside the outline.
     const double pixel = 1 / (displayScale > 0 ? displayScale : 1);
     g.lightingHeight = pixel < 0.5 ? 1.6 * pixel : pixel;
     g.lightingOffset = -g.lightingHeight;
     g.lightingColorBias = pixel < 0.5 ? -0.3 : -0.25;
-    // UiUi disperses only under its Control lens: m / 19 at -15 degrees. Cards take
-    // that lens at the small preset size, over the height of their own bevel.
-    g.aberrationAmount = std::min(m, 64.0) / 19;
-    g.aberrationHeight = g.innerRefractionHeight;
-    g.aberrationAngle = -pi / 12;
     return g;
 }
 
@@ -435,6 +424,8 @@ Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens& l) noexce
     const i32 pad = d + support;
     f.read = f.read.clip({b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad});
     constexpr auto down = [](i32 v) { return v & ~(tileGrid - 1); };
+    // A large card reads far, and past the screen there is only its mirror image: no texture for more than a strip of it.
+    f.tile = f.tile.clip({-offscreen, -offscreen, width + offscreen, height + offscreen});
     f.tile = {down(f.tile.x0), down(f.tile.y0), down(f.tile.x1 + tileGrid - 1), down(f.tile.y1 + tileGrid - 1)};
     return f;
 }
@@ -556,10 +547,6 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
     b.v[b.spot] = {light[0], light[1], f(std::clamp(0.8 * std::min(w, h), 20.0, 48.0)),
                    f(outlineDistance(light[0], light[1], w, h, l.radius / scale, l.power))};
     b.v[b.contour] = {on * black[0], on * black[1], on * black[2], on * black[3]};
-    // Ours as well, on light glass only, where white turns colors chalky: the backdrop's saturation.
-    // 1 changes nothing and 0 is off, so a fade ends at 1.
-    if (m < 1 && on > 0)
-        b.v[b.vibrance] = {fade(1.22F, 1.0F)};
     if (l.shadowPx > 0)
         b.v[b.dropShadow] = {f(g.shadowOffset), f(g.shadowRadius), f(shadowBlack * g.shadowOpacity)};
     return b;

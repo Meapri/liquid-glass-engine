@@ -1,11 +1,12 @@
 . /tmp/e2e/lib.sh
 # A headless output draws its cursor in software, so the image itself is new input for glass it
-# comes near (about 57 x 60 px). The cards leave a free ring along the edge of the screen for it.
+# comes near (about 57 x 60 px). The cards leave the top edge and the corners of the screen free for it:
+# the sheet reads 166 pt around it.
 to() { hyprctl dispatch "hl.dsp.cursor.move({ x = $1, y = $2 })" >/dev/null; sleep "${3:-.25}"; }
 start back window black
 start glass glass dark
 say glass prepare; say glass activate; expect_event glass "active 2" "active"
-say glass "move 1 40 84"; say glass "move 2 200 200"; say glass "move 3 900 380"
+say glass "move 1 40 84"; say glass "move 2 240 215"; say glass "move 3 900 380"
 say glass blank; to 2 2; sleep .5; snap; expect "the pointer is followed" "${S[light_events]} > 0"
 for lap in 1 2; do
     for p in "2 2 tl" "1262 2 tr" "1262 780 br" "2 780 bl"; do set -- $p

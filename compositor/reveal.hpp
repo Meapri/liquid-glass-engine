@@ -4,6 +4,9 @@
 // screen at the speed of taskbar_panel.cpp (kUnlockGrow, kUnlockWait and
 // kUnlockSweep there), and what lies furthest out is seen first. The windows
 // are seen together: they lie over one another, the parts of the bar do not.
+// They go a little ahead, out of the curtain while it clears, and the bar flows
+// after them on the same curve. The other way round the screen is empty for a
+// tenth of a second, and all of it ends later.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -12,7 +15,9 @@
 namespace lumen::glass::reveal {
 
 inline constexpr double smallest = 0.80; // the size everything grows from
-inline constexpr double wait = 0.05;     // seconds after the curtain began to clear
+inline constexpr double bar = 0.05;      // seconds after the curtain began to clear: kUnlockWait
+inline constexpr double lead = 0.04;     // how far the windows are ahead of it
+inline constexpr double wait = bar - lead;
 inline constexpr double grow = 0.60;     // the bar's spring, let go at the speed of its own decay
 inline constexpr double end = 0.46;      // of the growth. Slower than this text would only crawl
 inline constexpr double sweep = 0.06;    // how much later the middle is seen than the rim

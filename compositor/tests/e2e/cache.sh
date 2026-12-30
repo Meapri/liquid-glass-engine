@@ -18,9 +18,9 @@ echo "own text repaint, 10 times"; delta bash -c "for i in 1 2 3 4 5 6 7 8 9 10;
 expect "still nothing after ten" "D[d1] == 0 && D[d2] == 0"
 
 echo "window damage behind card 2"; cycle; delta say back "damage 300 300 20 20 00ffff"
-# the sheet reads 59 px around it, under the lower edge of the bar, so the bar is composed again on top
-expect "one rebuild of one card" "D[d1] == 1 && D[d2] == 1 && D[finish] == 2"
-echo "window damage between the cards, outside every read margin"; cycle; delta say back "damage 652 420 10 25 00ffff"
+# the sheet reads 166 pt around it (0.35 of its height and the blur), under the bar and the capsule: both are composed again on top
+expect "one rebuild of one card" "D[d1] == 1 && D[d2] == 1 && D[finish] == 3"
+echo "window damage between the cards, outside every read margin"; cycle; delta say back "damage 780 300 10 25 00ffff"
 expect "gap damage rebuilds nothing, finishes nothing" "D[d1] == 0 && D[d2] == 0 && D[finish] == 0"
 echo "window damage far away"; cycle; delta say back "damage 1000 700 40 40 00ffff"
 expect "far damage does nothing" "D[d1] == 0 && D[finish] == 0"

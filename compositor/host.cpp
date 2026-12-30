@@ -975,8 +975,10 @@ Result Host::budget(const Binding& b, const std::vector<Card>& cards, const std:
         }
         const Rect paint = cardBox(lens, everywhere);
         const i32 pad = 2 * (displacement(lens) + filterSupport) + 2 * tileGrid;
-        const u64 cost = Pool::cost(static_cast<u64>((std::min(paint.x1 - paint.x0, monitorRect(m).x1) + pad) & ~(tileGrid - 1)),
-                                    static_cast<u64>((std::min(paint.y1 - paint.y0, monitorRect(m).y1) + pad) & ~(tileGrid - 1)));
+        const auto side = [&](i32 card, i32 screen) { // as lensFootprint() cuts it, wherever the card moves
+            return static_cast<u64>(std::min(std::min(card, screen) + pad, screen + 2 * (offscreen + tileGrid)) & ~(tileGrid - 1));
+        };
+        const u64 cost = Pool::cost(side(paint.x1 - paint.x0, monitorRect(m).x1), side(paint.y1 - paint.y0, monitorRect(m).y1));
         bytes += cost;
         swap = std::max(swap, cost);
     }

@@ -99,7 +99,7 @@ void footprints() {
         const u64 bytes = Pool::cost(u64(f.tile.x1 - f.tile.x0), u64(f.tile.y1 - f.tile.y0));
         CHECK(bytes >= f.texels() * 4 && bytes <= f.texels() * 4 + f.tile.area() / 11); // the mips add a third of the quarter level
     }
-    CHECK(footprint({0, 0, 9, 9}, 100, 100, 65).tile.empty());
+    CHECK(footprint({0, 0, 9, 9}, 100, 100, maxDisplacement + 1).tile.empty());
     CHECK(footprint({0, 0, 9, 9}, 0, 100, 5).tile.empty());
 
     // Every read that leaves the card stays inside the reserved margin, at any size and scale.
@@ -120,6 +120,11 @@ void footprints() {
                     CHECK(f.tile.x0 <= f.read.x0 && f.tile.y0 <= f.read.y0 && f.tile.x1 >= f.read.x1 && f.tile.y1 >= f.read.y1);
                     for (const i32 v : {f.tile.x0, f.tile.y0, f.tile.x1, f.tile.y1})
                         CHECK(v % tileGrid == 0);
+                    // on a real screen the tile stops a strip past the edge and still holds all there is to read
+                    const auto cut = lensFootprint(paint, 1920, 1200, lens);
+                    if (!cut.paint.empty())
+                        CHECK(cut.tile.x0 >= -offscreen - tileGrid && cut.tile.y0 >= -offscreen - tileGrid && cut.tile.x1 <= 1920 + offscreen + tileGrid && cut.tile.y1 <= 1200 + offscreen + tileGrid &&
+                              cut.tile.clip(cut.read) == cut.read);
                     // the inward bend never crosses the card
                     CHECK(-b.v[b.refraction][0] <= float(side));
                 }
@@ -136,16 +141,13 @@ const Golden golden[] = {
 #include "ipr/golden.inc"
 };
 
-// The recipe and its uniforms are the originals', number by number. Only balancedOptical departs:
-// both of its blur radii are 0.7 of UiUi's, and light glass carries 6 % white in place of 20 %.
+// The recipe and its uniforms are the originals', number by number, for every profile.
 void uiuiParity() {
     double worst = 0;
     for (const auto& g : golden) {
         const auto side = static_cast<int>(g.side);
         const auto l = makeLens(card(1, 0, 0, side * 3 / 2, side, 5, 4, g.dark ? Style::lightInk : Style::darkInk),
                                 static_cast<Profile>(g.profile), 0, {0, 0, g.scale, g.scale}, 1);
-        // Outward reads are cut to the reserved margin, everything else is untouched.
-        const float outward = l.refractionPx / g.scale;
         const auto b = finishBlock(l, defaultPalette(), {0, 0, 1, 1}, {}, {g.scale});
         const auto same = [&](u32 slot, const float (&want)[4], std::array<bool, 4> skip = {}) {
             for (std::size_t i = 0; i < 4; ++i)
@@ -158,36 +160,28 @@ void uiuiParity() {
                     CHECK(e <= 2e-4);
                 }
         };
-        const auto cut = [&](float v) { return std::min(v, outward); };
-        const float refraction[4]{g.p[0][0], g.p[0][1], cut(g.p[0][2]), g.p[0][3]};
-        const float bleed[4]{cut(g.p[12][0]), g.p[12][1], g.p[12][2], g.p[12][3]};
-        same(b.refraction, refraction);
-        const bool regular = static_cast<Profile>(g.profile) == Profile::balancedOptical;
-        const float soft = regular ? 0.7F : 1.0F;
-        const float outer[4]{g.p[1][0], g.p[1][1], g.p[1][2], soft * g.p[1][3]};
-        const float fill[4]{soft * g.p[4][0], g.p[4][1], g.p[4][2], g.p[4][3]};
-        same(b.outerAndBlur, outer);
+        // Clear glass bends nothing in from outside: its opacity there is zero, and no margin is kept for it.
+        const bool still = static_cast<Profile>(g.profile) == Profile::clearLiquid;
+        CHECK(!still || g.p[1][2] == 0);
+        same(b.refraction, g.p[0], {false, false, still, false});
+        same(b.outerAndBlur, g.p[1]);
         same(b.blurDistances, g.p[2]);
         same(b.blurWidths, g.p[3]);
-        same(b.blurFill, fill);
+        same(b.blurFill, g.p[4]);
         for (u32 i = 0; i < 3; ++i) {
-            float face[4];
-            for (std::size_t k = 0; k < 4; ++k)
-                face[k] = regular && !g.dark ? (g.p[5 + i][k] - (k == 3) * 0.2F) / 0.8F * 0.94F + (k == 3) * 0.06F : g.p[5 + i][k];
-            same(b.faceMatrix + i, face);
+            same(b.faceMatrix + i, g.p[5 + i]);
             same(b.bleedMatrix + i, g.p[9 + i]);
         }
         same(b.faceAndClamp, g.p[8], {false, false, true, true}); // ours: blur base, plate
-        same(b.bleedParams, bleed);
+        same(b.bleedParams, g.p[12], {g.p[12][3] == 0, false, false, false}); // a small card has none of it, whatever its length
         same(b.bleedBand, g.p[13]);
         same(b.rimGeometry, g.p[15]);
+        CHECK(b.v[b.dispersion] == Row{}); // UiUi keeps the prism for its lifted lens
         same(b.ringGeometry, g.p[17]);
         const float rim[4]{g.p[16][0], g.p[16][1], g.p[18][0], g.p[18][1]};
         same(b.rimStyle, rim);
         CHECK(std::abs(b.v[b.shape1][3] - g.ovalization) < 1e-6F);
-        // The softer blur no longer hides a quarter scale capture: IPR's rule gives one half at every size.
-        const float capture = regular ? 0.5F : g.capture;
-        CHECK(std::abs(b.v[b.faceAndClamp][2] - 0.25F / (capture * capture)) < 1e-6F);
+        CHECK(std::abs(b.v[b.faceAndClamp][2] - 0.25F / (g.capture * g.capture)) < 1e-6F);
         CHECK(std::abs(b.v[b.keyLight][1] - std::cos(g.spread)) < 1e-6F);
     }
     std::printf("  %zu UiUi recipes, worst parameter error %.1e\n", std::size(golden), worst);
@@ -542,6 +536,15 @@ void windowReveal() {
         }
     }
     CHECK(pose(wait + 0.02, 1).alpha > pose(wait + 0.02, 0).alpha); // what lies further out is seen first
+    // The bar follows, on the same curve and never far behind: the eye takes it for one movement.
+    CHECK(lead >= 0.035 && lead <= 0.055 && wait > 0 && std::abs(wait + lead - bar) < 1e-12);
+    double apart = 0;
+    for (double t = 0; t <= bar + end; t += 0.001) {
+        const double behind = remaining(t - bar) - remaining(t - wait);
+        CHECK(behind >= 0);
+        apart = std::max(apart, behind);
+    }
+    CHECK(apart > 0.2 && apart < 0.4 && total < bar + end); // and the windows rest first
 }
 
 void blocks() {
@@ -552,11 +555,6 @@ void blocks() {
     l.style = Style::lightInk;
     const auto night = finishBlock(l, palette, f.paint, f.tile, {});
     CHECK(day.v[day.faceAndClamp][1] == 0.94F && night.v[day.faceAndClamp][1] == 0.35F); // by ink, not by palette mode
-    // The boost of light glass: nothing of it reaches dark glass, nor UiUi's own look.
-    CHECK(day.v[day.vibrance] == Row{1.22F} && night.v[night.vibrance] == Row{});
-    l.style = Style::darkInk;
-    CHECK(finishBlock(l, palette, f.paint, f.tile, {1, restingLight, 0}).v[day.vibrance] == Row{});
-    l.style = Style::lightInk;
     CHECK(day.v[day.frame][2] == 1 && plateBlock(day).v[day.frame][2] == -1);
     CHECK(tintAmount(Profile::clearLiquid) == 0.5 && tintAmount(Profile::balancedOptical) == 0.5 && tintAmount(Profile::focusedSheet) == 0.72);
     // Colorless: every matrix row keeps gray gray, and no palette color arrives.
@@ -710,10 +708,8 @@ void toneFades() {
                     const auto next = at(static_cast<float>(k) / 200);
                     for (u32 slot = 0; slot < FinishBlock::slots; ++slot)
                         for (std::size_t c = 0; c < 4; ++c) {
-                            if (slot == FinishBlock::vibrance && k == 200) // from 1, which does nothing, to 0, which is off
-                                continue;
                             const float whole = std::abs(night.v[slot][c] - day.v[slot][c]);
-                            CHECK(std::abs(next.v[slot][c] - last.v[slot][c]) <= 0.03F * std::max(whole, slot == FinishBlock::vibrance ? 0.22F : whole + 0.05F));
+                            CHECK(std::abs(next.v[slot][c] - last.v[slot][c]) <= 0.03F * (whole + 0.05F));
                         }
                     last = next;
                 }

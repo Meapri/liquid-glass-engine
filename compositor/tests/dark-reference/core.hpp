@@ -81,7 +81,7 @@ struct ResolvedGlass {
     double fixedBackdropScale{}; // 0: perceptual, chosen from the blur
 };
 [[nodiscard]] double tintAmount(Profile) noexcept;
-// clearLiquid is UiUi's Clear at 0.5, balancedOptical Regular at 0.5 with 30 % less blur, focusedSheet Regular at 0.72.
+// clearLiquid is UiUi's Clear at 0.5, balancedOptical Regular at 0.5, focusedSheet Regular at 0.72.
 [[nodiscard]] ResolvedGlass resolveGlass(Profile, double width, double height, bool dark, double displayScale) noexcept;
 [[nodiscard]] double backdropScale(const ResolvedGlass&) noexcept; // GlassLayers.cpp, below 3x
 
@@ -117,6 +117,7 @@ struct Mapping {
 // A tile on a 32 px grid keeps the blur levels still while a card slides. Damage
 // counts only on the source texels the pyramid really reads.
 inline constexpr i32 tileGrid = 32;
+inline constexpr i32 offscreen = 96; // how far a tile may leave the monitor, physical px, before the grid rounds it up
 [[nodiscard]] Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens&) noexcept;
 
 // What the finish shader reads. Order matches the names in shaders.hpp.
