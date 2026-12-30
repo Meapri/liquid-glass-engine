@@ -15,11 +15,11 @@ for lap in 1 2; do
     done
 done
 echo "pointer at rest, 3 seconds"; delta sleep 3
-expect "zero idle" "D[d1] == 0 && D[d2] == 0 && D[finish] == 0 && D[frames] == 0 && D[frames_requested] == 0 && ${S[timers]} == 0 && ${S[wakeups]} == 0"
+expect "zero idle" "D[d1] == 0 && D[d2] == 0 && D[finish] == 0 && D[frames] == 0 && D[frames_requested] == 0 && D[luma_reads] == 0 && ${S[timers]} == 0 && D[wakeups] == 0"
 echo "one pixel aside"; delta to 3 780
 expect "a move of the light below half a point repaints nothing" "D[light_turns] == 0 && D[frames_requested] == 0"
 echo "sweep of 60 moves"; delta bash -c 'for i in $(seq 60); do hyprctl dispatch "hl.dsp.cursor.move({ x = $((i * 21)), y = 2 })" >/dev/null; done; sleep .3'
-expect "a sweep repaints once a frame at most, and only finishes" "D[d1] == 0 && D[d2] == 0 && D[finish] > 0 && D[finish] <= 3 * D[frames] && D[frames_requested] <= D[frames] + 1"
+expect "a sweep repaints once a frame at most, and only finishes" "D[d1] == 0 && D[d2] == 0 && D[finish] > 0 && D[finish] <= 3 * D[frames] && D[luma_reads] == 0 && D[wakeups] == 0 && D[frames_requested] <= D[frames] + 1"
 for p in "2 2 tl" "1262 2 tr" "1262 780 br" "2 780 bl"; do set -- $p; to $1 $2; shot orbit-$3; done
 to 2 2; shot orbit-tl-again
 expect "the same pointer gives the same pixels" "$(python3 /tmp/e2e/imgtool.py same $O/orbit-tl.png $O/orbit-tl-again.png >/dev/null; echo $((!$?)))"

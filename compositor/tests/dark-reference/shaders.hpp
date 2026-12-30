@@ -84,8 +84,8 @@ uniform vec4 u[28];
 #define ringGeometry  u[22] // offset x, y, stroke width, blur radius
 #define keyLight      u[23] // height, cos spread, bias, curvature
 #define diffuseLight  u[24] // height, cos spread, bias
-#define catchlight    u[25] // white toward the light, across, beside, px per bevel unit
-#define contour       u[26] // dark lip toward the light, across, tint around the light, shade behind the gleam
+#define catchlight    u[25] // white next to the light, far from it, unused, px per bevel unit
+#define contour       u[26] // unused, unused, tint around the light, shade behind the gleam
 #define spot          u[27] // light from the center, its height, its distance to the outline
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 mirrorColor; // discarded without an attachment
@@ -172,7 +172,7 @@ struct GlassSurface {
     vec2 normal;
     float coverage;
     vec2 uvAxis;
-    vec2 lit; // by our point light: toward it, across from it
+    float lit; // by our point light: toward it, across from it
     float along; // points along the outline from the light, clockwise
 };
 
@@ -300,7 +300,7 @@ float evaluateRimHighlight(GlassSurface surface) {
     float cosSpread = rimGeometry.z;
     float alignment = abs(dot(directions.zw, surface.normal));
     if (catchlight.x > 0.0) // even all round, for a direction would draw a long edge at once
-        alignment = mix(0.7, 1.0, max(surface.lit.x, surface.lit.y));
+        alignment = mix(0.7, 1.0, surface.lit);
     float lobe = saturate((alignment - cosSpread) / max(1.0 - cosSpread, kEps));
     return envelope * pow(lobe, 1.0 + amount);
 }
@@ -395,7 +395,7 @@ float evaluateHighlightLobe(GlassSurface surface, vec2 direction, vec3 light, fl
 float evaluateKeyFillHighlight(GlassSurface surface) {
     // Under our point light every edge faces it, and `near` alone says how much arrives.
     vec2 key = catchlight.x > 0.0 ? surface.normal : directions.zw;
-    float near = catchlight.x > 0.0 ? max(surface.lit.x, surface.lit.y) : 1.0;
+    float near = catchlight.x > 0.0 ? surface.lit : 1.0;
     return near * saturate(evaluateHighlightLobe(surface, key, keyLight.xyz, keyLight.w, true)
                   + evaluateHighlightLobe(surface, -key, keyLight.xyz, keyLight.w, true)
                   + evaluateHighlightLobe(surface, key, diffuseLight.xyz, keyLight.w, false)
@@ -410,33 +410,24 @@ vec4 applyHighlightVibrancy(vec4 color, float highlight) {
 
 // ---- the bevel catchlight: ours, not IPR's ---------------------------------
 
-// How much of a light `at` (points from the center) reaches the outline at q. A straight
-// edge lights up before the light only and fades along its length, however long it is.
-float pointLight(vec2 q, vec2 normal, vec2 at) {
-    vec2 halfSize = shape0.zw / frame.w, away = at - q;
-    float beyond = abs(dot(away, normal)), along = dot(away, vec2(-normal.y, normal.x));
-    float rise = min(beyond, 120.0) + spot.z;
-    float squared = rise * rise / (rise * rise + along * along);
-    float dim = 1.0 + pow(max(beyond - spot.w, 0.0) / spot.z, 2.0);
-    float side = smoothstep(-0.3, 0.3, dot(at, normal) / dot(halfSize, abs(normal)));
-    return squared * squared * side / (dim * dim);
+// How much of the light above `spot` reaches the point q of the outline: 1 at the nearest one.
+// By distance alone, so that it runs round a corner as smoothly as along an edge.
+float pointLight(vec2 q) {
+    float rise = min(spot.w, 120.0) + spot.z;
+    vec2 d = spot.xy - q;
+    float near = rise * rise / (rise * rise + max(dot(d, d) - spot.w * spot.w, 0.0));
+    return near * near * (1.0 - 0.5 * smoothstep(20.0, 120.0, spot.w)); // half is left for a far pointer
 }
 
-// White over the bevel, brighter toward the light than where it leaves the glass. A crisp core
+// White over the bevel, brighter the nearer the light. A crisp core
 // and a sheen that ends 3.5 px deep, 1.5 px (UiUi's one point) wide at half height.
 vec4 applyBevelCatchlight(vec4 color, GlassSurface surface) {
     float depth = -surface.distance * frame.w / catchlight.w;
     if (depth > 16.0 || catchlight.x <= 0.0)
         return color;
-    float toward = surface.lit.x, across = surface.lit.y * (1.0 - toward);
-    vec3 white = catchlight.xyz;
-
-    float outline = saturate((1.0 - surface.distance * frame.w) / (surface.aaWidth * frame.w) + 0.5) * (1.0 - surface.coverage);
-    float lip = outline * (contour.x * toward + contour.y * across);
     float fade = 1.0 - saturate(depth / 16.0); // long and without an end: a narrow one reads as a second border
     float behind = smoothstep(1.2, 3.5, depth) * fade * fade;
-    float shade = contour.w * behind * (toward + 0.4 * across);
-    float ink = saturate(lip + shade * surface.coverage);
+    float ink = contour.w * behind * surface.lit * surface.coverage;
     color = vec4(color.rgb * (1.0 - ink), color.a + (1.0 - color.a) * ink);
 
     // White on white paper does not show, so there the light splits: blue on one side of the
@@ -445,12 +436,12 @@ vec4 applyBevelCatchlight(vec4 color, GlassSurface surface) {
         vec3 tint = mix(vec3(0.36, 0.70, 1.0), vec3(1.0, 0.50, 0.74), smoothstep(-55.0, 55.0, surface.along));
         float band = smoothstep(0.6, 2.0, depth) * (1.0 - smoothstep(2.0, 8.0, depth));
         float close = 1.0 - smoothstep(10.0, 90.0, spot.w);
-        color = mix(color, vec4(tint, 1.0), contour.z * toward * band * close * surface.coverage);
+        color = mix(color, vec4(tint, 1.0), contour.z * surface.lit * band * close * surface.coverage);
     }
 
     float core = 1.0 - smoothstep(0.8, 2.1, depth);
     float sheen = 1.0 - smoothstep(0.0, 3.5, depth);
-    float gleam = (0.7 * core + 0.3 * sheen) * (white.z + (white.x - white.z) * toward + (white.y - white.z) * across);
+    float gleam = (0.7 * core + 0.3 * sheen) * mix(catchlight.y, catchlight.x, surface.lit);
     // The light carries some of the color it leaves the glass with. Gray stays white.
     vec3 hue = (color.rgb + 0.1) / (max(color.r, max(color.g, color.b)) + 0.1);
     return mix(color, vec4(mix(vec3(1.0), hue, 0.4), 1.0), gleam * surface.coverage);
@@ -472,13 +463,9 @@ void main() {
     surface.ringField = rimStyle.z > 0.0 ? element(v + ringGeometry.xy * frame.w).distance : 0.0;
 
     vec2 q = v / frame.w;
-    // Light that crosses the glass leaves straight across, so it moves along with the
-    // pointer, and every 90 points of glass halve it: a bar shows it, a sheet does not.
-    float thickness = 2.0 * dot(shape0.zw / frame.w, abs(field.gradient));
-    surface.lit = vec2(pointLight(q, field.gradient, spot.xy),
-                       pointLight(q, field.gradient, reflect(spot.xy, field.gradient)) * exp2(-thickness / 90.0));
-    surface.along = dot(q - spot.xy, vec2(-field.gradient.y, field.gradient.x));
-    surface.lit *= 1.0 - 0.5 * smoothstep(20.0, 120.0, spot.w); // half is left for a far pointer
+    vec2 halfPt = shape0.zw / frame.w;
+    surface.lit = pointLight(q);
+    surface.along = dot(q - clamp(spot.xy, -halfPt, halfPt), vec2(-field.gradient.y, field.gradient.x));
 
     float highlight = evaluateRimHighlight(surface);
     float ring = evaluateRingShadow(surface);

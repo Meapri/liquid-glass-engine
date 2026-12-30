@@ -9,7 +9,7 @@ namespace {
 struct Fake {
     OptionsV1 options;
     Palette palette;
-    bool attribution = true;
+    bool attribution = true, adaptive = true;
     int configured = 0, painted = 0;
     Result answer = Result::ok;
 } fake;
@@ -53,17 +53,18 @@ int main() {
     luaHost.ready = [](void*) noexcept -> u32 { return 1; };
     luaHost.setPalette = [](void* f, Palette&& p) noexcept { static_cast<Fake*>(f)->palette = std::move(p); ++static_cast<Fake*>(f)->painted; return Result::ok; };
     luaHost.setAttribution = [](void* f, bool on) noexcept { static_cast<Fake*>(f)->attribution = on; };
+    luaHost.setAdaptive = [](void* f, bool on) noexcept { static_cast<Fake*>(f)->adaptive = on; };
     luaHost.stats = [](void*, Stats& s) { s.push_back({"d1", {Stat::Kind::integer, 7, {}}}); s.push_back({"mode", {Stat::Kind::text, 0, "dark"}}); s.push_back({"enabled", {Stat::Kind::boolean, 1, {}}}); };
 
-    CHECK(run(L, "assert(lg.configure{ enabled = true, budget_mib = 16, attribution = false, palette = good })"));
-    CHECK(fake.options.enabled == 1 && fake.options.budgetMiB == 16 && !fake.attribution && fake.painted == 1);
+    CHECK(run(L, "assert(lg.configure{ enabled = true, budget_mib = 16, attribution = false, adaptive = false, palette = good })"));
+    CHECK(fake.options.enabled == 1 && fake.options.budgetMiB == 16 && !fake.attribution && !fake.adaptive && fake.painted == 1);
     CHECK(fake.palette.revision == "42" && !fake.palette.isLight && fake.palette.dark.guard == 0.086F && fake.palette.light.sigma[1] == 0.017F);
     CHECK(run(L, "assert(lg.configure{}) assert(lg.ready()) local s = lg.stats() assert(s.d1 == 7 and s.mode == 'dark' and s.enabled == true)"));
-    CHECK(fake.options.enabled == 0 && fake.options.budgetMiB == 32 && fake.attribution);
+    CHECK(fake.options.enabled == 0 && fake.options.budgetMiB == 32 && fake.attribution && fake.adaptive); // adaptive unless told otherwise
     const int configured = fake.configured, painted = fake.painted;
     CHECK(run(L, R"(
         no(lg.configure()) no(lg.configure(1)) no(lg.configure({}, {}))
-        no(lg.configure{ enabeld = true }) no(lg.configure{ enabled = 1 }) no(lg.configure{ [1] = true })
+        no(lg.configure{ enabeld = true }) no(lg.configure{ enabled = 1 }) no(lg.configure{ adaptive = 1 }) no(lg.configure{ [1] = true })
         for _, v in ipairs{ 0, 33, 1.5, -1, math.maxinteger, "16" } do no(lg.configure{ budget_mib = v }) end
         no(lg.configure{ enabled = true, palette = with(good, "revision", 42) })
         for _, v in ipairs{ "#12345", "red", 5, {} } do no(lg.set_palette(with(good, "light", with(light, "rim", v)))) end

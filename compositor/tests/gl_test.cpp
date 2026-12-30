@@ -12,10 +12,13 @@
 #include <GLES3/gl32.h>
 
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <functional>
+#include <numbers>
 #include <sstream>
+#include <thread>
 #include <tuple>
 
 using namespace lumen::glass;
@@ -522,6 +525,158 @@ void main() { // GlassLayers: the glass, then the vibrant highlight above it
     CHECK(glGetError() == GL_NO_ERROR);
 }
 
+// Polls as the plugin does, until everything has come back.
+std::vector<LumaRead> awaitLuma(GlesPipeline& gl) {
+    std::vector<LumaRead> out;
+    glFlush(); // the compositor's end of frame
+    for (int i = 0; i < 2000 && gl.lumaPending(); ++i) {
+        for (auto& r : gl.collectLuma())
+            out.push_back(std::move(r));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(!gl.lumaPending());
+    return out;
+}
+
+// What the GPU says about the backdrop under a card, against the pixels themselves.
+void backdropLuma(GlesPipeline& gl) {
+    const auto display = [](const Pixel& p) { return (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / 255; };
+    const Rect bar{40, 150, 600, 192}, capsule{300, 180, 340, 210};
+    const auto measure = [&](Rect box, const std::function<Pixel(int, int)>& f) {
+        const auto i = island(Style::neutral, Profile::balancedOptical, 4, 12, 1, box);
+        Canvas canvas(f);
+        const Target target{canvas.fbo, canvas.texture, W, H, everything, everything};
+        CacheEntry entry;
+        CHECK(gl.prepare(variantFor(i.lens)));
+        {
+            StateGuard guard;
+            CHECK(fill(gl, entry, i.key, target) == Result::ok);
+            CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(7, 3));
+            gl.release(entry.levels);
+        }
+        const auto read = awaitLuma(gl);
+        CHECK(read.size() == 1 && read[0].owner == 7 && read[0].output == 3 && read[0].cells.size() == 1 && read[0].cells[0].card == 1);
+        double truth = 0;
+        const auto area = i.paint;
+        for (int y = area.y0; y < area.y1; ++y)
+            for (int x = area.x0; x < area.x1; ++x)
+                truth += display(f(x, y));
+        return std::pair{read.empty() ? -1.0 : double{read[0].cells[0].luma}, truth / double(area.area())};
+    };
+    const auto flat = [](unsigned char r, unsigned char g, unsigned char b) { return [=](int, int) { return Pixel{r, g, b, 255}; }; };
+    const auto white = measure(cardPx, flat(255, 255, 255)).first, black = measure(cardPx, flat(0, 0, 0)).first, gray = measure(cardPx, flat(128, 128, 128)).first;
+    std::printf("  backdrop luma: white %.3f, black %.3f, middle gray %.3f\n", white, black, gray);
+    CHECK(white > 0.995 && black < 0.005 && std::abs(gray - 128 / 255.0) < 0.005);
+    double worst = 0;
+    const auto close = [&](const char* name, Rect box, const std::function<Pixel(int, int)>& f, double most) {
+        const auto [got, truth] = measure(box, f);
+        worst = std::max(worst, std::abs(got - truth));
+        if (std::abs(got - truth) > most)
+            std::printf("  %s: %.4f, the pixels say %.4f\n", name, got, truth);
+        CHECK(std::abs(got - truth) <= most);
+    };
+    for (const auto& [box, most] : {std::pair{cardPx, 0.02}, {bar, 0.04}, {capsule, 0.08}, {Rect{-60, 250, 300, 460}, 0.02}}) {
+        close("red", box, flat(255, 0, 0), 0.005);
+        close("green", box, flat(0, 255, 0), 0.005);
+        close("blue", box, flat(0, 0, 255), 0.005);
+        close("stripes", box, noisy, most);
+        close("ramp", box, [](int x, int y) { const auto v = static_cast<unsigned char>((x + y) * 255 / (W + H)); return Pixel{v, v, v, 255}; }, most);
+        close("half", box, [](int x, int) { return x < 330 ? Pixel{0, 0, 0, 255} : Pixel{255, 255, 255, 255}; }, most);
+    }
+    // Only what lies under the card counts, and white around a thin bar hardly bleeds in.
+    for (const auto& box : {cardPx, bar})
+        close("black on white", box, [&](int x, int y) { return x >= box.x0 - 1 && y >= box.y0 - 1 && x <= box.x1 && y <= box.y1 ? Pixel{0, 0, 0, 255} : Pixel{255, 255, 255, 255}; }, 0.12);
+    std::printf("  over busy backdrops: at most %.3f from the mean of the pixels\n", worst);
+
+    { // with patience it is there without a poll, or a flush by the caller
+        const auto i = island(Style::neutral, Profile::balancedOptical);
+        Canvas canvas(flat(255, 255, 255));
+        CacheEntry entry;
+        StateGuard guard;
+        CHECK(fill(gl, entry, i.key, {canvas.fbo, canvas.texture, W, H, everything, everything}) == Result::ok);
+        CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(9, 0));
+        gl.release(entry.levels);
+        const auto read = gl.collectLuma(2'000'000'000);
+        CHECK(read.size() == 1 && read[0].owner == 9 && read[0].cells[0].luma > 0.99F && !gl.lumaPending());
+    }
+
+    // Many cards come back in one read, in order. A third request of one surface replaces its first. A forgotten one is nobody's.
+    const auto i = island(Style::neutral, Profile::balancedOptical);
+    Canvas canvas(flat(255, 255, 255));
+    CacheEntry entry;
+    const u64 reads = gl.counters.lumaReads;
+    {
+        StateGuard guard;
+        CHECK(fill(gl, entry, i.key, {canvas.fbo, canvas.texture, W, H, everything, everything}) == Result::ok);
+        CHECK(!gl.submitLuma(1, 0)); // nothing measured
+        for (u32 n = 1; n <= maxCards; ++n) {
+            auto key = i.key;
+            key.card = n;
+            CHECK(gl.sampleLuma(key, i.paint, entry.levels.quarter));
+        }
+        CHECK(!gl.sampleLuma(i.key, i.paint, entry.levels.quarter)); // full
+        CHECK(gl.submitLuma(1, 0));
+        for (int n = 0; n < 4; ++n)
+            CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(2, n));
+        CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(3, 0));
+        gl.forgetLuma(3);
+        gl.release(entry.levels);
+    }
+    const auto all = awaitLuma(gl);
+    CHECK(all.size() == 4 && gl.counters.lumaReads == reads + 4);
+    if (all.size() == 4) {
+        CHECK(all[0].owner == 1 && all[0].cells.size() == maxCards);
+        for (u32 n = 0; n < all[0].cells.size(); ++n)
+            CHECK(all[0].cells[n].card == n + 1 && all[0].cells[n].luma > 0.995F);
+        CHECK(all[1].owner == 2 && all[1].output == 2 && all[2].owner == 2 && all[2].output == 3 && all[3].owner == 0);
+    }
+    CHECK(gl.collectLuma().empty() && gl.counters.lumaReads == reads + 4);
+}
+
+// Light glass turns into dark glass without a jump, and is exactly either at the ends.
+void lightToDark(GlesPipeline& gl) {
+    for (const auto profile : {Profile::clearLiquid, Profile::balancedOptical, Profile::focusedSheet}) {
+        const auto i = island(Style::neutral, profile);
+        CHECK(gl.prepare(variantFor(i.lens)));
+        gl.view = {1, pointerLight(150, 110, 320, 200, 400, 200, restingLight), 1};
+        CacheEntry entry;
+        {
+            Canvas canvas(noisy);
+            StateGuard guard;
+            CHECK(fill(gl, entry, i.key, {canvas.fbo, canvas.texture, W, H, everything, everything}) == Result::ok);
+        }
+        const auto shoot = [&](const FinishBlock& block) {
+            Canvas canvas(noisy);
+            {
+                StateGuard guard;
+                CHECK(gl.finishWithBlock({canvas.fbo, canvas.texture, W, H, everything, everything}, i, entry.levels, block) == Result::ok);
+            }
+            return canvas.read();
+        };
+        const auto fixed = [&](Style style) { return shoot(finishBlock(island(style, profile).lens, defaultPalette(), i.paint, i.key.tile, gl.view)); };
+        const auto at = [&](float m) { return shoot(finishBlock(i.lens, i.paint, i.key.tile, gl.view, m)); };
+        const auto light = fixed(Style::darkInk), dark = fixed(Style::lightInk);
+        CHECK(at(0) == light && at(1) == dark);
+        auto last = light;
+        int step = 0, whole = 0, outside = 0;
+        for (int k = 1; k <= 50; ++k) {
+            const auto next = at(static_cast<float>(k) / 50);
+            for (std::size_t p = 0; p < next.size(); ++p)
+                for (std::size_t c = 0; c < 3; ++c) {
+                    step = std::max(step, std::abs(next[p][c] - last[p][c]));
+                    whole = std::max(whole, std::abs(dark[p][c] - light[p][c]));
+                    outside = std::max({outside, std::min(light[p][c], dark[p][c]) - next[p][c], next[p][c] - std::max(light[p][c], dark[p][c])});
+                }
+            last = next;
+        }
+        std::printf("  light to dark, profile %d: %d/255 apart, at most %d in a fiftieth of the way, %d past either end\n", int(profile), whole, step, outside);
+        CHECK(step <= std::max(12, whole / 8));
+        StateGuard guard;
+        gl.release(entry.levels);
+    }
+    gl.view = {};
+}
+
 void stateGuard(GlesPipeline& gl) {
     Canvas canvas([](int, int) { return Pixel{9, 9, 9, 255}; });
     u32 vao = 0, sampler = 0;
@@ -541,11 +696,18 @@ void stateGuard(GlesPipeline& gl) {
     glBlendEquation(GL_FUNC_SUBTRACT);
     glColorMask(1, 0, 1, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, canvas.fbo);
+    u32 pack = 0;
+    glGenBuffers(1, &pack);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
+    glPixelStorei(GL_PACK_ALIGNMENT, 2);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 77);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 3);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 5);
     const auto state = [] {
         std::vector<GLint> v;
         for (const GLenum e : {GL_CURRENT_PROGRAM, GL_VERTEX_ARRAY_BINDING, GL_DRAW_FRAMEBUFFER_BINDING, GL_READ_FRAMEBUFFER_BINDING, GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB,
                                GL_BLEND_SRC_ALPHA, GL_BLEND_DST_ALPHA, GL_BLEND_EQUATION_RGB, GL_BLEND_EQUATION_ALPHA, GL_ACTIVE_TEXTURE, GL_SCISSOR_TEST, GL_BLEND,
-                               GL_STENCIL_TEST, GL_DEPTH_TEST, GL_CULL_FACE, GL_VIEWPORT, GL_SCISSOR_BOX, GL_COLOR_WRITEMASK}) {
+                               GL_STENCIL_TEST, GL_DEPTH_TEST, GL_CULL_FACE, GL_PIXEL_PACK_BUFFER_BINDING, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS, GL_VIEWPORT, GL_SCISSOR_BOX, GL_COLOR_WRITEMASK}) {
             std::array<GLint, 4> x{};
             glGetIntegerv(e, x.data());
             v.insert(v.end(), x.begin(), x.end());
@@ -574,11 +736,19 @@ void stateGuard(GlesPipeline& gl) {
         CHECK(gl.finish(target, i, entry.levels) == Result::ok);
         CHECK(gl.pool.bytes() == Pool::cost(u64(i.key.tile.x1 - i.key.tile.x0), u64(i.key.tile.y1 - i.key.tile.y0)));
         CHECK(entry.levels.quarter.width * 2 == entry.levels.half.width);
+        CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(1, 0));
         gl.release(entry.levels);
         gl.pool.trim();
         CHECK(gl.pool.bytes() == 0);
     }
     CHECK(state() == before);
+    const auto read = awaitLuma(gl); // outside of any guard, as the timer does
+    CHECK(read.size() == 1 && std::abs(read[0].cells[0].luma - 9 / 255.0F) < 0.005F);
+    CHECK(state() == before);
+    for (const GLenum e : {GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS})
+        glPixelStorei(e, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glDeleteBuffers(1, &pack);
 }
 
 // Per-card invAlpha smoothly blends Liquid Glass over the backdrop with 0 D1/D2 rebuilds
@@ -766,6 +936,116 @@ void rimRepaint(GlesPipeline& gl) {
     gl.view = {};
 }
 
+// The light runs round every corner and flank as evenly as along an edge: nothing cuts it off, no
+// dark notch parts it, and a pointer one point further on never makes it jump.
+void rimContinuity(GlesPipeline& gl) {
+    const std::vector<Rect> all{{0, 0, Monitor::w, Monitor::h}};
+    struct Step { double x, y, nx, ny; }; // a point of the outline in pixels, and the way out
+    const auto outline = [](const Shape& s) { // clockwise from the top left corner, about a third of a point apart
+        std::vector<Step> out;
+        const double cx = s.x + s.w / 2, cy = s.y + s.h / 2, ix = s.w / 2 - s.r, iy = s.h / 2 - s.r;
+        const auto add = [&](double x, double y, double nx, double ny) {
+            out.push_back({(cx + x) * s.scale, (cy + y) * s.scale, nx / std::hypot(nx, ny), ny / std::hypot(nx, ny)});
+        };
+        for (int k = 0; k < 4; ++k) { // a corner, then the edge after it
+            const double sx = k == 0 || k == 3 ? -1 : 1, sy = k < 2 ? -1 : 1;
+            const int arc = static_cast<int>(6 * s.r);
+            double px = 0, py = 0, walked = 1; // evenly spaced: the curve is slow near its two ends
+            for (int i = 0; i <= 40 * arc; ++i) {
+                const double t = std::numbers::pi / 2 * i / (40 * arc), a = k % 2 ? std::numbers::pi / 2 - t : t;
+                const double u = std::pow(std::max(std::cos(a), 0.0), 2 / s.power), v = std::pow(std::max(std::sin(a), 0.0), 2 / s.power);
+                walked += i ? s.r * std::hypot(u - px, v - py) : 0;
+                px = u, py = v;
+                if (walked >= 1.0 / 3) {
+                    walked = 0;
+                    add(sx * (ix + s.r * u), sy * (iy + s.r * v), sx * std::pow(u, s.power - 1), sy * std::pow(v, s.power - 1));
+                }
+            }
+            const double length = 2 * (k % 2 ? iy : ix);
+            for (double l = 1.0 / 3; l < length; l += 1.0 / 3)
+                k == 0 ? add(l - ix, -iy - s.r, 0, -1) : k == 1 ? add(ix + s.r, l - iy, 1, 0) : k == 2 ? add(ix - l, iy + s.r, 0, 1) : add(-ix - s.r, iy - l, -1, 0);
+        }
+        return out;
+    };
+    // The mean level over the five pixels of the rim, then over two points along it: free of the pixel grid.
+    const auto rim = [](const std::vector<Pixel>& image, const std::vector<Step>& path) {
+        const auto level = [&](int x, int y) { return static_cast<double>(image[static_cast<std::size_t>(y * Monitor::w + x)][1]); };
+        std::vector<double> raw(path.size()), out(path.size());
+        for (std::size_t i = 0; i < path.size(); ++i)
+            for (int k = 0; k <= 20; ++k) {
+                const double depth = -1 + 0.25 * k, x = path[i].x - path[i].nx * depth - 0.5, y = path[i].y - path[i].ny * depth - 0.5;
+                const int x0 = static_cast<int>(std::floor(x)), y0 = static_cast<int>(std::floor(y));
+                const double fx = x - x0, fy = y - y0;
+                raw[i] += ((level(x0, y0) * (1 - fx) + level(x0 + 1, y0) * fx) * (1 - fy) + (level(x0, y0 + 1) * (1 - fx) + level(x0 + 1, y0 + 1) * fx) * fy) / 21;
+            }
+        for (std::size_t i = 0; i < path.size(); ++i)
+            for (std::size_t k = 0; k < 7; ++k)
+                out[i] += raw[(i + k + path.size() - 3) % path.size()] / 7;
+        return out;
+    };
+    const Monitor night([](int, int) { return Pixel{0, 0, 0, 255}; }), day([](int, int) { return Pixel{128, 128, 128, 255}; });
+    for (const auto& s : {Shape{"pill", 60, 60, 360, 46, 23, 4, Profile::balancedOptical, 1.5F}, Shape{"card", 60, 60, 344, 180, 14, 4, Profile::balancedOptical, 1.5F},
+                          Shape{"tall card", 60, 60, 420, 480, 14, 4, Profile::focusedSheet, 1.5F}, Shape{"capsule", 60, 60, 220, 64, 32, 2, Profile::balancedOptical, 1.5F}})
+        for (const auto style : {Style::darkInk, Style::lightInk}) {
+            const bool dark = style == Style::lightInk;
+            const Monitor& screen = dark ? night : day;
+            const auto i = place(s, style);
+            const auto path = outline(s);
+            CHECK(gl.prepare(variantFor(i.lens)));
+            CacheEntry entry;
+            screen.restore(all);
+            {
+                StateGuard guard;
+                CHECK(fill(gl, entry, i.key, screen.target(all)) == Result::ok);
+            }
+            const auto lit = [&](double px, double py) { // the pointer from the top left corner of the card
+                gl.view = {s.scale, pointerLight(s.x + px, s.y + py, s.x + s.w / 2, s.y + s.h / 2, s.w, s.h, restingLight), 1};
+                const std::vector<Rect> only{i.paint};
+                screen.restore(only);
+                {
+                    StateGuard guard;
+                    CHECK(gl.finish(screen.target(only), i, entry.levels) == Result::ok);
+                }
+                return rim(screen.read(), path);
+            };
+            const std::size_t n = path.size(), reach = 135; // 45 points
+            double steepest = 0, deepest = 0, jump = 0, range = 1e9;
+            for (const auto& [px, py] : {std::pair{40.0, -16.0}, {-12.0, -12.0}, {-16.0, std::min(40.0, s.h / 2)}, {18.0, 14.0}, {-30.0, -200.0}, {s.w + 9, s.h - 10}, {s.w / 2, s.h / 2}}) {
+                const auto at = lit(px, py);
+                const auto [low, high] = std::ranges::minmax(at);
+                range = std::min(range, high - low);
+                for (std::size_t k = 0; k < n; ++k) {
+                    steepest = std::max(steepest, std::abs(at[(k + 18) % n] - at[k])); // over 6 points
+                    double before = 0, after = 0; // a notch: brighter on both sides of it
+                    for (std::size_t m = 1; m <= reach; m += 3)
+                        before = std::max(before, at[(k + n - m) % n]), after = std::max(after, at[(k + m) % n]);
+                    deepest = std::max(deepest, std::min(before, after) - at[k]);
+                }
+            }
+            // In steps of a point: round the corner, and over it into the card.
+            std::vector<double> last;
+            const auto walk = [&](double px, double py) {
+                auto now = lit(px, py);
+                for (std::size_t k = 0; k < last.size(); ++k)
+                    jump = std::max(jump, std::abs(now[k] - last[k]));
+                last = std::move(now);
+            };
+            for (int k = 0; k <= 24; ++k)
+                walk(-9 + 0.7 * std::max(k - 12, 0) * 1.4, -9 + 0.7 * std::max(12 - k, 0) * 1.4);
+            last.clear();
+            for (int k = -12; k <= 22; ++k)
+                walk(0.7 * k, 0.7 * k);
+            std::printf("  rim light, %s %s: steepest %.1f/255 over 6 pt, deepest notch %.1f, %.1f per point of pointer\n", s.name, dark ? "dark" : "light", steepest, deepest, jump);
+            CHECK(!dark || range > 25); // there is a light to follow
+            CHECK(steepest < (dark ? 10 : 5.5));
+            CHECK(deepest < (dark ? 7 : 4.5));
+            CHECK(jump < 4);
+            StateGuard guard;
+            gl.release(entry.levels);
+        }
+    gl.view = {};
+}
+
 // Colors behind light glass stay colors, and gray stays what it was: no shade is added anywhere on the card.
 void vibrance(GlesPipeline& gl) {
     namespace was = lumen::darkReference;
@@ -946,10 +1226,13 @@ int main() {
         pointerOrbit(gl);
         bevelCatchlight(gl);
         rimRepaint(gl);
+        rimContinuity(gl);
         vibrance(gl);
         darkUnchanged(gl);
         scaleAnimation(gl);
         perCardOpacityFade(gl);
+        lightToDark(gl);
+        backdropLuma(gl);
         stateGuard(gl);
         CHECK(gl.counters.errors == 0);
     }

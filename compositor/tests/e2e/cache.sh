@@ -10,10 +10,10 @@ expect "native blur suppressed for the owner (rule asks for blur)" "${S[blur_sup
 sleep 1
 
 echo "settled, 3 seconds"; delta sleep 3
-expect "zero idle" "D[d1] == 0 && D[d2] == 0 && D[finish] == 0 && D[frames] == 0 && D[frames_requested] == 0 && ${S[timers]} == 0 && ${S[wakeups]} == 0"
+expect "zero idle" "D[d1] == 0 && D[d2] == 0 && D[finish] == 0 && D[frames] == 0 && D[frames_requested] == 0 && D[luma_reads] == 0 && ${S[timers]} == 0 && D[wakeups] == 0"
 
 echo "own text repaint"; delta say glass text
-expect "foreground text alone rebuilds nothing" "D[d1] == 0 && D[d2] == 0 && D[finish] > 0 && D[cache_hits] > 0"
+expect "foreground text alone rebuilds nothing" "D[d1] == 0 && D[d2] == 0 && D[finish] > 0 && D[cache_hits] > 0 && D[luma_reads] == 0"
 echo "own text repaint, 10 times"; delta bash -c "for i in 1 2 3 4 5 6 7 8 9 10; do echo text >&${fd_glass}; sleep .06; done; sleep .3"
 expect "still nothing after ten" "D[d1] == 0 && D[d2] == 0"
 

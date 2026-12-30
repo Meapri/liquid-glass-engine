@@ -1,7 +1,10 @@
 #define _GNU_SOURCE
 // E2E client. Reads commands from stdin, prints every glass event.
-//   client window  PATTERN          xdg_toplevel: stripes | white | black | text
+//   client window  PATTERN          xdg_toplevel: stripes | white | black | gray | text | split (black above 540)
 //   client glass   light|dark [popup]   layer surface with three analytic cards
+// GLASS_LATE=1 asks before it maps and draws nothing before the answer, as a shell's panel does: `unmap` and
+// `remap` close and open it. Its ink is what it was told.
+// GLASS_V1=1 binds version 1 of the glass protocol, as clients from before backdrop_tone do.
 #include "lumen-glass-v1-client.h"
 #include "viewporter-client.h"
 #include "wlr-layer-shell-client.h"
@@ -33,7 +36,7 @@ static int width = 1280, height = 800, configured, dark, use_frame = 1;
 static const char* pattern = "";
 static uint64_t serial;
 static char revision[80] = "";
-static int counter, blank;
+static int counter, blank, late;
 
 struct card { uint32_t id; double x, y, w, h, r; int power; uint32_t profile; int ink; uint32_t inv_alpha; };
 static struct card cards[] = {
@@ -79,8 +82,9 @@ static void paint_window(void) {
     cairo_t* c = cairo_create(image);
     cairo_scale(c, SCALE, SCALE);
     const int stripes = !strcmp(pattern, "stripes");
-    hex(c, !strcmp(pattern, "black") ? 0x000000 : 0xffffff, 1);
+    hex(c, !strcmp(pattern, "black") ? 0x000000 : !strcmp(pattern, "gray") ? 0x808080 : 0xffffff, 1);
     cairo_paint(c);
+    if (!strcmp(pattern, "split")) { hex(c, 0x000000, 1); cairo_rectangle(c, 0, 0, width, 540); cairo_fill(c); }
     if (stripes)
         for (int i = 0; i * 40 < width; ++i) {
             hex(c, colors[i % 8], 1);
@@ -133,11 +137,16 @@ static void replace(uint32_t phase) {
     wl_array_release(&a);
 }
 
-static void prepared(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo) { (void)d; (void)g; (void)hi; printf("prepared %u\n", lo); }
+static void prepared(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo) {
+    (void)d; (void)hi;
+    printf("prepared %u\n", lo);
+    if (late && g == glass) { replace(1); paint_glass(); attach(NULL); wl_surface_commit(surface); }
+}
 static void active(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo) { (void)d; (void)g; (void)hi; printf("active %u\n", lo); }
 static void rejected(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo, uint32_t r) { (void)d; (void)g; (void)hi; printf("rejected %u reason %u\n", lo, r); }
 static void revoked(void* d, struct lumen_glass_surface_v1* g, uint32_t r) { (void)d; (void)g; printf("revoked reason %u\n", r); }
-static const struct lumen_glass_surface_v1_listener glass_listener = {prepared, active, rejected, revoked};
+static void backdrop_tone(void* d, struct lumen_glass_surface_v1* g, uint32_t tone, uint32_t luma) { (void)d; (void)g; if (late) dark = tone == 1; printf("tone %s %u\n", tone ? "dark" : "light", luma); }
+static const struct lumen_glass_surface_v1_listener glass_listener = {prepared, active, rejected, revoked, backdrop_tone};
 
 static void bind_glass(void) {
     if (!manager || !surface || strcmp(pattern, "")) return;
@@ -161,7 +170,7 @@ static void layer_configure(void* d, struct zwlr_layer_surface_v1* l, uint32_t s
     zwlr_layer_surface_v1_ack_configure(l, s);
     if (configured++) return;
     resize((int)w, (int)h);
-    show();
+    if (late) replace(0); else show();
 }
 static void layer_closed(void* d, struct zwlr_layer_surface_v1* l) { (void)d; (void)l; printf("closed\n"); }
 static const struct zwlr_layer_surface_v1_listener layer_listener = {layer_configure, layer_closed};
@@ -183,7 +192,7 @@ static void global(void* d, struct wl_registry* r, uint32_t name, const char* i,
     else if (!strcmp(i, "xdg_wm_base")) { wm = wl_registry_bind(r, name, &xdg_wm_base_interface, v < 5 ? v : 5); xdg_wm_base_add_listener(wm, &wm_listener, NULL); }
     else if (!strcmp(i, "zwlr_layer_shell_v1")) layers = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, 1);
     else if (!strcmp(i, "lumen_glass_manager_v1")) {
-        manager = wl_registry_bind(r, name, &lumen_glass_manager_v1_interface, 1);
+        manager = wl_registry_bind(r, name, &lumen_glass_manager_v1_interface, v < 2 || getenv("GLASS_V1") ? 1 : 2);
         manager_name = name;
         printf("glass global added\n");
         bind_glass();
@@ -219,7 +228,7 @@ static void pop_replace(uint32_t phase) {
     wl_surface_commit(pop_surface);
 }
 static void pop_prepared(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo) { prepared(d, g, hi, lo); pop_replace(1); }
-static const struct lumen_glass_surface_v1_listener pop_listener = {pop_prepared, active, rejected, revoked};
+static const struct lumen_glass_surface_v1_listener pop_listener = {pop_prepared, active, rejected, revoked, backdrop_tone};
 static void pop_xdg_configure(void* d, struct xdg_surface* x, uint32_t s) {
     (void)d;
     xdg_surface_ack_configure(x, s);
@@ -265,6 +274,7 @@ static void command(char* line) {
     else if (!strcmp(line, "wrong-size")) { width += 1; replace(1); width -= 1; wl_surface_commit(surface); }
     else if (!strcmp(line, "clear")) { replace(2); wl_surface_commit(surface); }
     else if (!strcmp(line, "unmap")) { wl_surface_attach(surface, NULL, 0, 0); wl_surface_commit(surface); }
+    else if (!strcmp(line, "remap")) { configured = 0; wl_surface_commit(surface); }
     else if (!strcmp(line, "popup-open")) open_popup();
     else if (!strcmp(line, "popup-close")) close_popup();
     else if (!strcmp(line, "blank")) { blank = !blank; paint_glass(); attach(NULL); wl_surface_commit(surface); } // no labels, to measure the glass
@@ -313,6 +323,7 @@ int main(int argc, char** argv) {
     if (argc < 3 || !(display = wl_display_connect(NULL))) return 1;
     struct wl_registry* registry = wl_display_get_registry(display);
     const int window = !strcmp(argv[1], "window");
+    late = !!getenv("GLASS_LATE");
     if (window) pattern = argv[2]; else dark = !strcmp(argv[2], "dark");
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);

@@ -5,6 +5,7 @@
 #include <GLES3/gl32.h>
 
 #include <cmath>
+#include <utility>
 
 namespace lumen::glass {
 
@@ -124,12 +125,41 @@ StateGuard::~StateGuard() {
     }
 }
 
+constexpr std::array<GLenum, 4> packStore{GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
+
+PackGuard::PackGuard() noexcept {
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer_);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_);
+    for (std::size_t i = 0; i < packStore.size(); ++i) {
+        glGetIntegerv(packStore[i], &store_[i]);
+        glPixelStorei(packStore[i], i ? 0 : 4);
+    }
+}
+
+PackGuard::~PackGuard() {
+    for (std::size_t i = 0; i < packStore.size(); ++i)
+        glPixelStorei(packStore[i], store_[i]);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_));
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(buffer_));
+}
+
 GlesPipeline::~GlesPipeline() {
     pool.clear();
+    for (auto& r : readbacks_) {
+        discard(r);
+        glDeleteBuffers(1, &r.buffer);
+    }
+    if (atlasFbo_) {
+        glDeleteFramebuffers(1, &atlasFbo_);
+        if (deleted_)
+            deleted_(atlasFbo_);
+    }
+    if (atlas_)
+        glDeleteTextures(1, &atlas_);
     for (auto& p : finish_)
         if (p.id)
             glDeleteProgram(p.id);
-    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id})
+    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id, luma_.id})
         if (id)
             glDeleteProgram(id);
     for (const u32 id : {linear_, trilinear_})
@@ -142,8 +172,10 @@ GlesPipeline::~GlesPipeline() {
 void GlesPipeline::loseContext() noexcept {
     pool.forget();
     finish_ = {};
-    interior_ = interiorQuarter_ = interiorPlain_ = capture_ = binomial_ = {};
-    vao_ = linear_ = trilinear_ = 0;
+    interior_ = interiorQuarter_ = interiorPlain_ = capture_ = binomial_ = luma_ = {};
+    vao_ = linear_ = trilinear_ = atlas_ = atlasFbo_ = 0;
+    cells_.clear();
+    readbacks_.clear();
 }
 
 Result GlesPipeline::check() noexcept {
@@ -199,6 +231,7 @@ bool GlesPipeline::build(Program& out, const char* fragment, const std::string& 
     p.origin = glGetUniformLocation(p.id, "origin");
     p.block = glGetUniformLocation(p.id, "u");
     p.aux = glGetUniformLocation(p.id, "aux");
+    p.lod = glGetUniformLocation(p.id, "lod");
     glUseProgram(p.id);
     glUniform1i(glGetUniformLocation(p.id, "source"), 0);
     glUniform1i(glGetUniformLocation(p.id, "halfLevel"), 0);
@@ -224,7 +257,28 @@ bool GlesPipeline::objects() noexcept {
         (binomial_.id || build(binomial_, shaders::down, "#define LG_CAPTURE 0\n")) &&
         (interior_.id || build(interior_, shaders::interior, "#define LG_QUARTER_ONLY 0\n#define LG_PLAIN_INTERIOR 0\n")) &&
         (interiorQuarter_.id || build(interiorQuarter_, shaders::interior, "#define LG_QUARTER_ONLY 1\n#define LG_PLAIN_INTERIOR 0\n")) &&
-        (interiorPlain_.id || build(interiorPlain_, shaders::interior, "#define LG_QUARTER_ONLY 0\n#define LG_PLAIN_INTERIOR 1\n"));
+        (interiorPlain_.id || build(interiorPlain_, shaders::interior, "#define LG_QUARTER_ONLY 0\n#define LG_PLAIN_INTERIOR 1\n")) &&
+        lumaObjects();
+}
+
+// One 4 x 4 cell for each card of a surface, four rows of sixteen.
+constexpr i32 lumaCell = 4, lumaColumns = 16, atlasWidth = lumaColumns * lumaCell,
+              atlasHeight = static_cast<i32>(maxCards) / lumaColumns * lumaCell;
+constexpr GLsizeiptr atlasBytes = atlasWidth * atlasHeight * 4;
+
+bool GlesPipeline::lumaObjects() noexcept {
+    if (!luma_.id && !build(luma_, shaders::luma, ""))
+        return false;
+    if (atlasFbo_)
+        return true;
+    glGenTextures(1, &atlas_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, atlas_);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, atlasWidth, atlasHeight);
+    glGenFramebuffers(1, &atlasFbo_);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, atlasFbo_);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, atlas_, 0);
+    return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
 bool GlesPipeline::prepare(u32 variant) noexcept {
@@ -360,6 +414,149 @@ Result GlesPipeline::downQuarter(const Level& half, const Level& quarter) noexce
     }
     return passed();
 }
+
+// ---- backdrop luminance --------------------------------------------------
+
+bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& quarter) noexcept {
+    const Rect under = paint.clip(key.read);
+    if (!luma_.id || !atlasFbo_ || !quarter.texture || under.empty() || key.tile.empty() || cells_.size() >= maxCards)
+        return false;
+    const i32 slot = static_cast<i32>(cells_.size());
+    try {
+        cells_.push_back({key.card, 0});
+    } catch (...) {
+        return false;
+    }
+    const auto x = static_cast<float>(slot % lumaColumns * lumaCell), y = static_cast<float>(slot / lumaColumns * lumaCell);
+    const auto w = static_cast<float>(key.tile.x1 - key.tile.x0), h = static_cast<float>(key.tile.y1 - key.tile.y0);
+    const float across = static_cast<float>(std::min(under.x1 - under.x0, under.y1 - under.y0)), along = static_cast<float>(std::max(under.x1 - under.x0, under.y1 - under.y0));
+    // What lies beside a thin bar must not count for it. The quarter level already spreads ten pixels, so
+    // the taps keep that far inside, and their texels are as wide as they lie apart (32 on a side) but
+    // no wider than an eighth of the short side.
+    const float inset = std::min(10.0F, across / 8), texel = std::min(along / 32, across / 8) / 4;
+    const float left = static_cast<float>(under.x0 - key.tile.x0) + inset, top = static_cast<float>(under.y0 - key.tile.y0) + inset;
+    const float width = static_cast<float>(under.x1 - under.x0) - 2 * inset, height = static_cast<float>(under.y1 - under.y0) - 2 * inset;
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, atlasFbo_);
+    glViewport(0, 0, atlasWidth, atlasHeight);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, quarter.texture);
+    glBindSampler(0, trilinear_);
+    glBindVertexArray(vao_);
+    glUseProgram(luma_.id);
+    glUniform4f(luma_.rect, x, y, x + lumaCell, y + lumaCell);
+    glUniform2f(luma_.extent, atlasWidth, atlasHeight);
+    glUniform2f(luma_.origin, x, y);
+    glUniform4f(luma_.window, left / w, top / h, width / w, height / h);
+    glUniform1f(luma_.lod, std::log2(std::max(texel, 1.0F)));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    return passed() == Result::ok;
+}
+
+bool GlesPipeline::submitLuma(u64 owner, std::int64_t output) noexcept try {
+    if (cells_.empty())
+        return false;
+    // Two on the way for one surface are enough, a third replaces the older: the newest backdrop always comes back.
+    Readback *free = nullptr, *oldest = nullptr;
+    std::size_t mine = 0;
+    for (auto& r : readbacks_)
+        if (!r.fence)
+            free = &r;
+        else if (r.what.owner == owner) {
+            ++mine;
+            if (!oldest || r.order < oldest->order)
+                oldest = &r;
+        }
+    auto* slot = mine >= 2 ? oldest : free ? free : &readbacks_.emplace_back();
+    discard(*slot);
+    const PackGuard guard;
+    if (!slot->buffer) {
+        glGenBuffers(1, &slot->buffer);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot->buffer);
+        glBufferData(GL_PIXEL_PACK_BUFFER, atlasBytes, nullptr, GL_STREAM_READ);
+    } else
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot->buffer);
+    const auto count = static_cast<i32>(cells_.size());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, atlasFbo_);
+    glReadPixels(0, 0, std::min(count, lumaColumns) * lumaCell, (count + lumaColumns - 1) / lumaColumns * lumaCell, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    slot->what = {owner, output, std::exchange(cells_, {})};
+    slot->order = ++readbackOrder_;
+    slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    return passed() == Result::ok && slot->fence;
+} catch (...) {
+    cells_.clear();
+    return false;
+}
+
+std::vector<LumaRead> GlesPipeline::collectLuma(u64 patience) noexcept try {
+    std::vector<LumaRead> out;
+    if (!lumaPending())
+        return out;
+    const PackGuard guard;
+    for (;;) {
+        Readback* next = nullptr;
+        for (auto& r : readbacks_)
+            if (r.fence && (!next || r.order < next->order))
+                next = &r;
+        if (!next)
+            break;
+        const GLenum state = glClientWaitSync(next->fence, patience ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, patience);
+        if (state == GL_TIMEOUT_EXPIRED)
+            break; // and so are all younger ones
+        auto what = std::move(next->what);
+        discard(*next);
+        if (state != GL_ALREADY_SIGNALED && state != GL_CONDITION_SATISFIED) {
+            ++counters.errors;
+            continue;
+        }
+        const auto count = static_cast<i32>(what.cells.size());
+        const i32 stride = std::min(count, lumaColumns) * lumaCell, rows = (count + lumaColumns - 1) / lumaColumns * lumaCell;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, next->buffer);
+        const auto* texels = static_cast<const unsigned char*>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, GLsizeiptr{stride} * rows * 4, GL_MAP_READ_BIT));
+        if (!texels) {
+            ++counters.errors;
+            continue;
+        }
+        for (i32 i = 0; i < count; ++i) {
+            std::array<u32, 3> sum{};
+            for (i32 k = 0; k < lumaCell * lumaCell; ++k) {
+                const i32 x = i % lumaColumns * lumaCell + k % lumaCell, y = i / lumaColumns * lumaCell + k / lumaCell;
+                for (std::size_t c = 0; c < 3; ++c)
+                    sum[c] += texels[static_cast<std::size_t>((y * stride + x) * 4) + c];
+            }
+            constexpr float full = 255.0F * lumaCell * lumaCell;
+            what.cells[static_cast<std::size_t>(i)].luma =
+                std::clamp((0.2126F * static_cast<float>(sum[0]) + 0.7152F * static_cast<float>(sum[1]) + 0.0722F * static_cast<float>(sum[2])) / full, 0.0F, 1.0F);
+        }
+        if (!glUnmapBuffer(GL_PIXEL_PACK_BUFFER))
+            continue; // the contents were lost
+        ++counters.lumaReads;
+        out.push_back(std::move(what));
+    }
+    (void)passed();
+    return out;
+} catch (...) {
+    return {};
+}
+
+bool GlesPipeline::lumaPending() const noexcept {
+    return std::ranges::any_of(readbacks_, [](const Readback& r) { return r.fence != nullptr; });
+}
+
+void GlesPipeline::discard(Readback& r) noexcept {
+    if (r.fence)
+        glDeleteSync(r.fence);
+    r.fence = nullptr;
+}
+
+void GlesPipeline::forgetLuma(u64 owner) noexcept {
+    for (auto& r : readbacks_)
+        if (r.what.owner == owner)
+            r.what.owner = 0;
+}
+
+// ---- finish --------------------------------------------------------------
 
 Result GlesPipeline::finish(const Target& target, const Island& island, const Pyramid& levels) noexcept {
     return finishWithBlock(target, island, levels,

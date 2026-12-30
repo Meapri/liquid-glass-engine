@@ -106,7 +106,7 @@ static void get_surface(struct wl_client* client, struct wl_resource* manager, u
     wl_list_insert(&bindings, &b->link);
     wl_resource_set_implementation(resource, &surface_impl, b, binding_free);
     if (live)
-        events->created(events_data, b->generation, surface);
+        events->created(events_data, b->generation, surface, (uint32_t)wl_resource_get_version(resource));
 }
 
 static const struct lumen_glass_manager_v1_interface manager_impl = {.destroy = destroy_request, .get_surface = get_surface};
@@ -133,7 +133,7 @@ static int api_publish(struct wl_display* display) {
     if (retired)
         wl_global_destroy(retired);
     retired = NULL;
-    global = wl_global_create(display, &lumen_glass_manager_v1_interface, 1, &global, bind_manager);
+    global = wl_global_create(display, &lumen_glass_manager_v1_interface, 2, &global, bind_manager);
     return global ? 0 : -1;
 }
 
@@ -176,8 +176,14 @@ static void api_revoked(uint64_t generation, uint32_t reason) {
     if (b)
         lumen_glass_surface_v1_send_revoked(b->resource, reason);
 }
+static void api_backdrop_tone(uint64_t generation, uint32_t tone, uint32_t luma_fixed) {
+    struct binding* b = find(generation);
+    // An event a client did not bind would end its connection.
+    if (b && wl_resource_get_version(b->resource) >= LUMEN_GLASS_SURFACE_V1_BACKDROP_TONE_SINCE_VERSION)
+        lumen_glass_surface_v1_send_backdrop_tone(b->resource, tone, luma_fixed);
+}
 
-__attribute__((visibility("default"))) const struct lumen_glass_shim_api lumen_glass_shim_api_1 = {
+__attribute__((visibility("default"))) const struct lumen_glass_shim_api lumen_glass_shim_api_2 = {
     .start = api_start,
     .stop = api_stop,
     .publish = api_publish,
@@ -186,4 +192,5 @@ __attribute__((visibility("default"))) const struct lumen_glass_shim_api lumen_g
     .active = api_active,
     .rejected = api_rejected,
     .revoked = api_revoked,
+    .backdrop_tone = api_backdrop_tone,
 };

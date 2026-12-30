@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <numbers>
+#include <utility>
 
 namespace lumen::glass {
 
@@ -165,7 +166,7 @@ ResolvedGlass resolveRegular(double m, bool dark, double tint) noexcept {
     g.bleedWhite = dark ? 0.5 : 1;
     g.bleedBlack = dark ? 0.125 : 0.9;
     g.bleedSaturation = dark ? 1 : 1.2;
-    g.bleedDarkenBlend = !dark;
+    g.bleedDarkenBlend = dark ? 0 : 1;
     g.ringShadowWidth = 4;
     g.ringShadowBlurRadius = 5;
     g.ringShadowOffset = 8;
@@ -235,6 +236,30 @@ ResolvedGlass resolveGlass(Profile p, double width, double height, bool dark, do
     return g;
 }
 
+ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& dark, double darkMix) noexcept {
+    if (!(darkMix > 0))
+        return light;
+    if (darkMix >= 1)
+        return dark;
+    using G = ResolvedGlass;
+    static constexpr std::array fields{
+        &G::gradientOvalization, &G::innerRefractionAmount, &G::innerRefractionHeight, &G::outerRefractionAmount,
+        &G::outerRefractionHeight, &G::outerRefractionDistance, &G::outerRefractionOpacity, &G::blurRadius, &G::blurDistance,
+        &G::blurDistance1, &G::blurOpacity0, &G::blurOpacity1, &G::blurOpacity2, &G::blurOpacity3, &G::blurFillRadius,
+        &G::blurFillDarkenOpacity, &G::blurFillLightenOpacity, &G::blurFillNormalOpacity, &G::faceWhite, &G::faceBlack,
+        &G::faceSaturation, &G::faceFillOpacity, &G::faceFillWhite, &G::faceOpacity, &G::faceMaxLuminance, &G::bleed,
+        &G::bleedBlurRadius, &G::bleedOpacity, &G::bleedDistance, &G::bleedWhite, &G::bleedBlack, &G::bleedSaturation,
+        &G::bleedDarkenBlend, &G::ringShadowWidth, &G::ringShadowBlurRadius, &G::ringShadowOffset, &G::ringShadowOpacity,
+        &G::ringShadowMask, &G::lightingAmount, &G::lightingHeight, &G::lightingSpread, &G::lightingOffset,
+        &G::lightingColorBias, &G::highlightSpread, &G::aberrationAmount, &G::aberrationHeight, &G::aberrationAngle,
+        &G::fixedBackdropScale};
+    static_assert(sizeof(G) == fields.size() * sizeof(double)); // a new field must fade too
+    G g;
+    for (const auto field : fields)
+        g.*field = mixed(light.*field, dark.*field, darkMix);
+    return g;
+}
+
 double backdropScale(const ResolvedGlass& g) noexcept {
     if (g.fixedBackdropScale > 0)
         return g.fixedBackdropScale;
@@ -291,6 +316,31 @@ Direction towards(Direction light, double w, double h) noexcept {
     if (!(length > 1e-3))
         return {-std::numbers::sqrt2_v<float> / 2, -std::numbers::sqrt2_v<float> / 2};
     return {static_cast<float>(x / length), static_cast<float>(y / length)};
+}
+} // namespace
+
+namespace {
+// From a point to the outline of a rounded box, both relative to its center. The corner is the
+// curve |x|^power + |y|^power = r^power, which leaves the circle by up to a fifth of the radius.
+double outlineDistance(double x, double y, double w, double h, double r, double power) noexcept {
+    x = std::abs(x) - 0.5 * w + r;
+    y = std::abs(y) - 0.5 * h + r;
+    if (std::min(x, y) <= 0 || r <= 0)
+        return std::abs(std::max(x, y) - r);
+    if (power == 2)
+        return std::abs(std::hypot(x, y) - r);
+    const auto away = [&](double t) { return std::hypot(x - r * std::pow(std::cos(t), 2 / power), y - r * std::pow(std::sin(t), 2 / power)); };
+    constexpr int parts = 12;
+    constexpr double step = std::numbers::pi / 2 / parts;
+    int best = 0;
+    for (int i = 1; i <= parts; ++i)
+        best = away(i * step) < away(best * step) ? i : best;
+    double from = std::max(best - 1, 0) * step, to = std::min(best + 1, parts) * step;
+    for (int i = 0; i < 16; ++i) {
+        const double a = from + (to - from) / 3, b = to - (to - from) / 3;
+        (away(a) < away(b) ? to : from) = away(a) < away(b) ? b : a;
+    }
+    return away(0.5 * (from + to));
 }
 } // namespace
 
@@ -402,15 +452,31 @@ std::array<Rect, 4> rimRegion(const FinishBlock& b, Rect paint) noexcept {
 FinishBlock finishBlock(const Lens& l, const Palette& palette, Rect paint, Rect tile, const View& view) noexcept {
     // The committed ink decides during a theme change. Palette colours never tint the glass.
     const bool dark = l.style == Style::neutral ? !palette.isLight : l.style == Style::lightInk;
+    return finishBlock(l, paint, tile, view, dark ? 1.0F : 0.0F);
+}
+
+FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, float darkMix) noexcept {
+    const float m = darkMix > 0 ? std::min(darkMix, 1.0F) : 0.0F;
+    // The endpoints are returned, never computed: static glass must not move by one bit.
+    const auto fade = [m](float light, float dark) { return m == 0 ? light : m == 1 ? dark : light + (dark - light) * m; };
+    const auto fadeRow = [&](const Row& light, const Row& dark) {
+        return Row{fade(light[0], dark[0]), fade(light[1], dark[1]), fade(light[2], dark[2]), fade(light[3], dark[3])};
+    };
     const double scale = view.scale > 0 ? view.scale : 1;
-    const auto g = resolveGlass(l.profile, l.w / scale, l.h / scale, dark, scale);
+    const auto recipe = [&](bool dark) { return resolveGlass(l.profile, l.w / scale, l.h / scale, dark, scale); };
+    const auto g = m == 0 ? recipe(false) : m == 1 ? recipe(true) : interpolateGlass(recipe(false), recipe(true), m);
     const auto f = [](double v) { return static_cast<float>(v); };
     const auto ox = static_cast<float>(paint.x0), oy = static_cast<float>(paint.y0);
     // Gaussian sigma of a radius in points: twice the radius, here in half-level texels.
     const double sigma = 2 * scale * 0.5;
     const double outward = l.refractionPx / scale;
     // The capture scale IPR would pick, as the sharpness of LOD 0 in half-level texels.
-    const double capture = 0.5 / backdropScale(g);
+    // It comes in steps, so a fade goes between the squares of its two ends.
+    const auto sharpness = [&](const ResolvedGlass& of) {
+        const double capture = 0.5 / backdropScale(of);
+        return f(capture * capture);
+    };
+    const float capture = m == 0 || m == 1 ? sharpness(g) : fade(sharpness(recipe(false)), sharpness(recipe(true)));
 
     const double w = l.w / scale, h = l.h / scale;
     const auto light = withinReach(view.light, w, h);
@@ -439,9 +505,9 @@ FinishBlock finishBlock(const Lens& l, const Palette& palette, Rect paint, Rect 
         b.v[b.faceMatrix + i] = face[i];
         b.v[b.bleedMatrix + i] = bleed[i];
     }
-    b.v[b.faceAndClamp] = {f(g.faceOpacity), f(g.faceMaxLuminance), f(capture * capture), dark ? 18.0F / 255.0F : 1.0F};
+    b.v[b.faceAndClamp] = {f(g.faceOpacity), f(g.faceMaxLuminance), capture, fade(1.0F, 18.0F / 255.0F)};
     b.v[b.bleedParams] = {f(std::min(g.bleed, outward)), f(g.bleed), f(0.5 * g.bleedBlurRadius * sigma), f(g.bleedOpacity)};
-    b.v[b.bleedBand] = {f(g.bleedDistance), 0.0F, g.bleedDarkenBlend ? 1.0F : 0.0F, 0.0F};
+    b.v[b.bleedBand] = {f(g.bleedDistance), 0.0F, f(g.bleedDarkenBlend), 0.0F};
     b.v[b.dispersion] = {f(g.aberrationAmount), f(g.aberrationHeight), 0.0F, 0.0F};
     b.v[b.directions] = {f(std::cos(g.aberrationAngle)), f(std::sin(g.aberrationAngle)), axis[0], axis[1]};
     b.v[b.rimGeometry] = {f(g.lightingHeight), f(g.lightingOffset), f(std::cos(g.lightingSpread)), f(g.lightingAmount)};
@@ -451,30 +517,125 @@ FinishBlock finishBlock(const Lens& l, const Palette& palette, Rect paint, Rect 
     // 1 pt high, each with a wide faint lobe 8 pt high. The bias is 1 / amount - 2.
     b.v[b.keyLight] = {1.0F, f(std::cos(g.highlightSpread)), 0.0F, 0.75F};
     b.v[b.diffuseLight] = {8.0F, f(std::cos(0.65 * g.highlightSpread)), f(1 / (0.15 * 0.5) - 2), 0.0F};
-    // Ours, above UiUi's lights: the bevel catches the pointer. Opacity of white toward
-    // the pointer, across from it and beside it. Bright paper hides white, so dark ink
-    // glass also gets a faint wide shade behind the gleam, and across from the pointer
-    // UiUi's own dark contour turns a little darker (same order).
+    // Ours, above UiUi's lights: the bevel catches the pointer. Opacity of white next to
+    // the pointer and far from it. Bright paper hides white, so dark ink glass also gets a
+    // tint around the light and a faint wide shade behind the gleam.
     const float on = view.catchlight;
-    const auto white = dark ? Row{0.92F, 0.58F, 0.08F} : Row{1.0F, 0.64F, 0.10F};
-    const auto black = dark ? Row{} : Row{0.0F, 0.08F, 0.41F, 0.05F};
+    const auto white = fadeRow({1.0F, 0.10F}, {0.92F, 0.08F});
+    const auto black = fadeRow({0.0F, 0.0F, 0.41F, 0.05F}, {});
     // Pixels of the display up to 1.5x, constant in points above.
-    b.v[b.catchlight] = {on * white[0], on * white[1], on * white[2], f(std::max(1.0, scale / 1.5))};
+    b.v[b.catchlight] = {on * white[0], on * white[1], 0.0F, f(std::max(1.0, scale / 1.5))};
     // The light stands this high over the glass. Its distance to the outline is what the
-    // nearest edge has, and every other edge is dimmer for having more.
-    const double r = l.radius / scale, dx = std::abs(light[0]) - 0.5 * w + r, dy = std::abs(light[1]) - 0.5 * h + r;
-    const double nearest = std::abs(std::min(std::max(dx, dy), 0.0) + std::hypot(std::max(dx, 0.0), std::max(dy, 0.0)) - r);
-    b.v[b.spot] = {light[0], light[1], f(std::clamp(std::min(w, h), 24.0, 60.0)), f(nearest)};
+    // nearest point has, and every other point is dimmer for having more.
+    b.v[b.spot] = {light[0], light[1], f(std::clamp(0.8 * std::min(w, h), 20.0, 48.0)),
+                   f(outlineDistance(light[0], light[1], w, h, l.radius / scale, l.power))};
     b.v[b.contour] = {on * black[0], on * black[1], on * black[2], on * black[3]};
     // Ours as well, on light glass only, where white turns colors chalky: the backdrop's saturation.
-    if (!dark && on > 0)
-        b.v[b.vibrance] = {1.22F};
+    // 1 changes nothing and 0 is off, so a fade ends at 1.
+    if (m < 1 && on > 0)
+        b.v[b.vibrance] = {fade(1.22F, 1.0F)};
     return b;
 }
 
 FinishBlock plateBlock(FinishBlock b) noexcept {
     b.v[b.frame][2] = -1.0F;
     return b;
+}
+
+// ---- adaptive tone -------------------------------------------------------
+
+AdaptiveTone::Known AdaptiveTone::first(float luma, bool systemLight) noexcept {
+    luma = std::clamp(luma, 0.0F, 1.0F);
+    return {systemLight ? luma >= kDarkThreshold : luma > kLightThreshold, luma};
+}
+
+void AdaptiveTone::activate(bool systemLight, std::optional<Known> known) noexcept {
+    if (active_)
+        return;
+    reset();
+    active_ = true;
+    light_ = system_ = systemLight;
+    if (known) { // no fade: its first frame has it
+        light_ = known->light;
+        luma_ = known->luma;
+        resolved_ = foretold_ = true;
+    }
+}
+
+void AdaptiveTone::turn(bool light, double now) noexcept {
+    since_.reset();
+    if (light == light_)
+        return;
+    from_ = darkMix(now); // from wherever an unfinished fade is
+    start_ = now;
+    light_ = light;
+}
+
+AdaptiveTone::Change AdaptiveTone::sample(float luma, double now) noexcept {
+    if (!active_ || !std::isfinite(luma))
+        return Change::none;
+    const float before = std::exchange(luma_, std::clamp(luma, 0.0F, 1.0F));
+    // Foretold from another picture, like the empty screen a session starts with: between the thresholds that
+    // would stay for good.
+    if (std::exchange(foretold_, false) && std::abs(luma_ - before) > kSameBackdrop && first(luma_, system_).light != light_) {
+        turn(!light_, now);
+        return Change::flipped;
+    }
+    const bool disagrees = light_ ? luma_ < kDarkThreshold : luma_ > kLightThreshold;
+    if (!std::exchange(resolved_, true)) {
+        if (!disagrees)
+            return Change::resolved;
+        turn(!light_, now);
+        return Change::flipped;
+    }
+    if (!disagrees) {
+        since_.reset();
+        return Change::none;
+    }
+    if (!since_) {
+        since_ = now;
+        return Change::none;
+    }
+    turn(!light_, now);
+    return Change::flipped;
+}
+
+AdaptiveTone::Change AdaptiveTone::settle(double now) noexcept {
+    if (!since_ || now < *since_ + toneHold)
+        return Change::none;
+    turn(!light_, now);
+    return Change::flipped;
+}
+
+AdaptiveTone::Change AdaptiveTone::follow(bool systemLight, double now) noexcept {
+    if (!active_ || std::exchange(system_, systemLight) == systemLight)
+        return Change::none;
+    if (light_ == systemLight || (resolved_ && (luma_ < kDarkThreshold || luma_ > kLightThreshold)))
+        return Change::none;
+    turn(systemLight, now);
+    return resolved_ ? Change::flipped : Change::none; // else the first sample tells
+}
+
+u32 AdaptiveTone::fixed(float luma) noexcept { return static_cast<u32>(std::lround(luma * 1000.0F)); }
+
+float AdaptiveTone::darkMix(double now) const noexcept {
+    const double left = 1 - std::max(now - start_, 0.0) / toneFade;
+    if (!(left > 0))
+        return target();
+    return static_cast<float>(mixed(from_, target(), 1 - left * left * left));
+}
+
+std::optional<double> AdaptiveTone::deadline() const noexcept {
+    return since_ ? std::optional{*since_ + toneHold} : std::nullopt;
+}
+
+std::optional<float> surfaceLuma(std::span<const LumaPart> parts) noexcept {
+    double sum = 0, area = 0;
+    for (const auto& p : parts) {
+        sum += double{p.luma} * static_cast<double>(p.area);
+        area += static_cast<double>(p.area);
+    }
+    return area > 0 ? std::optional{static_cast<float>(sum / area)} : std::nullopt;
 }
 
 // ---- ownership -----------------------------------------------------------

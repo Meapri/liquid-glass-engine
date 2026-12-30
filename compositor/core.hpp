@@ -72,7 +72,7 @@ struct ResolvedGlass {
     double faceMaxLuminance{1};
     double bleed{}, bleedBlurRadius{}, bleedOpacity{}, bleedDistance{};
     double bleedWhite{1}, bleedBlack{}, bleedSaturation{1};
-    bool bleedDarkenBlend{true};
+    double bleedDarkenBlend{1}; // 1: dark parts take less of it, 0: bright parts do
     double ringShadowWidth{}, ringShadowBlurRadius{}, ringShadowOffset{}, ringShadowOpacity{}, ringShadowMask{1};
     double lightingAmount{}, lightingHeight{}, lightingSpread{}, lightingOffset{}, lightingColorBias{-0.3};
     double highlightSpread{};
@@ -83,6 +83,8 @@ struct ResolvedGlass {
 // clearLiquid is UiUi's Clear at 0.5, balancedOptical Regular at 0.5 with 30 % less blur and, on light glass, 6 % white
 // in place of 20 %, focusedSheet Regular at 0.72.
 [[nodiscard]] ResolvedGlass resolveGlass(Profile, double width, double height, bool dark, double displayScale) noexcept;
+// Light glass at 0 and dark glass at 1, both to the bit. In between every length, weight and angle is on its way.
+[[nodiscard]] ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& dark, double darkMix) noexcept;
 [[nodiscard]] double backdropScale(const ResolvedGlass&) noexcept; // GlassLayers.cpp, below 3x
 
 using Row = std::array<float, 4>; // three weights and a bias
@@ -136,9 +138,67 @@ struct FinishBlock {
 // around the part of the card that lies deeper than the light reaches.
 [[nodiscard]] std::array<Rect, 4> rimRegion(const FinishBlock&, Rect paint) noexcept;
 inline constexpr u32 variantCount = 3; // corner power 2, 4, any other
+// Static glass: the committed ink decides, or the palette for a card without ink.
 [[nodiscard]] FinishBlock finishBlock(const Lens&, const Palette&, Rect paint, Rect tile, const View&) noexcept;
+// 0 is light glass and 1 is dark glass, bit for bit what the static ones are. Recipe and rim fade in between.
+[[nodiscard]] FinishBlock finishBlock(const Lens&, Rect paint, Rect tile, const View&, float darkMix) noexcept;
 [[nodiscard]] FinishBlock plateBlock(FinishBlock) noexcept; // opaque, readable, samples nothing
 [[nodiscard]] u32 variantFor(const Lens&) noexcept;
+
+// ---- adaptive tone -------------------------------------------------------
+
+// Perceptual (display value) luminance of the backdrop. Between the two nothing ever changes.
+inline constexpr float kLightThreshold = 0.62F; // dark glass turns light above
+inline constexpr float kDarkThreshold = 0.38F;  // light glass turns dark below
+inline constexpr double toneFade = 220, toneHold = 100; // ms
+inline constexpr float kSameBackdrop = 0.1F; // as far as two looks at one backdrop may be apart
+
+// Light or dark glass for one surface, from what lies behind all of its cards. Pure: the caller
+// passes the time in ms, and asks deadline() when to come back without a new sample.
+class AdaptiveTone {
+  public:
+    enum class Change : unsigned char { none, resolved, flipped }; // the client hears of the last two
+    struct Known { // what the client was told before there was glass to look through
+        bool light{};
+        float luma{};
+        bool operator==(const Known&) const = default;
+    };
+    // What a first look at a backdrop decides.
+    [[nodiscard]] static Known first(float luma, bool systemLight) noexcept;
+    // Fresh: at once what the client knows already, else the system theme until the first sample. No-op while active.
+    void activate(bool systemLight, std::optional<Known> known = {}) noexcept;
+    void reset() noexcept { *this = {}; }
+    // The first sample decides at once, also about a backdrop that is not the one from before. Later ones need a second in a row past the threshold, or
+    // toneHold without one that disagrees.
+    Change sample(float luma, double now) noexcept;
+    Change settle(double now) noexcept; // the held time may have passed
+    // A new system theme decides wherever the backdrop does not.
+    Change follow(bool systemLight, double now) noexcept;
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    [[nodiscard]] bool resolved() const noexcept { return resolved_; }
+    [[nodiscard]] bool light() const noexcept { return light_; }
+    [[nodiscard]] std::optional<Known> known() const noexcept { return resolved_ ? std::optional{Known{light_, luma_}} : std::nullopt; }
+    [[nodiscard]] float luma() const noexcept { return luma_; }
+    [[nodiscard]] u32 lumaFixed() const noexcept { return fixed(luma_); }
+    [[nodiscard]] static u32 fixed(float luma) noexcept; // 0..1000, as in backdrop_tone
+    [[nodiscard]] float target() const noexcept { return light_ ? 0.0F : 1.0F; }
+    [[nodiscard]] float darkMix(double now) const noexcept; // exactly target() once the fade is over
+    [[nodiscard]] std::optional<double> deadline() const noexcept; // when settle() has something to do
+
+  private:
+    void turn(bool light, double now) noexcept;
+    bool active_{}, resolved_{}, foretold_{}, light_{true}, system_{true};
+    float luma_{}, from_{};
+    double start_{-1e300};      // of the fade
+    std::optional<double> since_; // of the disagreement
+};
+
+struct LumaPart {
+    float luma{};
+    u64 area{};
+};
+[[nodiscard]] std::optional<float> surfaceLuma(std::span<const LumaPart>) noexcept; // area-weighted, none without area
 
 // ---- ownership -----------------------------------------------------------
 

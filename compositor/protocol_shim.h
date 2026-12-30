@@ -17,10 +17,11 @@ struct wl_display;
 struct wl_resource;
 
 // Change the symbol name with any change to these layouts.
-#define LUMEN_GLASS_SHIM_SYMBOL "lumen_glass_shim_api_1"
+#define LUMEN_GLASS_SHIM_SYMBOL "lumen_glass_shim_api_2"
 
 struct lumen_glass_shim_events {
-    void (*created)(void* data, uint64_t generation, struct wl_resource* surface);
+    // `version` is what the client bound: below 2 it cannot hear backdrop_tone().
+    void (*created)(void* data, uint64_t generation, struct wl_resource* surface, uint32_t version);
     void (*destroyed)(void* data, uint64_t generation); // never called for an inert binding
     void (*set_profile)(void* data, uint64_t generation, uint32_t card, uint32_t profile, const char* palette);
     void (*replace)(void* data, uint64_t generation, uint64_t serial, uint32_t phase, int32_t width, int32_t height,
@@ -36,6 +37,7 @@ struct lumen_glass_shim_api {
     void (*active)(uint64_t generation, uint64_t serial);
     void (*rejected)(uint64_t generation, uint64_t serial, uint32_t reason);
     void (*revoked)(uint64_t generation, uint32_t reason);
+    void (*backdrop_tone)(uint64_t generation, uint32_t tone, uint32_t luma_fixed); // silent for a v1 client
 };
 
 #ifdef __cplusplus

@@ -16,6 +16,7 @@ using Stats = std::vector<std::pair<const char*, Stat>>;
 struct LuaHost : ControlV1 {
     Result (*setPalette)(void*, Palette&&) noexcept{};
     void (*setAttribution)(void*, bool) noexcept{};
+    void (*setAdaptive)(void*, bool) noexcept{};
     void (*stats)(void*, Stats&){};
 };
 extern LuaHost luaHost; // all null while the plugin is not running

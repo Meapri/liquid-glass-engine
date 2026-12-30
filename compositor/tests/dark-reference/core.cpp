@@ -292,6 +292,31 @@ Direction towards(Direction light, double w, double h) noexcept {
 }
 } // namespace
 
+namespace {
+// From a point to the outline of a rounded box, both relative to its center. The corner is the
+// curve |x|^power + |y|^power = r^power, which leaves the circle by up to a fifth of the radius.
+double outlineDistance(double x, double y, double w, double h, double r, double power) noexcept {
+    x = std::abs(x) - 0.5 * w + r;
+    y = std::abs(y) - 0.5 * h + r;
+    if (std::min(x, y) <= 0 || r <= 0)
+        return std::abs(std::max(x, y) - r);
+    if (power == 2)
+        return std::abs(std::hypot(x, y) - r);
+    const auto away = [&](double t) { return std::hypot(x - r * std::pow(std::cos(t), 2 / power), y - r * std::pow(std::sin(t), 2 / power)); };
+    constexpr int parts = 12;
+    constexpr double step = std::numbers::pi / 2 / parts;
+    int best = 0;
+    for (int i = 1; i <= parts; ++i)
+        best = away(i * step) < away(best * step) ? i : best;
+    double from = std::max(best - 1, 0) * step, to = std::min(best + 1, parts) * step;
+    for (int i = 0; i < 16; ++i) {
+        const double a = from + (to - from) / 3, b = to - (to - from) / 3;
+        (away(a) < away(b) ? to : from) = away(a) < away(b) ? b : a;
+    }
+    return away(0.5 * (from + to));
+}
+} // namespace
+
 Direction pointerLight(double px, double py, double cx, double cy, double w, double h, Direction last) noexcept {
     if (!std::isfinite(px - cx) || !std::isfinite(py - cy))
         return last;
@@ -449,20 +474,18 @@ FinishBlock finishBlock(const Lens& l, const Palette& palette, Rect paint, Rect 
     // 1 pt high, each with a wide faint lobe 8 pt high. The bias is 1 / amount - 2.
     b.v[b.keyLight] = {1.0F, f(std::cos(g.highlightSpread)), 0.0F, 0.75F};
     b.v[b.diffuseLight] = {8.0F, f(std::cos(0.65 * g.highlightSpread)), f(1 / (0.15 * 0.5) - 2), 0.0F};
-    // Ours, above UiUi's lights: the bevel catches the pointer. Opacity of white toward
-    // the pointer, across from it and beside it. Bright paper hides white, so dark ink
-    // glass also gets a faint wide shade behind the gleam, and across from the pointer
-    // UiUi's own dark contour turns a little darker (same order).
+    // Ours, above UiUi's lights: the bevel catches the pointer. Opacity of white next to
+    // the pointer and far from it. Bright paper hides white, so dark ink glass also gets a
+    // tint around the light and a faint wide shade behind the gleam.
     const float on = view.catchlight;
-    const auto white = dark ? Row{0.92F, 0.58F, 0.08F} : Row{1.0F, 0.64F, 0.10F};
-    const auto black = dark ? Row{} : Row{0.0F, 0.08F, 0.41F, 0.05F};
+    const auto white = dark ? Row{0.92F, 0.08F} : Row{1.0F, 0.10F};
+    const auto black = dark ? Row{} : Row{0.0F, 0.0F, 0.41F, 0.05F};
     // Pixels of the display up to 1.5x, constant in points above.
-    b.v[b.catchlight] = {on * white[0], on * white[1], on * white[2], f(std::max(1.0, scale / 1.5))};
+    b.v[b.catchlight] = {on * white[0], on * white[1], 0.0F, f(std::max(1.0, scale / 1.5))};
     // The light stands this high over the glass. Its distance to the outline is what the
-    // nearest edge has, and every other edge is dimmer for having more.
-    const double r = l.radius / scale, dx = std::abs(light[0]) - 0.5 * w + r, dy = std::abs(light[1]) - 0.5 * h + r;
-    const double nearest = std::abs(std::min(std::max(dx, dy), 0.0) + std::hypot(std::max(dx, 0.0), std::max(dy, 0.0)) - r);
-    b.v[b.spot] = {light[0], light[1], f(std::clamp(std::min(w, h), 24.0, 60.0)), f(nearest)};
+    // nearest point has, and every other point is dimmer for having more.
+    b.v[b.spot] = {light[0], light[1], f(std::clamp(0.8 * std::min(w, h), 20.0, 48.0)),
+                   f(outlineDistance(light[0], light[1], w, h, l.radius / scale, l.power))};
     b.v[b.contour] = {on * black[0], on * black[1], on * black[2], on * black[3]};
     return b;
 }

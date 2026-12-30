@@ -5,7 +5,7 @@
     card registration between Quickshell (Qt Wayland) and Hyprland 0.57.2.
   </copyright>
 
-  <interface name="lumen_glass_manager_v1" version="1">
+  <interface name="lumen_glass_manager_v1" version="2">
     <description summary="register analytic glass islands on Wayland surfaces">
       Exposes compositor-owned Liquid Glass rendering for explicitly opted-in
       layer-shell surfaces and popups. Clients bind a lumen_glass_surface_v1
@@ -30,7 +30,7 @@
     </request>
   </interface>
 
-  <interface name="lumen_glass_surface_v1" version="1">
+  <interface name="lumen_glass_surface_v1" version="2">
     <description summary="per-surface analytic glass island list">
       Carries an atomic list of up to 64 analytic rounded/superellipse glass
       cards (32 bytes each, little-endian, matching lumen::glass::Card in
@@ -57,6 +57,11 @@
       <entry name="over_budget" value="4"/>
       <entry name="revoked_config" value="5"/>
       <entry name="revoked_surface" value="6"/>
+    </enum>
+
+    <enum name="tone">
+      <entry name="light" value="0" summary="backdrop is bright; use light glass and dark ink"/>
+      <entry name="dark" value="1" summary="backdrop is dark; use dark glass and light ink"/>
     </enum>
 
     <request name="destroy" type="destructor">
@@ -121,6 +126,20 @@
     <event name="revoked">
       <description summary="compositor revoked active ownership; client must restore fallback"/>
       <arg name="reason" type="uint" enum="reason"/>
+    </event>
+
+    <event name="backdrop_tone" since="2">
+      <description summary="compositor sampled backdrop luminance behind this surface's glass">
+        Sent before `prepared` when a surface that is not mapped yet asks, for
+        what the monitor shows where its cards will be: the first frame can
+        have the right ink. Otherwise once after the first glass capture of a
+        newly active surface. Then whenever the hysteresis-filtered backdrop
+        tone behind a surface's glass changes.
+        Clients can follow this tone so foreground ink and glass stay readable
+        over both bright and dark windows behind them.
+      </description>
+      <arg name="tone" type="uint" enum="tone"/>
+      <arg name="luma_fixed" type="uint" summary="perceptual luminance in [0, 1000] (0=black, 1000=white)"/>
     </event>
   </interface>
 </protocol>

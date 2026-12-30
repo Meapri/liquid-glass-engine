@@ -54,6 +54,24 @@ void main() {
 #endif
 )";
 
+// The mean backdrop under one card, in 4 x 4 texels of 8 x 8 taps each.
+inline constexpr char luma[] = R"(
+precision highp float;
+uniform sampler2D source;    // the quarter level with its mips
+uniform highp vec2 extent;   // the atlas, read by the vertex stage
+uniform vec4 window;         // the card in the source: corner and size
+uniform vec2 origin;         // first texel of this card
+uniform float lod;
+layout(location = 0) out vec4 fragColor;
+void main() {
+    vec2 cell = floor(gl_FragCoord.xy - origin);
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 64; ++i)
+        sum += textureLod(source, window.xy + window.zw * (cell + (vec2(i & 7, i >> 3) + 0.5) / 8.0) / 4.0, lod).rgb;
+    fragColor = vec4(sum / 64.0, 1.0);
+}
+)";
+
 // LG_POWER 2, 4 or 0 (any): the corner norm of the card.
 inline constexpr char finish[] = R"(
 precision highp float;
@@ -79,7 +97,7 @@ uniform vec4 u[29];
 #define bleedMatrix1  u[14]
 #define bleedMatrix2  u[15]
 #define bleedParams   u[16] // amount, height, sigma, opacity
-#define bleedBand     u[17] // band start, end, darken blend
+#define bleedBand     u[17] // band start, end, darken blend (between 0 and 1 while the tone fades)
 #define dispersion    u[18] // amount, height, offset
 #define directions    u[19] // dispersion cos, sin, light x, y
 #define rimGeometry   u[20] // height, offset, cos spread, amount
@@ -87,8 +105,8 @@ uniform vec4 u[29];
 #define ringGeometry  u[22] // offset x, y, stroke width, blur radius
 #define keyLight      u[23] // height, cos spread, bias, curvature
 #define diffuseLight  u[24] // height, cos spread, bias
-#define catchlight    u[25] // white toward the light, across, beside, px per bevel unit
-#define contour       u[26] // dark lip toward the light, across, tint around the light, shade behind the gleam
+#define catchlight    u[25] // white next to the light, far from it, unused, px per bevel unit
+#define contour       u[26] // unused, unused, tint around the light, shade behind the gleam
 #define spot          u[27] // light from the center, its height, its distance to the outline
 #define vibrance      u[28] // light glass: backdrop saturation
 layout(location = 0) out vec4 fragColor;
@@ -273,7 +291,7 @@ vec3 sampleSpectralDispersion(vec2 center, vec2 offset, float lod) {
     return accumRGB;
 }
 
-float evaluateRimHighlight(float dist, float aaWidth, float coverage, vec2 normal, vec2 lit) {
+float evaluateRimHighlight(float dist, float aaWidth, float coverage, vec2 normal, float lit) {
     float height = rimGeometry.x;
     float amount = rimGeometry.w;
     if (height <= 0.0 || amount <= 0.0)
@@ -297,7 +315,7 @@ float evaluateRimHighlight(float dist, float aaWidth, float coverage, vec2 norma
     float envelope = radial * innerEdge * outerEdge;
     float cosSpread = rimGeometry.z;
     float alignment = catchlight.x > 0.0
-        ? mix(0.7, 1.0, max(lit.x, lit.y))
+        ? mix(0.7, 1.0, lit)
         : abs(dot(directions.zw, normal));
     float lobe = saturate((alignment - cosSpread) / max(1.0 - cosSpread, kEps));
     return envelope * pow(lobe, 1.0 + amount);
@@ -350,13 +368,12 @@ float evaluateHighlightLobe(float depth, float aaWidth, vec2 normal, vec2 direct
     return lobe / max((1.0 - lobe) * light.z + 1.0, 1e-4);
 }
 
-float evaluateKeyFillHighlight(float depth, float aaWidth, vec2 normal, vec2 lit) {
+float evaluateKeyFillHighlight(float depth, float aaWidth, vec2 normal, float lit) {
     if (depth <= -aaWidth || depth >= max(keyLight.x, diffuseLight.x) + aaWidth * 0.5)
         return 0.0;
     if (catchlight.x > 0.0) {
-        float near = max(lit.x, lit.y);
-        return near * saturate(evaluateHighlightLobe(depth, aaWidth, normal, normal, keyLight.xyz, keyLight.w, true)
-                             + evaluateHighlightLobe(depth, aaWidth, normal, normal, diffuseLight.xyz, keyLight.w, false));
+        return lit * saturate(evaluateHighlightLobe(depth, aaWidth, normal, normal, keyLight.xyz, keyLight.w, true)
+                            + evaluateHighlightLobe(depth, aaWidth, normal, normal, diffuseLight.xyz, keyLight.w, false));
     }
     vec2 key = directions.zw;
     return saturate(evaluateHighlightLobe(depth, aaWidth, normal, key, keyLight.xyz, keyLight.w, true)
@@ -375,32 +392,27 @@ vec4 applyHighlightVibrancy(vec4 color, float highlight) {
 
 // ---- the bevel catchlight: ours, not IPR's ---------------------------------
 
-// How much of a light at distance `beyond` (normal) and `along` (tangent) reaches the outline.
-// How much of a light at distance `beyond` (normal) and `along` (tangent) reaches the outline.
-float pointLightTerm(float beyond, float along2, float side) {
-    float rise = min(beyond, 120.0) + spot.z;
-    float rise2 = rise * rise;
-    float squared = rise2 / (rise2 + along2);
-    float excess = max(beyond - spot.w, 0.0) / spot.z;
-    float dim = 1.0 + excess * excess;
-    return squared * squared * side / (dim * dim);
+// How much of the light above `spot` reaches the point q of the outline: 1 at the nearest one.
+// It depends on where q is and never on the way the outline faces there. A normal turns by 90
+// degrees within a few points of a corner, and any term of it cuts the light off or leaves a
+// dark notch on the flank. A distance cannot change faster than one walks along the outline.
+float pointLight(vec2 q) {
+    float rise = min(spot.w, 120.0) + spot.z;
+    vec2 d = spot.xy - q;
+    float near = rise * rise / (rise * rise + max(dot(d, d) - spot.w * spot.w, 0.0));
+    return near * near * (1.0 - 0.5 * smoothstep(20.0, 120.0, spot.w)); // half is left for a far pointer
 }
 
-// White over the bevel, brighter toward the light than where it leaves the glass. A crisp core
+// White over the bevel, brighter the nearer the light. A crisp core
 // and a sheen that ends 3.5 px deep, 1.5 px (UiUi's one point) wide at half height.
-vec4 applyBevelCatchlight(vec4 color, float dist, float aaWidth, float coverage, vec2 lit, float along) {
+vec4 applyBevelCatchlight(vec4 color, float dist, float coverage, float lit, float along) {
     float depth = -dist * frame.w / catchlight.w;
     if (depth > 16.0 || catchlight.x <= 0.0)
         return color;
-    float toward = lit.x, across = lit.y * (1.0 - toward);
-    vec3 white = catchlight.xyz;
 
-    float outline = saturate((1.0 - dist * frame.w) / (aaWidth * frame.w) + 0.5) * (1.0 - coverage);
-    float lip = outline * (contour.x * toward + contour.y * across);
     float fade = 1.0 - saturate(depth / 16.0); // long and without an end: a narrow one reads as a second border
     float behind = smoothstep(1.2, 3.5, depth) * fade * fade;
-    float shade = contour.w * behind * (toward + 0.4 * across);
-    float ink = saturate(lip + shade * coverage);
+    float ink = contour.w * behind * lit * coverage;
     color = vec4(color.rgb * (1.0 - ink), color.a + (1.0 - color.a) * ink);
 
     // White on white paper does not show, so there the light splits: blue on one side of the
@@ -409,12 +421,12 @@ vec4 applyBevelCatchlight(vec4 color, float dist, float aaWidth, float coverage,
         vec3 tint = mix(vec3(0.36, 0.70, 1.0), vec3(1.0, 0.50, 0.74), smoothstep(-55.0, 55.0, along));
         float band = smoothstep(0.6, 2.0, depth) * (1.0 - smoothstep(2.0, 8.0, depth));
         float close = 1.0 - smoothstep(10.0, 90.0, spot.w);
-        color = mix(color, vec4(tint, 1.0), contour.z * toward * band * close * coverage);
+        color = mix(color, vec4(tint, 1.0), contour.z * lit * band * close * coverage);
     }
 
     float core = 1.0 - smoothstep(0.8, 2.1, depth);
     float sheen = 1.0 - smoothstep(0.0, 3.5, depth);
-    float gleam = (0.7 * core + 0.3 * sheen) * (white.z + (white.x - white.z) * toward + (white.y - white.z) * across);
+    float gleam = (0.7 * core + 0.3 * sheen) * mix(catchlight.y, catchlight.x, lit);
     // The light carries some of the color it leaves the glass with. Gray stays white.
     vec3 hue = (color.rgb + 0.1) / (max(color.r, max(color.g, color.b)) + 0.1);
     return mix(color, vec4(mix(vec3(1.0), hue, 0.4), 1.0), gleam * coverage);
@@ -523,7 +535,7 @@ void main() {
                 vec3 bleedSrc = sampleBackdrop(bleedUV, blurSigmaToLod(bleedParams.z));
                 vec3 bleedRGB = applyColorMatrix3x4(bleedSrc, bleedMatrix0, bleedMatrix1, bleedMatrix2);
                 float luma = saturate(dot(face, kRec709Luma));
-                float tone = bleedBand.z > 0.5 ? luma : (1.0 - luma);
+                float tone = bleedBand.z >= 1.0 ? luma : bleedBand.z <= 0.0 ? (1.0 - luma) : mix(1.0 - luma, luma, bleedBand.z);
                 face = mix(face, bleedRGB, band * (tone * tone * tone) * bleedParams.w);
             }
         }
@@ -539,20 +551,13 @@ void main() {
     if (!haveNormal)
         normal = ovalizeNormal(v, grad);
 
-    vec2 lit = vec2(0.0);
-    float along = 0.0;
+    float lit = 0.0, along = 0.0;
     if (catchlight.x > 0.0 && depth <= lightReach) {
-        vec2 qp = v / frame.w;
-        vec2 halfPt = halfSize / frame.w;
-        float halfThick = dot(halfPt, abs(grad));
-        float spotN = dot(spot.xy, grad);
-        along = dot(qp - spot.xy, vec2(-grad.y, grad.x));
-        float along2 = along * along;
-        float side1 = smoothstep(-0.3, 0.3, spotN / halfThick);
-        float side2 = smoothstep(-0.3, 0.3, dot(reflect(spot.xy, grad), grad) / halfThick);
-        float l0 = side1 > 0.0 ? pointLightTerm(abs(dot(spot.xy - qp, grad)), along2, side1) : 0.0;
-        float l1 = side2 > 0.0 ? pointLightTerm(abs(dot(reflect(spot.xy, grad) - qp, grad)), along2, side2) * exp2(-2.0 * halfThick / 90.0) : 0.0;
-        lit = vec2(l0, l1) * (1.0 - 0.5 * smoothstep(20.0, 120.0, spot.w));
+        vec2 at = v / frame.w, halfPt = halfSize / frame.w;
+        lit = pointLight(at);
+        // From the point of the card nearest to the light: seen from the light itself the
+        // turn of a corner would sweep over all of the tint at once.
+        along = dot(at - clamp(spot.xy, -halfPt, halfPt), vec2(-grad.y, grad.x));
     }
 
     float highlight = evaluateRimHighlight(dist, fw, coverage, normal, lit);
@@ -565,7 +570,7 @@ void main() {
             color = applyRimLighting(color, highlight, sourceUV);
         color = applyHighlightVibrancy(color, evaluateKeyFillHighlight(depth, fw, normal, lit));
     }
-    color = applyBevelCatchlight(color, dist, fw, coverage, lit, along);
+    color = applyBevelCatchlight(color, dist, coverage, lit, along);
     fragColor = shape1.z * clamp(color, 0.0, 1.0);
     mirrorColor = fragColor;
 }
@@ -717,7 +722,7 @@ void main() {
             vec3 bleedSrc = sampleBackdrop(bleedUV, blurSigmaToLod(bleedParams.z));
             vec3 bleedRGB = applyColorMatrix3x4(bleedSrc, bleedMatrix0, bleedMatrix1, bleedMatrix2);
             float luma = saturate(dot(face, kRec709Luma));
-            float tone = bleedBand.z > 0.5 ? luma : (1.0 - luma);
+            float tone = bleedBand.z >= 1.0 ? luma : bleedBand.z <= 0.0 ? (1.0 - luma) : mix(1.0 - luma, luma, bleedBand.z);
             face = mix(face, bleedRGB, band * (tone * tone * tone) * bleedParams.w);
         }
     }

@@ -161,6 +161,16 @@ Use a bounded inward displacement that vanishes at the outer rim and flat interi
 
 **Budget example.** For `B=[8,328)×[8,52)` and `d=13`, `T=[−20,356)×[−20,80)`. D1 writes 188×50 and D2 writes 94×25. Both RGBA8 levels use 47,000 bytes before driver overhead. F covers at most 14,080 pixels. The two levels together occupy `5/16` of the virtual tile's texels. RGBA16F doubles storage and requires renderable/filterable format support. Test FBO completeness, maximum texture dimensions, safe byte arithmetic and pool capacity before activation. These are area and storage estimates, never power measurements.
 
+### Adaptive tone
+
+Glass follows the brightness of what is behind it, for clients that bind version 2 of the protocol and unless Lua says `adaptive = false`. A version 1 client cannot hear `backdrop_tone`, so its glass stays with its committed ink.
+
+1. **Measure.** Only a rebuilt D2 is measured. One draw averages the quarter level and its mips under the card into 4 × 4 texels of a shared atlas. The cards of one surface leave together, through one pixel pack buffer behind one fence. Later frames poll the fence with a timeout of zero. Without a later frame, a one-shot timer polls every 20 ms until the fence has passed, and is then disarmed. Nothing waits for the GPU.
+2. **Decide.** All visible cards of a surface share one tone, from the mean of their luminances weighted by area. Above 0.62 it is light, below 0.38 dark, and in between it stays. The first measurement decides at once and starts from the system theme. Later ones need a second in a row, or 100 ms without one that disagrees. A theme change decides only where the backdrop does not.
+3. **Fade.** `finishBlock(…, darkMix)` moves recipe and rim from light (0) to dark (1) over 220 ms. Each frame asks for the next until the end is drawn. The pyramids stay, and both ends are the static glass to the bit.
+
+`stats()` counts `luma_reads`, `adaptive_flips` and `wakeups`, and shows in `timers` whether the timer is armed. At rest the counts stand still and `timers` is 0.
+
 ## 6. ABI guard, Lua and rebuilds
 
 Keep [DESIGN.hpp](/home/naen/Projects/liquid-glass-engine/compositor/DESIGN.hpp) C++20. Compile every translation unit that includes Hyprland headers as **C++23** with matching GCC, libstdc++ and dependency flags. C++20 fails on this installation's `std::expected` and `std::print`. The [pkg-config file](/usr/share/pkgconfig/hyprland.pc) supplies headers and dependencies. It does not provide a stable `libhyprland`. Use `pkg-config lua` only after confirming that its major/minor matches the host's Lua 5.5.

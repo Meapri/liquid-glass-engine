@@ -125,6 +125,7 @@ bool palette(lua_State* L, int index, Palette& out, Error& error) {
 struct Request {
     OptionsV1 options;
     bool attribution{true};
+    bool adaptive{true}; // glass follows what is behind it, not the theme
     std::optional<Palette> colors;
 };
 
@@ -144,6 +145,8 @@ bool request(lua_State* L, Request& out, Error& error) {
             out.options.budgetMiB = static_cast<u32>(lua_tointeger(L, -1));
         else if (key == "attribution" && type == LUA_TBOOLEAN)
             out.attribution = lua_toboolean(L, -1);
+        else if (key == "adaptive" && type == LUA_TBOOLEAN)
+            out.adaptive = lua_toboolean(L, -1);
         else if (key == "palette") {
             if (!palette(L, -1, out.colors.emplace(), error)) {
                 error = "palette: " + error;
@@ -175,6 +178,7 @@ int lua::configure(lua_State* L) {
         if (const auto result = luaHost.setPalette(luaHost.instance, std::move(*r.colors)); result != Result::ok)
             return refuse(L, std::string("configure: palette ") + text(result));
     luaHost.setAttribution(luaHost.instance, r.attribution);
+    luaHost.setAdaptive(luaHost.instance, r.adaptive);
     const auto result = static_cast<Result>(luaHost.configure(luaHost.instance, &r.options));
     if (result != Result::ok)
         return refuse(L, std::string("configure: ") + text(result));

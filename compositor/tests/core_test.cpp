@@ -521,6 +521,153 @@ void blocks() {
     CHECK(invalidReason(o));
 }
 
+void adaptiveTone() {
+    using C = AdaptiveTone::Change;
+    const auto open = [](bool systemLight, float first, double at = 0) {
+        AdaptiveTone t;
+        t.activate(systemLight);
+        const auto change = t.sample(first, at);
+        return std::pair{t, change};
+    };
+    { // nothing before the surface is active, the system theme before the first sample
+        AdaptiveTone t;
+        CHECK(!t.active() && t.sample(1, 0) == C::none && !t.resolved());
+        t.activate(false);
+        CHECK(t.active() && !t.resolved() && !t.light() && t.darkMix(0) == 1 && !t.deadline());
+        t.activate(true); // not fresh: no second start
+        CHECK(!t.light());
+        CHECK(t.sample(std::nanf(""), 0) == C::none && !t.resolved());
+    }
+    // The first sample decides at once, and between the thresholds for the system theme.
+    for (const auto& [system, luma, light] : {std::tuple{false, 0.63F, true}, {false, 0.62F, false}, {false, 0.5F, false}, {false, 0.0F, false}, {false, 1.0F, true},
+                                              {true, 0.37F, false}, {true, 0.38F, true}, {true, 0.5F, true}, {true, 1.0F, true}, {true, 0.0F, false}}) {
+        const auto [t, change] = open(system, luma);
+        CHECK(t.light() == light && t.resolved() && change == (light == system ? C::resolved : C::flipped) && !t.deadline());
+        CHECK(t.lumaFixed() == static_cast<u32>(std::lround(luma * 1000)));
+    }
+    { // the dead band never moves it, from either side, and it takes the far threshold to come back
+        for (const bool light : {true, false}) {
+            auto t = open(light, light ? 0.9F : 0.1F).first;
+            std::mt19937 rng(3);
+            for (int i = 0; i < 5000; ++i)
+                CHECK(t.sample(std::uniform_real_distribution<float>(kDarkThreshold, kLightThreshold)(rng), i * 7.0) == C::none && t.light() == light && !t.deadline());
+        }
+        auto t = open(true, 0.9F).first;
+        CHECK(t.sample(0.3F, 10) == C::none && t.light() && t.sample(0.3F, 20) == C::flipped && !t.light());
+        CHECK(t.sample(0.5F, 500) == C::none && t.sample(0.61F, 510) == C::none && !t.light());
+    }
+    { // visible: one odd sample is not enough, two in a row are, and so is one that stays
+        auto t = open(false, 0.2F).first;
+        CHECK(t.sample(0.9F, 1000) == C::none && !t.light() && t.deadline() == 1100.0);
+        CHECK(t.sample(0.2F, 1010) == C::none && !t.deadline()); // it scrolled past
+        for (int i = 0; i < 100; ++i) // alternating every frame: no strobe
+            CHECK(t.sample(i % 2 ? 0.2F : 0.9F, 1020 + i * 8) == C::none && !t.light());
+        CHECK(t.sample(0.9F, 3000) == C::none && t.settle(3099) == C::none && !t.light());
+        CHECK(t.settle(3100) == C::flipped && t.light() && !t.deadline() && t.settle(3300) == C::none);
+        CHECK(t.sample(0.1F, 4000) == C::none && t.sample(0.1F, 4004) == C::flipped && !t.light());
+    }
+    { // the fade: 220 ms, monotonic, fast at first, exact at both ends, and turning back starts where it is
+        auto t = open(false, 1, 100).first;
+        CHECK(t.darkMix(100) == 1 && t.darkMix(320) == 0 && t.darkMix(1e9) == 0 && t.target() == 0);
+        float before = 1;
+        for (double now = 101; now < 319; ++now) {
+            const float m = t.darkMix(now);
+            CHECK(m < before && m > 0 && m < 1);
+            before = m;
+        }
+        CHECK(std::abs(t.darkMix(210) - 0.125F) < 1e-6F); // cubic ease-out
+        CHECK(t.sample(0, 150) == C::none);
+        const float middle = t.darkMix(160);
+        CHECK(t.sample(0, 160) == C::flipped && t.darkMix(160) == middle && t.darkMix(170) > middle && t.darkMix(380) == 1);
+    }
+    { // a new theme decides in the dead band only, and is no news before the first sample
+        auto t = open(true, 0.5F).first;
+        CHECK(t.follow(true, 10) == C::none && t.follow(false, 10) == C::flipped && !t.light() && t.follow(true, 400) == C::flipped && t.light());
+        auto bright = open(true, 0.9F).first;
+        CHECK(bright.follow(false, 10) == C::none && bright.light());
+        AdaptiveTone early;
+        CHECK(early.follow(false, 0) == C::none);
+        early.activate(true);
+        CHECK(early.follow(false, 0) == C::none && !early.light() && early.sample(0.5F, 5) == C::resolved && !early.light());
+    }
+    { // told before it was there: the first frame has it, without a fade, and the first sample is no news
+        for (const auto& [system, luma, light] : {std::tuple{false, 0.63F, true}, {false, 0.62F, false}, {false, 0.5F, false}, {true, 0.5F, true}, {true, 0.38F, true}, {true, 0.37F, false}}) {
+            const auto known = AdaptiveTone::first(luma, system);
+            CHECK(known == (AdaptiveTone::Known{light, luma}) && open(system, luma).first.known() == known);
+            AdaptiveTone t;
+            CHECK(!t.known());
+            t.activate(system, known);
+            CHECK(t.active() && t.resolved() && t.light() == light && t.known() == known && t.darkMix(-1e9) == t.target() && t.darkMix(0) == t.target());
+            CHECK(t.sample(luma, 5) == C::none && t.light() == light && t.darkMix(5) == t.target() && !t.deadline());
+        }
+        // The first sample is of another picture: it decides as if nothing had been told, and is seen to.
+        for (const auto& [system, told, luma, light] : {std::tuple{true, 0.0F, 0.5F, true}, {false, 1.0F, 0.5F, false}, {true, 0.0F, 0.9F, true}, {false, 1.0F, 0.1F, false}}) {
+            AdaptiveTone t;
+            t.activate(system, AdaptiveTone::first(told, system));
+            CHECK(t.light() != light && t.sample(luma, 10) == C::flipped && t.light() == light && t.darkMix(10) == (light ? 1 : 0) && t.darkMix(230) == t.target());
+        }
+        for (const float luma : {0.38F, 0.42F, 0.46F}) { // of the same, measured a little differently: no flip at the edge
+            AdaptiveTone t;
+            t.activate(true, AdaptiveTone::first(0.37F, true));
+            CHECK(!t.light() && t.sample(luma, 10) == C::none && t.sample(0.5F, 20) == C::none && !t.light());
+        }
+        AdaptiveTone t; // later changes are seen: as any other they need two samples, and fade
+        t.activate(false, AdaptiveTone::first(0.9F, false));
+        CHECK(t.sample(0.9F, 5) == C::none);
+        CHECK(t.sample(0.1F, 10) == C::none && t.light() && t.sample(0.1F, 20) == C::flipped && !t.light() && t.darkMix(20) == 0 && t.darkMix(240) == 1);
+        CHECK(AdaptiveTone::first(7, true).luma == 1 && AdaptiveTone::fixed(0.1234F) == 123);
+        t.reset();
+        CHECK(!t.known());
+    }
+    { // unmapped: all of it is forgotten
+        auto t = open(false, 0.9F).first;
+        t.reset();
+        CHECK(!t.active() && !t.resolved() && !t.deadline() && t.sample(0, 1) == C::none && t.follow(false, 1) == C::none);
+        t.activate(false);
+        CHECK(!t.light() && t.darkMix(2) == 1 && t.sample(0.5F, 3) == C::resolved && !t.light());
+    }
+    const std::vector<LumaPart> parts{{1, 300}, {0, 100}}, nothing{{1, 0}};
+    CHECK(std::abs(surfaceLuma(parts).value_or(-1) - 0.75F) < 1e-6F && !surfaceLuma({}) && !surfaceLuma(nothing));
+}
+
+// Both ends of the fade are the static glass to the bit, and nothing on the way jumps.
+void toneFades() {
+    const auto palette = defaultPalette();
+    for (const auto profile : {Profile::clearLiquid, Profile::balancedOptical, Profile::focusedSheet})
+        for (const float scale : {1.0F, 1.5F, 2.0F, 3.0F})
+            for (const int side : {24, 44, 64, 80, 100, 160, 700}) {
+                const auto light = resolveGlass(profile, side * 1.5, side, false, scale), dark = resolveGlass(profile, side * 1.5, side, true, scale);
+                const auto bits = [](const ResolvedGlass& a, const ResolvedGlass& b) { return std::memcmp(&a, &b, sizeof a) == 0; };
+                CHECK(bits(interpolateGlass(light, dark, 0), light) && bits(interpolateGlass(light, dark, 1), dark));
+                CHECK(bits(interpolateGlass(light, dark, -1), light) && bits(interpolateGlass(light, dark, 2), dark) && bits(interpolateGlass(light, dark, std::nan("")), light));
+                const auto half = interpolateGlass(light, dark, 0.5);
+                CHECK(std::abs(half.faceMaxLuminance - 0.5 * (light.faceMaxLuminance + dark.faceMaxLuminance)) < 1e-12 &&
+                      std::abs(half.lightingSpread - 0.5 * (light.lightingSpread + dark.lightingSpread)) < 1e-12);
+
+                const View view{scale, {30, -20}, 1};
+                const auto lens = [&](Style style) { return makeLens(card(1, 100, 100, side * 3 / 2, side, side / 4, 4, style), profile, 0, {0, 0, scale, scale}, 1); };
+                const auto l = lens(Style::neutral);
+                const auto paint = paintBox(l, {0, 0, 8000, 8000});
+                const auto at = [&](float m) { return finishBlock(l, paint, {}, view, m); };
+                const auto same = [](const FinishBlock& a, const FinishBlock& b) { return a.variant == b.variant && std::memcmp(a.v.data(), b.v.data(), sizeof a.v) == 0; };
+                CHECK(same(at(0), finishBlock(lens(Style::darkInk), palette, paint, {}, view)) && same(at(1), finishBlock(lens(Style::lightInk), palette, paint, {}, view)));
+                CHECK(at(0) != at(1));
+                auto last = at(0);
+                const auto day = last, night = at(1);
+                for (int k = 1; k <= 200; ++k) {
+                    const auto next = at(static_cast<float>(k) / 200);
+                    for (u32 slot = 0; slot < FinishBlock::slots; ++slot)
+                        for (std::size_t c = 0; c < 4; ++c) {
+                            if (slot == FinishBlock::vibrance && k == 200) // from 1, which does nothing, to 0, which is off
+                                continue;
+                            const float whole = std::abs(night.v[slot][c] - day.v[slot][c]);
+                            CHECK(std::abs(next.v[slot][c] - last.v[slot][c]) <= 0.03F * std::max(whole, slot == FinishBlock::vibrance ? 0.22F : whole + 0.05F));
+                        }
+                    last = next;
+                }
+            }
+}
+
 } // namespace
 
 int main() {
@@ -536,5 +683,7 @@ int main() {
     palettes();
     rims();
     blocks();
+    adaptiveTone();
+    toneFades();
     return report("core");
 }

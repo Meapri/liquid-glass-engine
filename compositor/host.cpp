@@ -1,8 +1,11 @@
 // Hyprland 0.57.2 adapter. Everything that touches the host lives here.
 //
-// Zero idle: no timer, no polling, no frame of our own. The only frames this
-// file asks for follow an applied card list, a palette, a revocation, or a
-// pointer that really turned the light on a visible card.
+// Zero idle: no polling, and no frame of our own. The only frames this file
+// asks for follow an applied card list, a palette, a revocation, a pointer that
+// really turned the light on a visible card, or glass on its way between light
+// and dark. The only wait for the GPU is in prepare, before a panel's first
+// frame. One timer exists. It is armed only while a measured backdrop is on
+// its way from the GPU or a new tone waits to be confirmed.
 #include "gl.hpp"
 #include "lua_config.hpp"
 #include "protocol_shim.h"
@@ -11,10 +14,12 @@
 // objects. Under -fvisibility=hidden they would become private null copies.
 #pragma GCC visibility push(default)
 #include <hyprland/src/Compositor.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
 #include <hyprland/src/desktop/view/Popup.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/protocols/LayerShell.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
@@ -55,6 +60,8 @@ constexpr u64 unknown = 0; // damage producer
 // Repaints for a turned light. They change one-pixel highlights only, so no
 // glass takes them as new input, not even glass that lies above the card.
 constexpr u64 lightOnly = ~u64{0};
+// Owner of a readback nobody is mapped for yet, see Host::lookAhead.
+constexpr u64 ahead = ~u64{0};
 
 // ---- conversions ---------------------------------------------------------
 
@@ -80,6 +87,9 @@ Rect outward(const CBox& b) {
 Rect monitorRect(const PHLMONITOR& m) {
     return {0, 0, static_cast<i32>(m->m_transformedSize.x), static_cast<i32>(m->m_transformedSize.y)};
 }
+double milliseconds() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 u64 mix(u64 h, u64 v) { return (h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2))) * 0xff51afd7ed558ccdULL; }
 
 // ---- state ---------------------------------------------------------------
@@ -99,10 +109,13 @@ struct CardState {
     u64 frame{}; // last frame it was planned in
     std::optional<Direction> light; // none until it is first planned
     bool turning{};                 // its repaint for a new light is on the way
+    std::optional<float> luma;      // of the backdrop its pyramid holds
+    bool visible{};                 // in the last frame
 };
 
 struct Binding {
     u64 id{};
+    u32 version{}; // of the client's object
     WP<CWLSurfaceResource> surface;
     std::vector<CHyprSignalListener> listeners;
     // set_profile sideband of the next replace
@@ -123,6 +136,8 @@ struct Binding {
     std::deque<Queued> queue;
     std::shared_ptr<const Scene> scene;
     std::map<std::pair<MONITORID, u32>, CardState> cards;
+    AdaptiveTone tone; // active together with the scene, if it adapts at all
+    std::optional<AdaptiveTone::Known> told; // without a scene: what the client believes of the next one
 };
 
 struct Output {
@@ -169,11 +184,14 @@ struct Plane {
     MONITORID monitor{};
     bool plate{};    // colors the optics cannot handle
     bool exposed{};  // a fill needs pixels that something above would cull
+    std::optional<float> darkMix; // none: static glass, by the committed ink
+    bool fading{};   // drawn between light and dark, or short of where it is going
 };
 
 struct Counts {
     u64 frames{}, framesRequested{}, hits{}, misses{}, unknownDamage{}, ownDamage{}, frameMarkers{}, plainCommits{},
-        coverageFailures{}, fillFailures{}, lightEvents{}, lightTurns{}, blurSuppressed{}, replays{}, prepared{}, activated{}, rejected{}, revoked{};
+        coverageFailures{}, fillFailures{}, lightEvents{}, lightTurns{}, blurSuppressed{}, replays{}, prepared{}, activated{}, rejected{}, revoked{},
+        adaptiveFlips{}, wakeups{}, lookedAhead{};
 };
 
 class Host {
@@ -191,7 +209,8 @@ class Host {
     CHyprSignalListener pointer;     // connected while a card is active
     std::optional<Vector2D> cursor;  // global, since it first moved over glass
     Counts counts;
-    bool enabled{}, strict{}, attribution{true};
+    bool enabled{}, strict{}, attribution{true}, adaptive{true};
+    SP<CEventLoopTimer> timer; // made with the first readback
 
     struct {
         bool open{};
@@ -237,7 +256,7 @@ class Host {
     void refresh(Output&);
 
     // protocol
-    void created(u64, wl_resource*);
+    void created(u64, wl_resource*, u32 version);
     void destroyed(u64);
     void setProfile(u64, u32 card, u32 profile, const char* palette);
     void replace(u64, u64 serial, u32 phase, i32 width, i32 height, const void* cards, std::size_t bytes);
@@ -258,6 +277,18 @@ class Host {
     void pointerMoved(const Vector2D&);
     void followPointer(); // or stop, with the last card
     Direction lightFor(const PHLMONITOR&, const Lens&, Direction last) const;
+
+    // backdrop tone
+    void adapt(Binding&); // follows the scene, or stops
+    void changed(Binding&, AdaptiveTone::Change);
+    void collect(u64 patience = 0);
+    std::optional<float> lookAhead(const Binding&, const std::vector<Card>&, const std::vector<ProfileBinding>&);
+    std::vector<LumaRead::Cell> aheadCells; // its answer
+    std::vector<MONITORID> furnished; // monitors whose last picture had a wallpaper, all of it, or a window
+    void rearm();
+    void wake();
+    void setAdaptive(bool);
+
     void stage(const Event::SRenderStageEvent&);
     void begin(Render::CRenderContext&, const PHLMONITOR&);
     void lastMoment(Render::CRenderContext&);
@@ -564,15 +595,180 @@ void Host::followPointer() {
         });
 }
 
+// ---- backdrop tone -------------------------------------------------------
+
+// A client that cannot hear backdrop_tone keeps its ink, and so its glass: white text on glass that
+// turned light under it could not be read.
+void Host::adapt(Binding& b) {
+    if (!b.scene || !adaptive || b.version < 2) {
+        b.tone.reset();
+        gl.forgetLuma(b.id);
+        return;
+    }
+    const bool systemLight = palettes.get(b.scene->palette).isLight;
+    if (b.tone.active())
+        changed(b, b.tone.follow(systemLight, milliseconds()));
+    else
+        b.tone.activate(systemLight, std::exchange(b.told, std::nullopt));
+}
+
+void Host::changed(Binding& b, AdaptiveTone::Change change) {
+    if (change == AdaptiveTone::Change::none)
+        return;
+    if (change == AdaptiveTone::Change::flipped) {
+        ++counts.adaptiveFlips;
+        damageCards(b); // the first frame of the fade, each one asks for the next
+    }
+    shim->backdrop_tone(b.id, b.tone.light() ? 0 : 1, b.tone.lumaFixed());
+}
+
+// Takes what the GPU has finished. The context is current.
+void Host::collect(u64 patience) {
+    auto reads = gl.collectLuma(patience);
+    if (reads.empty())
+        return;
+    const double now = milliseconds();
+    for (auto& read : reads) {
+        if (read.owner == ahead)
+            aheadCells = std::move(read.cells);
+        const auto it = bindings.find(read.owner);
+        if (it == bindings.end() || !it->second->tone.active())
+            continue;
+        auto& b = *it->second;
+        for (const auto& cell : read.cells)
+            if (const auto state = b.cards.find({read.output, cell.card}); state != b.cards.end())
+                state->second.luma = cell.luma;
+        std::vector<LumaPart> parts;
+        for (const auto& [key, state] : b.cards)
+            if (state.luma && state.visible)
+                parts.push_back({*state.luma, state.paint.area()});
+        if (const auto luma = surfaceLuma(parts))
+            changed(b, b.tone.sample(*luma, now));
+    }
+}
+
+// The backdrop of a surface that is not mapped yet, from the picture the monitor shows. That one is complete,
+// a work buffer is only where it was damaged. Its client draws nothing before the answer, so this waits for
+// the GPU: about 2 ms, the first time 50. None: the first frame of the glass will tell.
+std::optional<float> Host::lookAhead(const Binding& b, const std::vector<Card>& cards, const std::vector<ProfileBinding>& profiles) {
+    constexpr u64 patience = 20'000'000;
+    const auto surface = b.surface.lock();
+    const auto layer = layerOf(b);
+    const auto m = layer ? layer->m_monitor.lock() : nullptr;
+    if (!surface || surface->m_current.texture || !m || !m->m_output || !m->m_output->swapchain || !m->m_imageDescription)
+        return std::nullopt; // what is mapped would look at itself
+    if (!std::ranges::contains(furnished, m->m_id))
+        return std::nullopt; // a session starts: the wallpaper is about to come, and says something else
+    const auto shown = m->m_output->state->state().buffer;
+    const auto tf = m->m_imageDescription->value().transferFunction;
+    if (!shown || shown->size != m->m_pixelSize || !m->m_output->swapchain->contains(shown) ||
+        (tf != NColorManagement::CM_TRANSFER_FUNCTION_SRGB && tf != NColorManagement::CM_TRANSFER_FUNCTION_GAMMA22))
+        return std::nullopt;
+    const auto popup = Desktop::View::CPopup::fromView(surface->m_hlSurface->view());
+    const Vector2D origin = ((popup ? popup->coordsGlobal() : Vector2D{layer->m_geometry.x, layer->m_geometry.y}) - m->m_position) * m->m_scale;
+    const Rect screen{0, 0, static_cast<i32>(m->m_pixelSize.x), static_cast<i32>(m->m_pixelSize.y)};
+    const auto turned = Math::wlTransformToHyprutils(Math::invertTransform(m->m_transform));
+
+    g_pHyprOpenGL->makeEGLCurrent();
+    StateGuard guard;
+    const auto picture = g_pHyprRenderer->createTexture(shown->dmabuf());
+    if (!picture || !picture->m_texID)
+        return std::nullopt;
+    const Target target{0, picture->m_texID, screen.x1, screen.y1, std::span{&screen, 1}, {}};
+    std::vector<std::pair<u32, u64>> areas;
+    for (const auto& card : cards) {
+        const auto p = std::ranges::find(profiles, card.id, &ProfileBinding::id);
+        auto lens = makeLens(card, p == profiles.end() ? Profile::balancedOptical : p->profile, 0, {origin.x, origin.y, m->m_scale, m->m_scale}, 1.0F);
+        CBox area{lens.x, lens.y, lens.w, lens.h}; // as the panel's buffer lies in memory
+        area.transform(turned, m->m_transformedSize.x, m->m_transformedSize.y);
+        lens.x = static_cast<float>(area.x);
+        lens.y = static_cast<float>(area.y);
+        lens.w = static_cast<float>(area.w);
+        lens.h = static_cast<float>(area.h);
+        const Rect paint = paintBox(lens, screen);
+        if (paint.empty())
+            continue;
+        const auto f = lensFootprint(paint, screen.x1, screen.y1, lens);
+        const SampleKey key{{b.id}, card.id, 0, 0, 0, 2, f.tile, f.read};
+        CacheEntry entry; // the pool keeps its textures for the frame that follows
+        if (fill(gl, entry, key, target) == Result::ok && gl.sampleLuma(key, paint, entry.levels.quarter))
+            areas.emplace_back(card.id, paint.area());
+        gl.release(entry.levels);
+    }
+    aheadCells.clear();
+    if (!gl.submitLuma(ahead, m->m_id))
+        return std::nullopt;
+    collect(patience);
+    gl.forgetLuma(ahead); // too late is as good as never
+    rearm();
+    std::vector<LumaPart> parts;
+    for (const auto& cell : aheadCells)
+        if (const auto it = std::ranges::find(areas, cell.card, &std::pair<u32, u64>::first); it != areas.end())
+            parts.push_back({cell.luma, it->second});
+    counts.lookedAhead += !parts.empty();
+    return surfaceLuma(parts);
+}
+
+// The next moment something has to be looked at without a frame, or never.
+void Host::rearm() {
+    constexpr double readback = 20;
+    const double now = milliseconds();
+    std::optional<double> at;
+    if (gl.lumaPending())
+        at = now + readback;
+    for (const auto& [surface, b] : bySurface)
+        if (const auto due = b->tone.deadline())
+            at = std::min(at.value_or(*due), *due);
+    if (!at) {
+        if (timer && timer->armed())
+            timer->updateTimeout(std::nullopt);
+        return;
+    }
+    if (!timer) {
+        timer = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) {
+            if (host)
+                host->wake();
+        }, nullptr);
+        g_pEventLoopManager->addTimer(timer);
+    }
+    timer->updateTimeout(std::chrono::duration_cast<Time::steady_dur>(std::chrono::duration<double, std::milli>(std::max(*at - now, 0.5))));
+}
+
+void Host::wake() {
+    ++counts.wakeups;
+    timer->updateTimeout(std::nullopt);
+    if (gl.lumaPending()) {
+        g_pHyprOpenGL->makeEGLCurrent();
+        collect();
+    }
+    const double now = milliseconds();
+    for (const auto& [surface, b] : bySurface)
+        changed(*b, b->tone.settle(now));
+    rearm();
+}
+
+void Host::setAdaptive(bool on) {
+    if (std::exchange(adaptive, on) == on)
+        return;
+    for (auto& [id, b] : bindings) {
+        adapt(*b);
+        for (auto& [key, state] : b->cards)
+            state.entry.dirty = true; // only a new pyramid is measured
+        damageCards(*b);
+    }
+    rearm();
+}
+
 // ---- protocol ------------------------------------------------------------
 
-void Host::created(u64 id, wl_resource* resource) {
+void Host::created(u64 id, wl_resource* resource, u32 version) {
     const auto surface = CWLSurfaceResource::fromResource(resource);
     if (!surface)
         return;
     auto binding = std::make_unique<Binding>();
     auto* b = binding.get();
     b->id = id;
+    b->version = version;
     b->surface = surface;
     b->listeners.push_back(surface->m_events.stateCommit.listen([this, b](WP<SSurfaceState> state) { queued(*b, state); }));
     b->listeners.push_back(surface->m_events.commit.listen([this, b] { committed(*b); }));
@@ -691,6 +887,12 @@ void Host::replace(u64 id, u64 serial, u32 phase, i32 width, i32 height, const v
     if (kind == Phase::prepare) {
         registry.accept({id}, serial);
         ++counts.prepared;
+        b.told.reset();
+        if (adaptive && b.version >= 2 && !b.scene)
+            if (const auto luma = lookAhead(b, cards, profiles)) {
+                b.told = AdaptiveTone::first(*luma, palettes.get(msg.paletteRevision).isLight);
+                shim->backdrop_tone(id, b.told->light ? 0 : 1, AdaptiveTone::fixed(b.told->luma));
+            }
         shim->prepared(id, serial);
         return;
     }
@@ -749,8 +951,10 @@ void Host::apply(Binding& b, const Binding::Staged& staged) {
     const auto surface = b.surface.lock();
     const auto size = surface->m_current.size;
     auto result = registry.apply({b.id}, staged.marker, static_cast<i32>(std::lround(size.x)), static_cast<i32>(std::lround(size.y)));
-    if (staged.phase == Phase::clear) {
+    if (staged.phase == Phase::clear) { // still mapped: it may bring cards back without asking again
+        const auto known = b.tone.known();
         clear(b, std::nullopt);
+        b.told = known;
         return;
     }
     const auto layer = layerOf(b);
@@ -806,6 +1010,7 @@ void Host::apply(Binding& b, const Binding::Staged& staged) {
     bySurface[surface.get()] = &b;
     followPointer();
     (void)output(m);
+    adapt(b);
     damage(m, b.id, changed);
     ++counts.activated;
     shim->active(b.id, staged.serial);
@@ -820,6 +1025,8 @@ void Host::clear(Binding& b, std::optional<u32> revokeReason) {
         damageCards(b);
         std::erase_if(bySurface, [&](const auto& kv) { return kv.second == &b; });
         b.scene.reset();
+        b.told.reset();
+        adapt(b);
     }
     if (!b.cards.empty()) {
         if (g_pHyprOpenGL)
@@ -840,6 +1047,16 @@ void Host::clear(Binding& b, std::optional<u32> revokeReason) {
 }
 
 // ---- frame ---------------------------------------------------------------
+
+bool isFurnished(const PHLMONITOR& m) {
+    for (const auto level : {ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM})
+        for (const auto& layer : m->m_layerSurfaceLayers[level])
+            if (layer && layer->mapped() && layer->alpha().get(Desktop::View::LS_ALPHA_FADE)->value() > 0.99F) // the host fades it in
+                return true;
+    return std::ranges::any_of(Desktop::windowState()->windows(), [&](const auto& w) {
+        return w && w->mapped() && !w->isHidden() && w->m_monitor == m;
+    });
+}
 
 void Host::stage(const Event::SRenderStageEvent& event) {
     switch (event.stage) {
@@ -866,6 +1083,15 @@ void Host::stage(const Event::SRenderStageEvent& event) {
             break;
         case RENDER_POST:
             frame.open = false;
+            if (event.monitor) {
+                std::erase(furnished, event.monitor->m_id);
+                if (isFurnished(event.monitor))
+                    furnished.push_back(event.monitor->m_id);
+            }
+            for (const auto& p : frame.planes)
+                if (p->fading)
+                    if (const auto it = bindings.find(p->binding); it != bindings.end())
+                        damageCards(*it->second);
             frame.items.clear();
             frame.planes.clear();
             break;
@@ -893,6 +1119,10 @@ void Host::begin(Render::CRenderContext& ctx, const PHLMONITOR& m) {
     frame.items.clear();
     frame.planes.clear();
     gl.pool.beginFrame();
+    if (gl.lumaPending()) {
+        collect();
+        rearm();
+    }
 }
 
 std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, bool live) {
@@ -918,6 +1148,10 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
     p->monitor = m->m_id;
     const auto screen = monitorRect(m);
     const std::size_t cardCount = b.scene->cards.size();
+    if (b.tone.active()) {
+        p->darkMix = b.tone.darkMix(milliseconds());
+        p->fading = live && *p->darkMix != b.tone.target();
+    }
     p->views.reserve(cardCount);
     p->blocks.reserve(cardCount);
     p->islands.reserve(cardCount);
@@ -935,7 +1169,8 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
         else if (strict)
             view.light = lightFor(m, island.lens, restingLight);
         p->views.push_back(view);
-        p->blocks.push_back(finishBlock(island.lens, palettes.get(island.lens.paletteRevision), f.paint, f.tile, view));
+        p->blocks.push_back(p->darkMix ? finishBlock(island.lens, f.paint, f.tile, view, *p->darkMix)
+                                    : finishBlock(island.lens, palettes.get(island.lens.paletteRevision), f.paint, f.tile, view));
         p->islands.push_back(island);
     }
     return p;
@@ -1018,6 +1253,7 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
             island.key.formatEpoch = format;
 
             const bool visible = optical && !covers(scratch.hiddenRects, island.paint);
+            state.visible = visible && !island.paint.empty(); // also at opacity 0, where an opening panel starts
             const bool changed = p.blocks[i] != state.shown || island.paint != state.paint;
             const bool relit = changed && island.paint == state.paint && sameButLight(p.blocks[i], state.shown);
             island.scheduled = plan(state.entry, island.key, island.paint, {scratch.belowRects, scratch.repairRects}, visible, changed);
@@ -1097,17 +1333,23 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
     const Target target{fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y),
                         scratch.damageRects, scratch.damageRects};
     StateGuard guard;
-    if (live && !p.plate)
+    if (live && !p.plate) {
+        bool measured = false;
         for (auto& island : p.islands) {
             if (island.scheduled.work != Work::rebuildAndFinish || !island.entry)
                 continue;
             island.scheduled.work = Work::finish; // once
             const auto result = fill(gl, *island.entry, island.key, target);
-            if (result == Result::ok)
+            if (result == Result::ok) {
                 gl.pool.pin(island.entry->levels.lease);
-            else
+                if (b.tone.active()) // here and nowhere else: no new pyramid, no measurement
+                    measured = gl.sampleLuma(island.key, island.paint, island.entry->levels.quarter) || measured;
+            } else
                 ++(result == Result::unavailable ? counts.coverageFailures : counts.fillFailures);
         }
+        if (measured && gl.submitLuma(b.id, p.monitor))
+            rearm();
+    }
     for (std::size_t i = 0; i < p.islands.size(); ++i) {
         auto& island = p.islands[i];
         gl.view = p.views[i];
@@ -1135,7 +1377,9 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             for (float* px : {&island.lens.bevelPx, &island.lens.refractionPx, &island.lens.dispersionPx, &gl.view.scale})
                 *px *= scale;
             island.paint = paintBox(island.lens, {0, 0, target.width, target.height});
-            (void)gl.finish(target, island, levels);
+            const auto& lens = island.lens;
+            (void)gl.finishWithBlock(target, island, levels, p.darkMix ? finishBlock(lens, island.paint, island.key.tile, gl.view, *p.darkMix)
+                                                                       : finishBlock(lens, palettes.get(lens.paletteRevision), island.paint, island.key.tile, gl.view));
         } else {
             (void)gl.finishWithBlock(target, island, levels, p.blocks[i]);
         }
@@ -1176,8 +1420,10 @@ Result Host::setPalette(Palette&& p) {
     const u64 before = palettes.activeToken();
     if (palettes.publish(std::move(p)) != before) // colors only, the pyramids stay
         for (auto& [id, b] : bindings)
-            if (b->scene)
+            if (b->scene) {
+                adapt(*b);
                 damageCards(*b);
+            }
     return Result::ok;
 }
 
@@ -1206,8 +1452,11 @@ void Host::stats(Stats& out) {
     n("active_cards", cards);
     n("frames", counts.frames);
     n("frames_requested", counts.framesRequested);
-    n("timers", 0); // this file creates none
-    n("wakeups", 0);
+    n("timers", timer && timer->armed()); // right now, 0 at rest
+    n("wakeups", counts.wakeups);         // how often it went off so far
+    n("luma_reads", gl.counters.lumaReads);
+    n("adaptive_flips", counts.adaptiveFlips);
+    n("looked_ahead", counts.lookedAhead);
     n("damage_unknown", counts.unknownDamage);
     n("damage_own", counts.ownDamage);
     n("coverage_failures", counts.coverageFailures);
@@ -1226,6 +1475,7 @@ void Host::stats(Stats& out) {
     t("palette", palettes.active().revision);
     t("mode", palettes.active().isLight ? "light" : "dark");
     out.push_back({"enabled", {Stat::Kind::boolean, enabled, {}}});
+    out.push_back({"adaptive", {Stat::Kind::boolean, adaptive, {}}});
 }
 
 void Host::shutdown() {
@@ -1233,6 +1483,9 @@ void Host::shutdown() {
     for (auto& [id, b] : bindings)
         clear(*b, std::nullopt);
     shim->stop();
+    if (timer && g_pEventLoopManager)
+        g_pEventLoopManager->removeTimer(timer);
+    timer.reset();
     pointer.reset();
     listeners.clear();
     bindings.clear();
@@ -1309,7 +1562,7 @@ const lumen_glass_shim_api* loadShim() {
 }
 
 const lumen_glass_shim_events events{
-    .created = [](void* h, u64 id, wl_resource* surface) { static_cast<Host*>(h)->created(id, surface); },
+    .created = [](void* h, u64 id, wl_resource* surface, u32 version) { static_cast<Host*>(h)->created(id, surface, version); },
     .destroyed = [](void* h, u64 id) { static_cast<Host*>(h)->destroyed(id); },
     .set_profile = [](void* h, u64 id, u32 card, u32 profile, const char* palette) {
         static_cast<Host*>(h)->setProfile(id, card, profile, palette);
@@ -1388,6 +1641,7 @@ void start() {
         } catch (...) { return Result::unavailable; }
     };
     luaHost.setAttribution = setAttribution;
+    luaHost.setAdaptive = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setAdaptive(on); };
     luaHost.stats = [](void* h, Stats& out) { static_cast<Host*>(h)->stats(out); };
     for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette},
                                    {"ready", &lua::ready}, {"stats", &lua::stats}})
