@@ -1,0 +1,4 @@
+module LumenGlass
+plugin lumenglassqml
+classname LumenGlassPlugin
+depends QtQuick

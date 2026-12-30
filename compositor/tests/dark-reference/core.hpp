@@ -1,0 +1,245 @@
+#ifndef REF_CORE_HPP
+#define REF_CORE_HPP
+
+// Portable half of the plugin: decoding, ownership, palette math, the FBO
+// ledger. No Hyprland, Wayland, Lua or GLES types. See DESIGN.hpp.
+#include "DESIGN.hpp"
+
+#include <array>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace lumen::glass {
+
+// 32-byte little-endian records, any alignment. False on a bad length.
+[[nodiscard]] bool decodeCards(const void* data, std::size_t bytes, std::vector<Card>& out) noexcept;
+
+// ---- palette -------------------------------------------------------------
+
+using Rgb = std::array<float, 3>;
+
+struct Tone { // display-linear, except sigma and guard
+    Rgb container{}, rim{}, caustic{}, sigma{};
+    float guard{};
+    bool operator==(const Tone&) const = default;
+};
+struct Palette {
+    std::string revision{};
+    bool isLight{true};
+    Tone light{}, dark{};
+    bool operator==(const Palette&) const = default;
+};
+[[nodiscard]] float decodeSrgb(float encoded) noexcept;
+[[nodiscard]] bool parseHex(std::string_view text, Rgb& linear) noexcept; // "#rrggbb"
+[[nodiscard]] Palette defaultPalette();                                   // neutral crystal, even before Lua configures the plugin
+[[nodiscard]] const char* invalidReason(const Palette&) noexcept;         // nullptr when usable
+
+// Revisions are interned to a token. Token 0 always means "the active one".
+class PaletteBook {
+  public:
+    PaletteBook();
+    u64 publish(Palette); // returns the token, reuses it when nothing changed
+    [[nodiscard]] u64 find(std::string_view revision) const noexcept; // 0 = unknown
+    [[nodiscard]] const Palette& get(u64 token) const noexcept;
+    [[nodiscard]] const Palette& active() const noexcept { return entries_.back().palette; }
+    [[nodiscard]] u64 activeToken() const noexcept { return entries_.back().token; }
+
+  private:
+    struct Entry {
+        u64 token{};
+        Palette palette;
+    };
+    std::vector<Entry> entries_; // newest last, at most eight
+    u64 next_{1};
+};
+
+// ---- optics --------------------------------------------------------------
+
+// UiUi's material recipe and IPR's glass, ported 1:1 (MIT, ktiays, see
+// LICENSE.uiui-ipr). Lengths are points: a card's logical px, 1 pt = View::scale px.
+struct ResolvedGlass {
+    double gradientOvalization{};
+    double innerRefractionAmount{}, innerRefractionHeight{};
+    double outerRefractionAmount{}, outerRefractionHeight{}, outerRefractionDistance{}, outerRefractionOpacity{};
+    double blurRadius{}, blurDistance{}, blurDistance1{};
+    double blurOpacity0{}, blurOpacity1{}, blurOpacity2{}, blurOpacity3{};
+    double blurFillRadius{}, blurFillDarkenOpacity{}, blurFillLightenOpacity{}, blurFillNormalOpacity{};
+    double faceWhite{1}, faceBlack{}, faceSaturation{1}, faceFillOpacity{}, faceFillWhite{1}, faceOpacity{};
+    double faceMaxLuminance{1};
+    double bleed{}, bleedBlurRadius{}, bleedOpacity{}, bleedDistance{};
+    double bleedWhite{1}, bleedBlack{}, bleedSaturation{1};
+    bool bleedDarkenBlend{true};
+    double ringShadowWidth{}, ringShadowBlurRadius{}, ringShadowOffset{}, ringShadowOpacity{}, ringShadowMask{1};
+    double lightingAmount{}, lightingHeight{}, lightingSpread{}, lightingOffset{}, lightingColorBias{-0.3};
+    double highlightSpread{};
+    double aberrationAmount{}, aberrationHeight{}, aberrationAngle{};
+    double fixedBackdropScale{}; // 0: perceptual, chosen from the blur
+};
+[[nodiscard]] double tintAmount(Profile) noexcept;
+// clearLiquid is UiUi's Clear at 0.5, balancedOptical Regular at 0.5 with 30 % less blur, focusedSheet Regular at 0.72.
+[[nodiscard]] ResolvedGlass resolveGlass(Profile, double width, double height, bool dark, double displayScale) noexcept;
+[[nodiscard]] double backdropScale(const ResolvedGlass&) noexcept; // GlassLayers.cpp, below 3x
+
+using Row = std::array<float, 4>; // three weights and a bias
+[[nodiscard]] std::array<Row, 3> yccComposite(float white, float black, float saturation, float fillWhite, float fillAlpha) noexcept;
+
+// What a lens does not carry: the scale of its points and the light on it.
+using Direction = std::array<float, 2>; // from the card's centre to the light, in points, y down
+inline constexpr Direction restingLight{-1e4F, -1e4F}; // far off the top left corner
+struct View {
+    float scale{1.0F};
+    Direction light{restingLight};
+    float catchlight{1.0F}; // 0 leaves IPR's own rim, which the parity test compares
+};
+// The light a pointer casts on a card, all in points. Up to half of `lightReach` off its box
+// the light is where the pointer is. Beyond, it nears `lightReach` ever more slowly, so far
+// moves change little and the finish shader still knows near from far. Keeps `last` for a pointer that is nowhere.
+inline constexpr double lightReach = 120;
+[[nodiscard]] Direction pointerLight(double pointerX, double pointerY, double centerX, double centerY, double width,
+                                     double height, Direction last) noexcept;
+inline constexpr float lightStep = 0.5F; // points, smaller moves do not repaint
+[[nodiscard]] bool turned(Direction from, Direction to) noexcept;
+
+// Committed surface coordinates to monitor pixels.
+struct Mapping {
+    double x{}, y{}, sx{1.0}, sy{1.0};
+    [[nodiscard]] float scale() const noexcept { return static_cast<float>(sx < sy ? sx : sy); }
+};
+[[nodiscard]] Lens makeLens(const Card&, Profile, u64 palette, const Mapping&, float opacity) noexcept;
+[[nodiscard]] Rect paintBox(const Lens&, Rect clip) noexcept; // the card, its fringe and the outer contour
+[[nodiscard]] i32 displacement(const Lens&) noexcept;         // farthest outward read, at most maxDisplacement
+
+// A tile on a 32 px grid keeps the blur levels still while a card slides. Damage
+// counts only on the source texels the pyramid really reads.
+inline constexpr i32 tileGrid = 32;
+[[nodiscard]] Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens&) noexcept;
+
+// What the finish shader reads. Order matches the names in shaders.hpp.
+struct FinishBlock {
+    enum Slot : u32 {
+        frame, shape0, shape1, sourceMap, refraction, outerAndBlur, blurDistances, blurWidths, blurFill,
+        faceMatrix, faceAndClamp = faceMatrix + 3, bleedMatrix, bleedParams = bleedMatrix + 3, bleedBand,
+        dispersion, directions, rimGeometry, rimStyle, ringGeometry, keyLight, diffuseLight,
+        catchlight, contour, spot, slots
+    };
+    std::array<Row, slots> v{};
+    u32 variant{};
+    bool operator==(const FinishBlock&) const = default;
+};
+[[nodiscard]] bool sameButLight(const FinishBlock&, const FinishBlock&) noexcept;
+// Every pixel of `paint` that a turned light can change: four disjoint strips (some may be empty)
+// around the part of the card that lies deeper than the light reaches.
+[[nodiscard]] std::array<Rect, 4> rimRegion(const FinishBlock&, Rect paint) noexcept;
+inline constexpr u32 variantCount = 3; // corner power 2, 4, any other
+[[nodiscard]] FinishBlock finishBlock(const Lens&, const Palette&, Rect paint, Rect tile, const View&) noexcept;
+[[nodiscard]] FinishBlock plateBlock(FinishBlock) noexcept; // opaque, readable, samples nothing
+[[nodiscard]] u32 variantFor(const Lens&) noexcept;
+
+// ---- ownership -----------------------------------------------------------
+
+class Registry final : public RegionRegistry {
+  public:
+    static constexpr std::size_t maxStaged = 16;
+    void add(Surface);
+    [[nodiscard]] Result check(const Replacement&) const noexcept; // stage() without the copy
+    Result stage(const Replacement&, u64 marker) noexcept override;
+    Result apply(Surface, u64 marker, i32 width, i32 height) noexcept override;
+    void drop(Surface, u64 marker) noexcept override;
+    void unmap(Surface) noexcept override;
+    void destroy(Surface) noexcept override;
+    [[nodiscard]] Replacement active(Surface) const noexcept override;
+    void accept(Surface, u64 serial) noexcept; // a prepare: consumes the serial only
+    [[nodiscard]] std::size_t staged(Surface) const noexcept;
+
+  private:
+    struct Snapshot {
+        u64 marker{}, serial{}, palette{};
+        Phase phase{};
+        i32 width{}, height{};
+        std::vector<Card> cards;
+        std::vector<ProfileBinding> profiles;
+    };
+    struct Record {
+        u64 lastSerial{};
+        std::deque<Snapshot> staged;
+        Snapshot active;
+        bool isActive{};
+    };
+    std::unordered_map<u64, Record> records_;
+};
+
+// ---- FBO ledger ----------------------------------------------------------
+
+inline constexpr u64 poolHardLimit = 32ULL << 20;
+inline constexpr u64 poolSteady = 16ULL << 20;
+// Rendered frames an unused slot survives. Long enough for a panel to close and open again: its
+// scale animation runs through the same few tile sizes, and finds them here.
+inline constexpr u64 idleFrames = 600;
+
+// Every private texture is counted here, whether leased, staged or idle.
+class Pool {
+  public:
+    struct Backend {
+        virtual ~Backend() = default;
+        virtual bool create(u32 tileWidth, u32 tileHeight, Pyramid& out) noexcept = 0;
+        virtual void destroy(Pyramid&) noexcept = 0;
+    };
+    explicit Pool(Backend& backend) : backend_(backend) {}
+    ~Pool() { clear(); }
+    Pool(const Pool&) = delete;
+    Pool& operator=(const Pool&) = delete;
+
+    // The half level, then the quarter level with its own mips. Four bytes a texel.
+    [[nodiscard]] static u32 quarterMips(u64 tileWidth, u64 tileHeight) noexcept {
+        u32 n = 1;
+        for (u64 side = std::min(tileWidth, tileHeight) / 4; side > 1 && n < maxMips; side /= 2)
+            ++n;
+        return n;
+    }
+    [[nodiscard]] static u64 cost(u64 tileWidth, u64 tileHeight) noexcept {
+        u64 texels = (tileWidth / 2) * (tileHeight / 2);
+        for (u32 i = 0; i < quarterMips(tileWidth, tileHeight); ++i)
+            texels += (tileWidth / 4 >> i) * (tileHeight / 4 >> i);
+        return texels * 4;
+    }
+    Result reserve(u32 tileWidth, u32 tileHeight, Pyramid& out) noexcept;
+    void release(Pyramid&) noexcept;
+    [[nodiscard]] bool valid(u64 lease) const noexcept;
+    void pin(u64 lease) noexcept;        // protected until the next beginFrame()
+    void beginFrame() noexcept;          // GL work: also ages out idle slots
+    void setLimit(u64 bytes) noexcept;   // clamped to poolHardLimit
+    void trim() noexcept;                // drops every idle slot
+    void clear() noexcept;
+    void forget() noexcept;              // the names died with their context
+    [[nodiscard]] u64 bytes() const noexcept { return bytes_; }
+    [[nodiscard]] u64 peak() const noexcept { return peak_; }
+    [[nodiscard]] u64 limit() const noexcept { return limit_; }
+    [[nodiscard]] u64 evictions() const noexcept { return evictions_; }
+    [[nodiscard]] u64 allocations() const noexcept { return allocations_; }
+    [[nodiscard]] std::size_t leases() const noexcept;
+
+  private:
+    struct Slot {
+        Pyramid levels;
+        u32 width{}, height{};
+        u64 lease{}, used{}, frame{};
+    };
+    bool evictOne(bool idleOnly) noexcept;
+    void drop(std::size_t) noexcept;
+    Backend& backend_;
+    std::vector<Slot> slots_;
+    u64 limit_{poolHardLimit}, bytes_{}, peak_{}, evictions_{}, allocations_{};
+    u64 frame_{1}, clock_{}, nextLease_{1};
+};
+
+// ---- control -------------------------------------------------------------
+
+[[nodiscard]] const char* invalidReason(const OptionsV1&) noexcept; // nullptr when usable
+
+} // namespace lumen::glass
+#endif

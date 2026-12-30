@@ -1,0 +1,27 @@
+#pragma once
+
+// hl.plugin.lumen_glass. Lua only, no Hyprland types: see tests/lua_test.cpp.
+#include "core.hpp"
+
+namespace lumen::glass {
+
+struct Stat {
+    enum class Kind : unsigned char { integer, boolean, text } kind{};
+    u64 number{};
+    std::string text{};
+};
+using Stats = std::vector<std::pair<const char*, Stat>>;
+
+// The host's side of the calls. Implementations report through Result.
+struct LuaHost : ControlV1 {
+    Result (*setPalette)(void*, Palette&&) noexcept{};
+    void (*setAttribution)(void*, bool) noexcept{};
+    void (*stats)(void*, Stats&){};
+};
+extern LuaHost luaHost; // all null while the plugin is not running
+
+namespace lua {
+int set_palette(lua_State*);
+}
+
+} // namespace lumen::glass

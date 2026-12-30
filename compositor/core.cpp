@@ -1,0 +1,698 @@
+#include "core.hpp"
+
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <numbers>
+
+namespace lumen::glass {
+
+bool decodeCards(const void* data, std::size_t bytes, std::vector<Card>& out) noexcept {
+    out.clear();
+    if (bytes % sizeof(Card) || bytes / sizeof(Card) > maxCards || (bytes && !data))
+        return false;
+    try {
+        out.reserve(bytes / sizeof(Card));
+    } catch (...) {
+        return false;
+    }
+    const auto* source = static_cast<const unsigned char*>(data);
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(Card)) {
+        std::array<u32, 8> w{};
+        for (std::size_t i = 0; i < w.size(); ++i) {
+            std::array<unsigned char, 4> b{};
+            std::memcpy(b.data(), source + offset + i * 4, 4);
+            w[i] = u32{b[0]} | u32{b[1]} << 8 | u32{b[2]} << 16 | u32{b[3]} << 24;
+        }
+        const auto s = [&](std::size_t i) { return std::bit_cast<i32>(w[i]); };
+        out.push_back({w[0], s(1), s(2), s(3), s(4), s(5), s(6), static_cast<Style>(w[7])});
+    }
+    return true;
+}
+
+// ---- palette -------------------------------------------------------------
+
+float decodeSrgb(float x) noexcept {
+    return x <= 0.04045F ? x / 12.92F : std::pow((x + 0.055F) / 1.055F, 2.4F);
+}
+
+bool parseHex(std::string_view text, Rgb& linear) noexcept {
+    if (text.size() != 7 || text[0] != '#')
+        return false;
+    Rgb out{};
+    for (std::size_t c = 0; c < 3; ++c) {
+        int value = 0;
+        for (std::size_t i = 1 + 2 * c; i < 3 + 2 * c; ++i) {
+            const char ch = text[i];
+            const int digit = ch >= '0' && ch <= '9' ? ch - '0'
+                : ch >= 'a' && ch <= 'f'             ? ch - 'a' + 10
+                : ch >= 'A' && ch <= 'F'             ? ch - 'A' + 10
+                                                     : -1;
+            if (digit < 0)
+                return false;
+            value = value * 16 + digit;
+        }
+        out[c] = decodeSrgb(static_cast<float>(value) / 255.0F);
+    }
+    linear = out;
+    return true;
+}
+
+Palette defaultPalette() {
+    Palette p;
+    p.revision = "default";
+    p.light.guard = 0.39F;
+    p.dark.guard = 0.086F;
+    p.light.container = {1, 1, 1};
+    (void)parseHex("#141416", p.dark.container);
+    p.light.rim = p.dark.rim = p.light.caustic = p.dark.caustic = {1, 1, 1};
+    return p;
+}
+
+const char* invalidReason(const Palette& p) noexcept {
+    if (p.revision.empty() || p.revision.size() > 64)
+        return "revision must have 1 to 64 characters";
+    for (const Tone* t : {&p.light, &p.dark})
+        for (const Rgb* c : {&t->container, &t->rim, &t->caustic, &t->sigma})
+            for (const float v : *c)
+                if (!(v >= 0.0F && v <= 1.0F)) // also rejects NaN
+                    return "a color or sigma lies outside [0,1]";
+    // Keep the v1 palette validation ranges for existing clients.
+    if (!(p.light.guard > 0.0F && p.light.guard < 0.90F))
+        return "light.guard must lie in (0,0.90)";
+    if (!(p.dark.guard > 0.03F && p.dark.guard < 1.0F))
+        return "dark.guard must lie in (0.03,1)";
+    return nullptr;
+}
+
+PaletteBook::PaletteBook() { publish(defaultPalette()); }
+
+u64 PaletteBook::publish(Palette p) {
+    if (!entries_.empty() && entries_.back().palette == p)
+        return entries_.back().token;
+    std::erase_if(entries_, [&](const Entry& e) { return e.palette.revision == p.revision; });
+    if (entries_.size() >= 8)
+        entries_.erase(entries_.begin());
+    entries_.push_back({next_++, std::move(p)});
+    return entries_.back().token;
+}
+
+u64 PaletteBook::find(std::string_view revision) const noexcept {
+    for (const auto& e : entries_)
+        if (e.palette.revision == revision)
+            return e.token;
+    return 0;
+}
+
+const Palette& PaletteBook::get(u64 token) const noexcept {
+    for (const auto& e : entries_)
+        if (e.token == token)
+            return e.palette;
+    return active();
+}
+
+// ---- optics --------------------------------------------------------------
+
+namespace {
+constexpr double pi = std::numbers::pi;
+constexpr double mixed(double a, double b, double t) noexcept { return a + (b - a) * t; }
+
+// GlassMaterialProvider.cpp. A parameter follows the tint amount in two straight
+// lines: `clear` at 0, `standard` at 0.5, `tinted` at 1.
+constexpr double standardTintAmount = 0.5;
+double tinting(double clear, double standard, double tinted, double amount) noexcept {
+    const double end = amount < standardTintAmount ? clear : tinted;
+    return standard + (end - standard) * std::abs(2 * amount - 1);
+}
+double highlightSpread(double m) noexcept {
+    return mixed(80 * pi / 180, pi / 2, std::clamp((m - 96) / 96, 0.0, 1.0));
+}
+
+ResolvedGlass resolveRegular(double m, bool dark, double tint) noexcept {
+    const double t = std::clamp((m - 64) / 96, 0.0, 1.0);
+    ResolvedGlass g;
+    g.innerRefractionAmount = -std::min(m / 2, 60.0);
+    g.innerRefractionHeight = std::min(m / 4, 20.0);
+    g.outerRefractionAmount = std::max(16.0, m / 4);
+    g.outerRefractionHeight = std::max(16.0, m / 5);
+    g.outerRefractionDistance = -1;
+    g.outerRefractionOpacity = 0.6;
+    g.blurRadius = 5;
+    g.blurDistance = -m / 2;
+    g.blurDistance1 = -1;
+    g.blurOpacity0 = 0.8 * t;
+    g.blurOpacity1 = 0.4 * t;
+    g.blurOpacity2 = 0.5;
+    g.blurOpacity3 = 1;
+    g.blurFillRadius = 8;
+    const double fill = tinting(0.675, 0.9, 0.9, tint);
+    g.blurFillDarkenOpacity = dark ? fill : 0;
+    g.blurFillLightenOpacity = dark ? 0 : fill;
+    g.blurFillNormalOpacity = tint;
+    g.faceWhite = dark ? 1.125 : 1.03;
+    g.faceBlack = dark ? 0.125 : 0.4;
+    g.faceSaturation = dark ? 1.3 : 1.2;
+    g.faceFillOpacity = dark ? tinting(0, 0, 0.5, tint) : tinting(0, 0.2, 0.5, tint);
+    g.faceFillWhite = dark ? tinting(0.125, 0, 0.125, tint) : 1;
+    g.faceOpacity = 1;
+    g.faceMaxLuminance =
+        dark ? mixed(0.6, tinting(0.45, 0.35, 0.35, tint), std::clamp((m - 64) / 40, 0.0, 1.0)) : 0.94;
+    g.bleed = 0.35 * m;
+    g.bleedBlurRadius = t > 0 ? std::min(0.35 * m, 160.0) : 0;
+    g.bleedOpacity = (dark ? 0.8 : 0.5) * t;
+    g.gradientOvalization = g.bleedOpacity > 0 ? 0.5 : 0;
+    g.bleedDistance = 1;
+    g.bleedWhite = dark ? 0.5 : 1;
+    g.bleedBlack = dark ? 0.125 : 0.9;
+    g.bleedSaturation = dark ? 1 : 1.2;
+    g.bleedDarkenBlend = !dark;
+    g.ringShadowWidth = 4;
+    g.ringShadowBlurRadius = 5;
+    g.ringShadowOffset = 8;
+    g.ringShadowOpacity = 0.06;
+    g.ringShadowMask = 1;
+    g.lightingAmount = 0.4;
+    g.lightingSpread = dark ? 5.0 * pi / 12.0 : 106.0 * pi / 180.0;
+    g.highlightSpread = highlightSpread(m);
+    return g;
+}
+
+ResolvedGlass resolveClear(double m, double tint) noexcept {
+    ResolvedGlass g;
+    g.fixedBackdropScale = 0.5;
+    g.ringShadowMask = 0;
+    g.innerRefractionAmount = -std::min(0.65 * m, 60.0);
+    g.innerRefractionHeight = std::min(0.36 * m, 20.0);
+    g.outerRefractionAmount = 0.2 * m; // its opacity is zero in this recipe
+    g.outerRefractionHeight = 0.125 * m;
+    g.outerRefractionDistance = -1;
+    g.blurRadius = tinting(0, 0.75, 0.75, tint);
+    g.blurDistance = -m / 2;
+    g.blurDistance1 = -1;
+    g.blurOpacity0 = 1;
+    g.blurOpacity1 = 0.5;
+    g.blurOpacity2 = 0.5;
+    g.blurOpacity3 = 1;
+    if (tint > standardTintAmount) {
+        g.blurFillRadius = 8;
+        g.blurFillNormalOpacity = tinting(0, 0, 1, tint);
+    }
+    g.faceWhite = 1.08;
+    g.faceBlack = 0.125;
+    g.faceSaturation = 1.06;
+    g.faceOpacity = 1;
+    g.bleedDistance = 1;
+    g.bleedBlack = 0.75;
+    g.bleedSaturation = 1.2;
+    g.lightingAmount = 0.4;
+    g.lightingSpread = 5.0 * pi / 12.0;
+    g.highlightSpread = highlightSpread(m);
+    return g;
+}
+} // namespace
+
+double tintAmount(Profile p) noexcept { return p == Profile::focusedSheet ? 0.72 : 0.5; }
+
+ResolvedGlass resolveGlass(Profile p, double width, double height, bool dark, double displayScale) noexcept {
+    const double m = std::max(0.0, std::min(width, height));
+    auto g = p == Profile::clearLiquid ? resolveClear(m, tintAmount(p)) : resolveRegular(m, dark, tintAmount(p));
+    if (p == Profile::balancedOptical) { // ours: 30 % less blur than UiUi's Regular (5 and 8)
+        g.blurRadius = 3.5;
+        g.blurFillRadius = 5.6;
+        if (!dark) // and less white than its 0.2, which hides the colors behind light glass
+            g.faceFillOpacity = 0.06;
+    }
+    // withPixelLengthLighting(): a one pixel contour just outside the outline.
+    const double pixel = 1 / (displayScale > 0 ? displayScale : 1);
+    g.lightingHeight = pixel < 0.5 ? 1.6 * pixel : pixel;
+    g.lightingOffset = -g.lightingHeight;
+    g.lightingColorBias = pixel < 0.5 ? -0.3 : -0.25;
+    // UiUi disperses only under its Control lens: m / 19 at -15 degrees. Cards take
+    // that lens at the small preset size, over the height of their own bevel.
+    g.aberrationAmount = std::min(m, 64.0) / 19;
+    g.aberrationHeight = g.innerRefractionHeight;
+    g.aberrationAngle = -pi / 12;
+    return g;
+}
+
+double backdropScale(const ResolvedGlass& g) noexcept {
+    if (g.fixedBackdropScale > 0)
+        return g.fixedBackdropScale;
+    const double blur = g.blurRadius * g.blurOpacity0;
+    for (const double bucket : {0.125, 0.25}) {
+        const auto kept = [&](double radius) { return std::exp(-pi * pi * radius * radius * bucket * bucket * 0.25); };
+        if ((1 - g.faceFillOpacity) *
+                (g.blurFillNormalOpacity * kept(g.blurFillRadius) + (1 - g.blurFillNormalOpacity) * kept(blur)) <= 0.05)
+            return bucket;
+    }
+    return 0.5;
+}
+
+// GlassBackgroundRender.cpp: levels and saturation in Rec. 709 YCbCr, then a gray fill.
+std::array<Row, 3> yccComposite(float white, float black, float saturation, float fillWhite, float fillAlpha) noexcept {
+    using Matrix = std::array<Row, 3>;
+    const auto times = [](const Matrix& a, const Matrix& b) {
+        Matrix out{};
+        for (std::size_t r = 0; r < 3; ++r) {
+            for (std::size_t c = 0; c < 4; ++c)
+                for (std::size_t k = 0; k < 3; ++k)
+                    out[r][c] += a[r][k] * b[k][c];
+            out[r][3] += a[r][3];
+        }
+        return out;
+    };
+    constexpr Matrix toYcc{{{0.2126F, 0.7152F, 0.0722F, 0.0F}, {-0.1146F, -0.3854F, 0.5F, 0.5F}, {0.5F, -0.4542F, -0.0458F, 0.5F}}};
+    constexpr Matrix toRgb{{{1.0F, 0.0F, 1.5748F, -0.7874F}, {1.0F, -0.187324F, -0.468124F, 0.327724F}, {1.0F, 1.8556F, 0.0F, -0.9278F}}};
+    const float centre = 0.5F - 0.5F * saturation;
+    const Matrix transfer{{{white - black, 0, 0, black}, {0, saturation, 0, centre}, {0, 0, saturation, centre}}};
+    auto m = times(toRgb, times(transfer, toYcc));
+    for (auto& row : m) {
+        for (auto& v : row)
+            v *= 1 - fillAlpha;
+        row[3] += fillWhite * fillAlpha;
+    }
+    return m;
+}
+
+namespace {
+Direction withinReach(Direction light, double w, double h) noexcept {
+    const auto nearest = [](double v, double half) { return std::clamp(v, -half, half); };
+    const double x = nearest(light[0], 0.5 * w), y = nearest(light[1], 0.5 * h);
+    const double dx = light[0] - x, dy = light[1] - y, distance = std::hypot(dx, dy);
+    const double kept = distance > lightReach ? lightReach / distance : 1;
+    return {static_cast<float>(x + dx * kept), static_cast<float>(y + dy * kept)};
+}
+
+// The one direction UiUi lights a whole card from, made for a tilting phone. Only its own
+// rim (View::catchlight 0) uses it: ours is lit from where the pointer is.
+Direction towards(Direction light, double w, double h) noexcept {
+    const double reach = std::max(0.5 * std::max(w, h), 80.0);
+    const double x = light[0] / reach - 0.22, y = light[1] / reach - 0.22, length = std::hypot(x, y);
+    if (!(length > 1e-3))
+        return {-std::numbers::sqrt2_v<float> / 2, -std::numbers::sqrt2_v<float> / 2};
+    return {static_cast<float>(x / length), static_cast<float>(y / length)};
+}
+} // namespace
+
+Direction pointerLight(double px, double py, double cx, double cy, double w, double h, Direction last) noexcept {
+    if (!std::isfinite(px - cx) || !std::isfinite(py - cy))
+        return last;
+    const double x = px - cx, y = py - cy;
+    const double dx = x - std::clamp(x, -0.5 * w, 0.5 * w), dy = y - std::clamp(y, -0.5 * h, 0.5 * h);
+    constexpr double exact = 0.5 * lightReach, ease = 200;
+    const double distance = std::hypot(dx, dy);
+    const double kept = distance > exact ? (exact + (lightReach - exact) * (1 - std::exp((exact - distance) / ease))) / distance : 1;
+    return {static_cast<float>(x - dx * (1 - kept)), static_cast<float>(y - dy * (1 - kept))};
+}
+
+bool turned(Direction a, Direction b) noexcept { return std::hypot(a[0] - b[0], a[1] - b[1]) > lightStep; }
+
+Lens makeLens(const Card& c, Profile profile, u64 palette, const Mapping& m, float opacity) noexcept {
+    constexpr double fixed = 1.0 / unit;
+    const double scale = m.scale();
+    const double w = c.w * fixed, h = c.h * fixed, r = c.r * fixed;
+    Lens l;
+    l.x = static_cast<float>(m.x + c.x * fixed * m.sx);
+    l.y = static_cast<float>(m.y + c.y * fixed * m.sy);
+    l.w = static_cast<float>(w * m.sx);
+    l.h = static_cast<float>(h * m.sy);
+    l.radius = std::min(static_cast<float>(r * scale), 0.5F * std::min(l.w, l.h));
+    l.power = static_cast<float>(c.power * fixed);
+    l.opacity = std::clamp(opacity * cardOpacity(c), 0.0F, 1.0F);
+    l.style = cardStyle(c);
+    l.profile = profile;
+    l.paletteRevision = palette;
+
+    // The inner bend points into the card. Outer refraction and bleed leave it,
+    // and finishBlock() shortens both to what this reserves.
+    const auto g = resolveGlass(profile, l.w / scale, l.h / scale, false, scale);
+    const double outward = std::max(g.outerRefractionOpacity > 0 ? g.outerRefractionAmount : 0.0,
+                                    g.bleedOpacity > 0 ? g.bleed : 0.0);
+    l.bevelPx = static_cast<float>(g.innerRefractionHeight * scale);
+    l.refractionPx = static_cast<float>(std::min(outward * scale, double{maxDisplacement}));
+    l.dispersionPx = static_cast<float>(std::min(g.aberrationAmount * scale, double{maxDisplacement} - l.refractionPx));
+    return l;
+}
+
+namespace {
+i32 bounded(double v) noexcept {
+    constexpr double limit = maxExtent * 2.0;
+    return static_cast<i32>(std::clamp(v, -limit, limit));
+}
+} // namespace
+
+// The outer contour is one pixel up to 2x and at most 1.6 px above. Its own
+// fringe ends within two pixels of the outline, like the card's within one.
+Rect paintBox(const Lens& l, Rect clip) noexcept {
+    return Rect{bounded(std::floor(double{l.x}) - 1), bounded(std::floor(double{l.y}) - 1),
+                bounded(std::ceil(double{l.x} + l.w) + 1), bounded(std::ceil(double{l.y} + l.h) + 1)}
+        .clip(clip);
+}
+
+i32 displacement(const Lens& l) noexcept {
+    return std::clamp(static_cast<i32>(std::ceil(l.refractionPx + l.dispersionPx)), 0, maxDisplacement);
+}
+
+Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens& l) noexcept {
+    const i32 d = displacement(l);
+    auto f = footprint(paint, width, height, d);
+    if (f.paint.empty())
+        return f;
+    // Room for the wide blur around the farthest read. Past it the pyramid mirrors,
+    // as IPR does at the edge of its capture.
+    constexpr i32 support = 24;
+    static_assert(support <= filterSupport);
+    const auto b = f.paint;
+    const i32 pad = d + support;
+    f.read = f.read.clip({b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad});
+    constexpr auto down = [](i32 v) { return v & ~(tileGrid - 1); };
+    f.tile = {down(f.tile.x0), down(f.tile.y0), down(f.tile.x1 + tileGrid - 1), down(f.tile.y1 + tileGrid - 1)};
+    return f;
+}
+
+u32 variantFor(const Lens& l) noexcept { return l.power == 2.0F ? 0 : l.power == 4.0F ? 1 : 2; }
+
+bool sameButLight(const FinishBlock& a, const FinishBlock& b) noexcept {
+    auto c = b;
+    for (const auto slot : {FinishBlock::directions, FinishBlock::spot})
+        c.v[slot] = a.v[slot];
+    return a == c;
+}
+
+// Reads the same uniforms as the shader. The light ends `catchlight.w * 16` px below the outline
+// (applyBevelCatchlight) or with the key and fill lobes (evaluateKeyFillHighlight).
+std::array<Rect, 4> rimRegion(const FinishBlock& b, Rect paint) noexcept {
+    const auto& shape = b.v[b.shape0];
+    const float scale = b.v[b.frame][3], radius = std::min(b.v[b.shape1][0], std::min(shape[2], shape[3]));
+    const float reach = 1 + std::max({16 * b.v[b.catchlight][3], scale * b.v[b.keyLight][0], scale * b.v[b.diffuseLight][0]});
+    // A corner is a ball of the norm `power`. The one left inside it after `reach` holds a square
+    // whose corners lie radius - (radius - reach) / 2^(1 / power) from both sides.
+    const float corner = radius - (radius - reach) / std::exp2(1 / std::max(b.v[b.shape1][1], 2.0F));
+    const float inset = std::max(reach, radius > reach ? corner : 0.0F);
+    const float cx = static_cast<float>(paint.x0) + shape[0], cy = static_cast<float>(paint.y0) + shape[1];
+    const Rect still = Rect{bounded(std::ceil(cx - shape[2] + inset)), bounded(std::ceil(cy - shape[3] + inset)),
+                            bounded(std::floor(cx + shape[2] - inset)), bounded(std::floor(cy + shape[3] - inset))}
+                           .clip(paint);
+    if (still.empty())
+        return {paint};
+    return {Rect{paint.x0, paint.y0, paint.x1, still.y0}, Rect{paint.x0, still.y1, paint.x1, paint.y1},
+            Rect{paint.x0, still.y0, still.x0, still.y1}, Rect{still.x1, still.y0, paint.x1, still.y1}};
+}
+
+FinishBlock finishBlock(const Lens& l, const Palette& palette, Rect paint, Rect tile, const View& view) noexcept {
+    // The committed ink decides during a theme change. Palette colours never tint the glass.
+    const bool dark = l.style == Style::neutral ? !palette.isLight : l.style == Style::lightInk;
+    const double scale = view.scale > 0 ? view.scale : 1;
+    const auto g = resolveGlass(l.profile, l.w / scale, l.h / scale, dark, scale);
+    const auto f = [](double v) { return static_cast<float>(v); };
+    const auto ox = static_cast<float>(paint.x0), oy = static_cast<float>(paint.y0);
+    // Gaussian sigma of a radius in points: twice the radius, here in half-level texels.
+    const double sigma = 2 * scale * 0.5;
+    const double outward = l.refractionPx / scale;
+    // The capture scale IPR would pick, as the sharpness of LOD 0 in half-level texels.
+    const double capture = 0.5 / backdropScale(g);
+
+    const double w = l.w / scale, h = l.h / scale;
+    const auto light = withinReach(view.light, w, h);
+    const auto axis = towards(light, w, h);
+
+    FinishBlock b;
+    b.variant = variantFor(l);
+    b.v[b.frame] = {ox, oy, 1.0F, f(scale)}; // 1 samples the backdrop, -1 is a plate
+    b.v[b.shape0] = {l.x + 0.5F * l.w - ox, l.y + 0.5F * l.h - oy, 0.5F * l.w, 0.5F * l.h};
+    b.v[b.shape1] = {l.radius, l.power, l.opacity, f(g.gradientOvalization)};
+    b.v[b.sourceMap] = {0.5F * static_cast<float>(paint.x0 - tile.x0), 0.5F * static_cast<float>(paint.y0 - tile.y0), 0.5F, 0.5F};
+    b.v[b.refraction] = {f(g.innerRefractionAmount), f(g.innerRefractionHeight),
+                         f(std::min(g.outerRefractionAmount, outward)), f(g.outerRefractionHeight)};
+    b.v[b.outerAndBlur] = {f(g.outerRefractionDistance), 0.0F, f(g.outerRefractionOpacity), f(g.blurRadius * sigma)};
+    std::array<std::pair<double, double>, 4> knots{{{g.blurDistance, g.blurOpacity0}, {g.blurDistance1, g.blurOpacity1},
+                                                    {0.0, g.blurOpacity2}, {0.0, g.blurOpacity3}}};
+    std::ranges::stable_sort(knots, {}, &std::pair<double, double>::first);
+    for (std::size_t i = 0; i < knots.size(); ++i) {
+        b.v[b.blurDistances][i] = f(knots[i].first);
+        b.v[b.blurWidths][i] = f(knots[i].second);
+    }
+    b.v[b.blurFill] = {f(g.blurFillRadius * sigma), f(g.blurFillDarkenOpacity), f(g.blurFillLightenOpacity), f(g.blurFillNormalOpacity)};
+    const auto face = yccComposite(f(g.faceWhite), f(g.faceBlack), f(g.faceSaturation), f(g.faceFillWhite), f(g.faceFillOpacity));
+    const auto bleed = yccComposite(f(g.bleedWhite), f(g.bleedBlack), f(g.bleedSaturation), 0, 0);
+    for (u32 i = 0; i < 3; ++i) {
+        b.v[b.faceMatrix + i] = face[i];
+        b.v[b.bleedMatrix + i] = bleed[i];
+    }
+    b.v[b.faceAndClamp] = {f(g.faceOpacity), f(g.faceMaxLuminance), f(capture * capture), dark ? 18.0F / 255.0F : 1.0F};
+    b.v[b.bleedParams] = {f(std::min(g.bleed, outward)), f(g.bleed), f(0.5 * g.bleedBlurRadius * sigma), f(g.bleedOpacity)};
+    b.v[b.bleedBand] = {f(g.bleedDistance), 0.0F, g.bleedDarkenBlend ? 1.0F : 0.0F, 0.0F};
+    b.v[b.dispersion] = {f(g.aberrationAmount), f(g.aberrationHeight), 0.0F, 0.0F};
+    b.v[b.directions] = {f(std::cos(g.aberrationAngle)), f(std::sin(g.aberrationAngle)), axis[0], axis[1]};
+    b.v[b.rimGeometry] = {f(g.lightingHeight), f(g.lightingOffset), f(std::cos(g.lightingSpread)), f(g.lightingAmount)};
+    b.v[b.rimStyle] = {f(g.lightingColorBias), g.lightingOffset < 0 ? 1.0F : 0.0F, f(g.ringShadowOpacity), f(g.ringShadowMask)};
+    b.v[b.ringGeometry] = {0.0F, f(-g.ringShadowOffset), f(g.ringShadowWidth), f(g.ringShadowBlurRadius)};
+    // GlassLayers.cpp, applyHighlight() and makeHighlight(): two opposed white lights,
+    // 1 pt high, each with a wide faint lobe 8 pt high. The bias is 1 / amount - 2.
+    b.v[b.keyLight] = {1.0F, f(std::cos(g.highlightSpread)), 0.0F, 0.75F};
+    b.v[b.diffuseLight] = {8.0F, f(std::cos(0.65 * g.highlightSpread)), f(1 / (0.15 * 0.5) - 2), 0.0F};
+    // Ours, above UiUi's lights: the bevel catches the pointer. Opacity of white toward
+    // the pointer, across from it and beside it. Bright paper hides white, so dark ink
+    // glass also gets a faint wide shade behind the gleam, and across from the pointer
+    // UiUi's own dark contour turns a little darker (same order).
+    const float on = view.catchlight;
+    const auto white = dark ? Row{0.92F, 0.58F, 0.08F} : Row{1.0F, 0.64F, 0.10F};
+    const auto black = dark ? Row{} : Row{0.0F, 0.08F, 0.41F, 0.05F};
+    // Pixels of the display up to 1.5x, constant in points above.
+    b.v[b.catchlight] = {on * white[0], on * white[1], on * white[2], f(std::max(1.0, scale / 1.5))};
+    // The light stands this high over the glass. Its distance to the outline is what the
+    // nearest edge has, and every other edge is dimmer for having more.
+    const double r = l.radius / scale, dx = std::abs(light[0]) - 0.5 * w + r, dy = std::abs(light[1]) - 0.5 * h + r;
+    const double nearest = std::abs(std::min(std::max(dx, dy), 0.0) + std::hypot(std::max(dx, 0.0), std::max(dy, 0.0)) - r);
+    b.v[b.spot] = {light[0], light[1], f(std::clamp(std::min(w, h), 24.0, 60.0)), f(nearest)};
+    b.v[b.contour] = {on * black[0], on * black[1], on * black[2], on * black[3]};
+    // Ours as well, on light glass only, where white turns colors chalky: the backdrop's saturation.
+    if (!dark && on > 0)
+        b.v[b.vibrance] = {1.22F};
+    return b;
+}
+
+FinishBlock plateBlock(FinishBlock b) noexcept {
+    b.v[b.frame][2] = -1.0F;
+    return b;
+}
+
+// ---- ownership -----------------------------------------------------------
+
+void Registry::add(Surface s) { records_.try_emplace(s.generation); }
+
+Result Registry::check(const Replacement& msg) const noexcept {
+    const auto it = records_.find(msg.owner.generation);
+    if (it == records_.end())
+        return Result::unavailable;
+    return validate(msg, it->second.lastSerial);
+}
+
+void Registry::accept(Surface s, u64 serial) noexcept {
+    if (const auto it = records_.find(s.generation); it != records_.end())
+        it->second.lastSerial = std::max(it->second.lastSerial, serial);
+}
+
+Result Registry::stage(const Replacement& msg, u64 marker) noexcept {
+    if (const auto result = check(msg); result != Result::ok)
+        return result;
+    auto& record = records_.find(msg.owner.generation)->second;
+    if (record.staged.size() >= maxStaged)
+        return Result::overBudget;
+    try {
+        record.staged.push_back({marker, msg.serial, msg.paletteRevision, msg.phase, msg.surfaceWidth, msg.surfaceHeight,
+                                 {msg.cards.begin(), msg.cards.end()}, {msg.profiles.begin(), msg.profiles.end()}});
+    } catch (...) {
+        return Result::unavailable;
+    }
+    record.lastSerial = msg.serial;
+    return Result::ok;
+}
+
+Result Registry::apply(Surface s, u64 marker, i32 width, i32 height) noexcept {
+    const auto it = records_.find(s.generation);
+    if (it == records_.end())
+        return Result::unavailable;
+    auto& record = it->second;
+    const auto found = std::ranges::find(record.staged, marker, &Snapshot::marker);
+    if (found == record.staged.end())
+        return Result::stale;
+    Snapshot next = std::move(*found);
+    record.staged.erase(record.staged.begin(), found + 1); // older ones were superseded
+    if (next.phase == Phase::clear) {
+        record.active = {};
+        record.isActive = false;
+        return Result::ok;
+    }
+    if (next.width != width || next.height != height)
+        return Result::invalid; // the last good snapshot stays with the caller to judge
+    if (next.phase == Phase::activate) {
+        record.active = std::move(next);
+        record.isActive = true;
+    }
+    return Result::ok;
+}
+
+void Registry::drop(Surface s, u64 marker) noexcept {
+    if (const auto it = records_.find(s.generation); it != records_.end())
+        std::erase_if(it->second.staged, [&](const Snapshot& x) { return x.marker == marker; });
+}
+
+void Registry::unmap(Surface s) noexcept {
+    if (const auto it = records_.find(s.generation); it != records_.end()) {
+        it->second.staged.clear();
+        it->second.active = {};
+        it->second.isActive = false;
+    }
+}
+
+void Registry::destroy(Surface s) noexcept { records_.erase(s.generation); }
+
+Replacement Registry::active(Surface s) const noexcept {
+    const auto it = records_.find(s.generation);
+    if (it == records_.end() || !it->second.isActive)
+        return {};
+    const auto& a = it->second.active;
+    return {s, a.serial, a.phase, a.width, a.height, a.cards, a.profiles, a.palette};
+}
+
+std::size_t Registry::staged(Surface s) const noexcept {
+    const auto it = records_.find(s.generation);
+    return it == records_.end() ? 0 : it->second.staged.size();
+}
+
+// ---- FBO ledger ----------------------------------------------------------
+
+bool Pool::evictOne(bool idleOnly) noexcept {
+    std::size_t best = slots_.size();
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        const auto& s = slots_[i];
+        if (s.lease && (idleOnly || s.frame == frame_))
+            continue;
+        // idle before leased, then the least recently used
+        if (best == slots_.size() || (!s.lease && slots_[best].lease) ||
+            (!s.lease == !slots_[best].lease && s.used < slots_[best].used))
+            best = i;
+    }
+    if (best == slots_.size())
+        return false;
+    evictions_ += slots_[best].lease != 0;
+    drop(best);
+    return true;
+}
+
+Result Pool::reserve(u32 width, u32 height, Pyramid& out) noexcept {
+    out = {};
+    if (!width || !height || width % 4 || height % 4 || width > 2U * maxExtent || height > 2U * maxExtent)
+        return Result::invalid;
+    const u64 need = cost(width, height);
+    if (need > limit_)
+        return Result::overBudget;
+    auto slot = std::ranges::find_if(slots_, [&](const Slot& s) { return !s.lease && s.width == width && s.height == height; });
+    if (slot == slots_.end()) {
+        while (bytes_ + need > limit_)
+            if (!evictOne(false))
+                return Result::overBudget;
+        Slot fresh;
+        fresh.width = width;
+        fresh.height = height;
+        try {
+            slots_.reserve(slots_.size() + 1);
+        } catch (...) {
+            return Result::unavailable;
+        }
+        if (!backend_.create(width, height, fresh.levels)) {
+            backend_.destroy(fresh.levels);
+            return Result::unavailable;
+        }
+        ++allocations_;
+        bytes_ += need;
+        peak_ = std::max(peak_, bytes_);
+        slots_.push_back(fresh);
+        slot = slots_.end() - 1;
+    }
+    slot->lease = slot->levels.lease = nextLease_++;
+    slot->used = ++clock_;
+    slot->frame = frame_;
+    out = slot->levels;
+    return Result::ok;
+}
+
+void Pool::release(Pyramid& levels) noexcept {
+    if (levels.lease)
+        for (auto& s : slots_)
+            if (s.lease == levels.lease) {
+                s.lease = s.levels.lease = 0;
+                s.used = ++clock_;
+                s.frame = frame_;
+            }
+    levels = {};
+    // Idle slots are the swap targets of the next rebuild. They stay within the
+    // steady budget here and age out in beginFrame().
+    while (bytes_ > std::min(limit_, poolSteady))
+        if (!evictOne(true))
+            break;
+}
+
+void Pool::beginFrame() noexcept {
+    ++frame_;
+    for (std::size_t i = slots_.size(); i-- > 0;)
+        if (!slots_[i].lease && frame_ - slots_[i].frame > idleFrames)
+            drop(i);
+}
+
+void Pool::drop(std::size_t i) noexcept {
+    bytes_ -= cost(slots_[i].width, slots_[i].height);
+    backend_.destroy(slots_[i].levels);
+    slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+bool Pool::valid(u64 lease) const noexcept {
+    return lease && std::ranges::any_of(slots_, [&](const Slot& s) { return s.lease == lease; });
+}
+
+void Pool::pin(u64 lease) noexcept {
+    for (auto& s : slots_)
+        if (lease && s.lease == lease) {
+            s.frame = frame_;
+            s.used = ++clock_;
+        }
+}
+
+void Pool::setLimit(u64 bytes) noexcept {
+    limit_ = std::min(bytes, poolHardLimit);
+    while (bytes_ > limit_)
+        if (!evictOne(false))
+            break;
+}
+
+void Pool::trim() noexcept {
+    while (evictOne(true)) {}
+}
+
+void Pool::clear() noexcept {
+    for (auto& s : slots_)
+        backend_.destroy(s.levels);
+    forget();
+}
+
+void Pool::forget() noexcept {
+    slots_.clear();
+    bytes_ = 0;
+}
+
+std::size_t Pool::leases() const noexcept {
+    return static_cast<std::size_t>(std::ranges::count_if(slots_, [](const Slot& s) { return s.lease != 0; }));
+}
+
+const char* invalidReason(const OptionsV1& o) noexcept {
+    if (o.bytes != sizeof(OptionsV1) || o.reserved)
+        return "unsupported options version";
+    if (o.enabled > 1)
+        return "enabled must be a boolean";
+    if (o.budgetMiB < 1 || o.budgetMiB > poolHardLimit >> 20)
+        return "budgetMiB must lie in 1..32";
+    return nullptr;
+}
+
+} // namespace lumen::glass

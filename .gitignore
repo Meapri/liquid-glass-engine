@@ -1,0 +1,51 @@
+# Build output
+build/
+build-*/
+.build*/
+*.qsb
+*.moc
+*.o
+*.a
+*.so
+*.so.*
+*.d
+*.log
+
+# CMake and Ninja
+compile_commands.json
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+Testing/
+.ninja_deps
+.ninja_log
+
+# Python
+__pycache__/
+*.pyc
+
+# Crash dumps. Not core.*, which would hide core.cpp and core.hpp.
+core
+core.[0-9]*
+vgcore.*
+!core/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editor and local tools
+.cache/
+.vscode/
+.idea/
+.claude/
+*.swp
+*~
+.DS_Store
+
+# Captures and test pictures; only the palette fixture is a source
+*.png
+*.ppm
+!/palette/fixtures/*.png

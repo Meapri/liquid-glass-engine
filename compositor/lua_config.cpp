@@ -1,0 +1,219 @@
+#include "lua_config.hpp"
+
+#include <lua.hpp>
+
+#include <cmath>
+
+// Calls return true, or nil and a message. Nothing here raises a Lua error:
+// longjmp would skip C++ destructors, and a config typo must not stop the
+// rest of the user's config.
+namespace lumen::glass {
+
+LuaHost luaHost;
+
+namespace {
+
+using Error = std::string;
+
+int refuse(lua_State* L, const std::string& message) {
+    lua_pushnil(L);
+    lua_pushlstring(L, message.data(), message.size());
+    return 2;
+}
+
+const char* text(Result r) {
+    switch (r) {
+        case Result::ok: return "ok";
+        case Result::stale: return "stale";
+        case Result::invalid: return "invalid";
+        case Result::unavailable: return "unavailable";
+        case Result::overBudget: return "over budget";
+    }
+    return "unknown";
+}
+
+struct Pop { // balances the stack on every path
+    lua_State* L;
+    int top;
+    explicit Pop(lua_State* state) : L(state), top(lua_gettop(state)) {}
+    ~Pop() { lua_settop(L, top); }
+};
+
+// Raw access only: metamethods could raise.
+int field(lua_State* L, int table, const char* name) {
+    lua_pushstring(L, name);
+    return lua_rawget(L, lua_absindex(L, table));
+}
+
+bool number(lua_State* L, int index, float& out) {
+    if (lua_type(L, index) != LUA_TNUMBER)
+        return false;
+    const auto v = static_cast<double>(lua_tonumber(L, index));
+    out = static_cast<float>(v);
+    return std::isfinite(v);
+}
+
+std::optional<std::string> string(lua_State* L, int index) {
+    if (lua_type(L, index) != LUA_TSTRING)
+        return std::nullopt;
+    std::size_t size = 0;
+    const char* s = lua_tolstring(L, index, &size);
+    return std::string(s, size);
+}
+
+bool tone(lua_State* L, int palette, const char* mode, Tone& out, Error& error) {
+    const Pop pop(L);
+    if (field(L, palette, mode) != LUA_TTABLE) {
+        error = std::string(mode) + " must be a table";
+        return false;
+    }
+    const int t = lua_gettop(L);
+    const auto fail = [&](const char* what) {
+        error = std::string(mode) + "." + what;
+        return false;
+    };
+    for (const auto& [name, color] : {std::pair{"surfaceContainer", &out.container}, {"rim", &out.rim}, {"caustic", &out.caustic}}) {
+        field(L, t, name);
+        const auto hex = string(L, -1);
+        if (!hex || !parseHex(*hex, *color))
+            return fail((std::string(name) + " must be \"#rrggbb\"").c_str());
+    }
+    if (field(L, t, "sigma") != LUA_TTABLE)
+        return fail("sigma must hold three numbers");
+    const int sigma = lua_gettop(L);
+    for (int i = 0; i < 3; ++i) {
+        lua_rawgeti(L, sigma, i + 1);
+        if (!number(L, -1, out.sigma[static_cast<std::size_t>(i)]))
+            return fail("sigma must hold three numbers");
+    }
+    field(L, t, "guard");
+    return number(L, -1, out.guard) || fail("guard must be a number");
+}
+
+// Accepts the published palette snapshot as it is. Other roles are ignored.
+bool palette(lua_State* L, int index, Palette& out, Error& error) {
+    const Pop pop(L);
+    const int t = lua_absindex(L, index);
+    if (lua_type(L, t) != LUA_TTABLE) {
+        error = "expected a palette table";
+        return false;
+    }
+    field(L, t, "revision");
+    const auto revision = string(L, -1);
+    if (!revision) {
+        error = "revision must be a string";
+        return false;
+    }
+    out.revision = *revision;
+    if (field(L, t, "mode") != LUA_TNIL) {
+        const auto mode = string(L, -1);
+        if (!mode || (*mode != "light" && *mode != "dark")) {
+            error = "mode must be \"light\" or \"dark\"";
+            return false;
+        }
+        out.isLight = *mode == "light";
+    }
+    if (!tone(L, t, "light", out.light, error) || !tone(L, t, "dark", out.dark, error))
+        return false;
+    if (const char* reason = invalidReason(out)) {
+        error = reason;
+        return false;
+    }
+    return true;
+}
+
+struct Request {
+    OptionsV1 options;
+    bool attribution{true};
+    std::optional<Palette> colors;
+};
+
+bool request(lua_State* L, Request& out, Error& error) {
+    const Pop pop(L);
+    if (lua_gettop(L) != 1 || lua_type(L, 1) != LUA_TTABLE) {
+        error = "expected one table";
+        return false;
+    }
+    lua_pushnil(L);
+    while (lua_next(L, 1)) {
+        const auto key = lua_type(L, -2) == LUA_TSTRING ? *string(L, -2) : std::string("(not a string)");
+        const int type = lua_type(L, -1);
+        if (key == "enabled" && type == LUA_TBOOLEAN)
+            out.options.enabled = static_cast<u32>(lua_toboolean(L, -1));
+        else if (key == "budget_mib" && lua_isinteger(L, -1) && lua_tointeger(L, -1) >= 0 && lua_tointeger(L, -1) <= 1024)
+            out.options.budgetMiB = static_cast<u32>(lua_tointeger(L, -1));
+        else if (key == "attribution" && type == LUA_TBOOLEAN)
+            out.attribution = lua_toboolean(L, -1);
+        else if (key == "palette") {
+            if (!palette(L, -1, out.colors.emplace(), error)) {
+                error = "palette: " + error;
+                return false;
+            }
+        } else {
+            error = "unknown key or wrong type: " + key;
+            return false;
+        }
+        lua_pop(L, 1);
+    }
+    if (const char* reason = invalidReason(out.options)) {
+        error = reason;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int lua::configure(lua_State* L) {
+    Request r;
+    Error error;
+    if (!request(L, r, error))
+        return refuse(L, "configure: " + error);
+    if (!luaHost.configure)
+        return refuse(L, "configure: plugin is not running");
+    if (r.colors)
+        if (const auto result = luaHost.setPalette(luaHost.instance, std::move(*r.colors)); result != Result::ok)
+            return refuse(L, std::string("configure: palette ") + text(result));
+    luaHost.setAttribution(luaHost.instance, r.attribution);
+    const auto result = static_cast<Result>(luaHost.configure(luaHost.instance, &r.options));
+    if (result != Result::ok)
+        return refuse(L, std::string("configure: ") + text(result));
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int lua::set_palette(lua_State* L) {
+    Palette p;
+    Error error;
+    if (!palette(L, 1, p, error))
+        return refuse(L, "set_palette: " + error);
+    if (!luaHost.setPalette)
+        return refuse(L, "set_palette: plugin is not running");
+    if (const auto result = luaHost.setPalette(luaHost.instance, std::move(p)); result != Result::ok)
+        return refuse(L, std::string("set_palette: ") + text(result));
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int lua::ready(lua_State* L) {
+    lua_pushboolean(L, luaHost.ready && luaHost.ready(luaHost.instance));
+    return 1;
+}
+
+int lua::stats(lua_State* L) {
+    Stats values;
+    if (luaHost.stats)
+        luaHost.stats(luaHost.instance, values);
+    lua_createtable(L, 0, static_cast<int>(values.size()));
+    for (const auto& [name, value] : values) {
+        switch (value.kind) {
+            case Stat::Kind::integer: lua_pushinteger(L, static_cast<lua_Integer>(value.number)); break;
+            case Stat::Kind::boolean: lua_pushboolean(L, value.number != 0); break;
+            case Stat::Kind::text: lua_pushlstring(L, value.text.data(), value.text.size()); break;
+        }
+        lua_setfield(L, -2, name);
+    }
+    return 1;
+}
+
+} // namespace lumen::glass

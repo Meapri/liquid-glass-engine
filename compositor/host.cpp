@@ -1,0 +1,1381 @@
+// Hyprland 0.57.2 adapter. Everything that touches the host lives here.
+//
+// Zero idle: no timer, no polling, no frame of our own. The only frames this
+// file asks for follow an applied card list, a palette, a revocation, or a
+// pointer that really turned the light on a visible card.
+#include "gl.hpp"
+#include "lua_config.hpp"
+#include "protocol_shim.h"
+
+// The host's inline globals (g_pHyprRenderer, ...) must resolve to its own
+// objects. Under -fvisibility=hidden they would become private null copies.
+#pragma GCC visibility push(default)
+#include <hyprland/src/Compositor.hpp>
+#include <hyprland/src/desktop/view/LayerSurface.hpp>
+#include <hyprland/src/desktop/view/Popup.hpp>
+#include <hyprland/src/desktop/view/WLSurface.hpp>
+#include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/src/protocols/LayerShell.hpp>
+#include <hyprland/src/protocols/core/Compositor.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
+#include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/gl/GLFramebuffer.hpp>
+#include <hyprland/src/render/pass/SurfacePassElement.hpp>
+#pragma GCC visibility pop
+
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+
+extern "C" {
+extern const unsigned char lumenShimStart[];
+extern const unsigned char lumenShimEnd[];
+}
+
+namespace lumen::glass {
+namespace {
+
+using Render::GL::g_pHyprOpenGL;
+
+HANDLE pluginHandle = nullptr;
+const lumen_glass_shim_api* shim = nullptr;
+
+constexpr u64 unknown = 0; // damage producer
+// Repaints for a turned light. They change one-pixel highlights only, so no
+// glass takes them as new input, not even glass that lies above the card.
+constexpr u64 lightOnly = ~u64{0};
+
+// ---- conversions ---------------------------------------------------------
+
+std::vector<Rect> rects(const CRegion& region) {
+    std::vector<Rect> out;
+    region.forEachRect([&](const auto& r) { out.push_back({r.x1, r.y1, r.x2, r.y2}); });
+    return out;
+}
+CBox box(const Rect& r) {
+    return {double(r.x0), double(r.y0), double(r.x1 - r.x0), double(r.y1 - r.y0)};
+}
+CRegion rim(const FinishBlock& block, const Rect& paint) {
+    CRegion out;
+    for (const auto& r : rimRegion(block, paint))
+        if (!r.empty())
+            out.add(box(r));
+    return out;
+}
+Rect outward(const CBox& b) {
+    constexpr double limit = maxExtent * 2.0;
+    const auto i = [limit](double v) { return static_cast<i32>(std::clamp(v, -limit, limit)); };
+    return {i(std::floor(b.x)), i(std::floor(b.y)), i(std::ceil(b.x + b.w)), i(std::ceil(b.y + b.h))};
+}
+Rect monitorRect(const PHLMONITOR& m) {
+    return {0, 0, static_cast<i32>(m->m_transformedSize.x), static_cast<i32>(m->m_transformedSize.y)};
+}
+u64 mix(u64 h, u64 v) { return (h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2))) * 0xff51afd7ed558ccdULL; }
+
+// ---- state ---------------------------------------------------------------
+
+struct Scene { // immutable once applied, queued draws share it
+    std::vector<Card> cards;
+    std::vector<Profile> profiles;
+    u64 palette{}, serial{};
+    i32 width{}, height{};
+};
+
+struct CardState {
+    CacheEntry entry;
+    FinishBlock shown;
+    Rect paint;
+    Lens lens;   // as last planned
+    u64 frame{}; // last frame it was planned in
+    std::optional<Direction> light; // none until it is first planned
+    bool turning{};                 // its repaint for a new light is on the way
+};
+
+struct Binding {
+    u64 id{};
+    WP<CWLSurfaceResource> surface;
+    std::vector<CHyprSignalListener> listeners;
+    // set_profile sideband of the next replace
+    std::vector<ProfileBinding> profiles;
+    std::optional<std::string> revision;
+    bool badSideband{};
+    // Replacement written by the client, waiting for wl_surface.commit.
+    struct Staged {
+        u64 marker{}, serial{};
+        Phase phase{};
+    };
+    std::optional<Staged> pending;
+    // Every queued surface state in order, with the replacement it carries.
+    struct Queued {
+        WP<SSurfaceState> state;
+        std::optional<Staged> staged;
+    };
+    std::deque<Queued> queue;
+    std::shared_ptr<const Scene> scene;
+    std::map<std::pair<MONITORID, u32>, CardState> cards;
+};
+
+struct Output {
+    PHLMONITORREF monitor;
+    const Monitor::CDamageRing* ring{};
+    u64 epoch{};
+    Vector2D size;
+    float scale{};
+    int transform{};
+    using Journal = std::vector<std::pair<u64, CRegion>>;
+    Journal current, sealed; // since the last transaction, and not yet consumed
+    std::deque<CRegion> extras;    // repaints we added, for older swapchain buffers
+    std::deque<CRegion> snapshots; // degraded mode: what the last frames explained
+    void record(u64 producer, const CRegion& region) { add(current, producer, region); }
+    static void add(Journal& j, u64 producer, const CRegion& region) {
+        const auto it = std::ranges::find(j, producer, &Journal::value_type::first);
+        if (it == j.end())
+            j.emplace_back(producer, region);
+        else
+            it->second.add(region);
+    }
+    void seal() {
+        for (auto& [producer, region] : current)
+            add(sealed, producer, region);
+        current.clear();
+    }
+};
+
+struct Item { // one queued pass element
+    const void* id{};
+    Rect bounds;
+    CRegion opaque;
+    float alpha{1.0F};
+    bool blur{};
+};
+
+struct Plane {
+    u64 binding{}, frame{};
+    std::size_t order{}; // elements queued below it
+    std::shared_ptr<const Scene> scene;
+    std::vector<Island> islands;
+    std::vector<FinishBlock> blocks;
+    std::vector<View> views;
+    MONITORID monitor{};
+    bool plate{};    // colors the optics cannot handle
+    bool exposed{};  // a fill needs pixels that something above would cull
+};
+
+struct Counts {
+    u64 frames{}, framesRequested{}, hits{}, misses{}, unknownDamage{}, ownDamage{}, frameMarkers{}, plainCommits{},
+        coverageFailures{}, fillFailures{}, lightEvents{}, lightTurns{}, blurSuppressed{}, replays{}, prepared{}, activated{}, rejected{}, revoked{};
+};
+
+class Host {
+  public:
+    PaletteBook palettes;
+    GlesPipeline gl{palettes, [](u32 fbo) noexcept {
+                        if (g_pHyprOpenGL)
+                            g_pHyprOpenGL->onFramebufferDeleted(fbo);
+                    }};
+    Registry registry;
+    std::unordered_map<u64, std::unique_ptr<Binding>> bindings;
+    std::unordered_map<const CWLSurfaceResource*, Binding*> bySurface; // active scenes only
+    std::vector<std::unique_ptr<Output>> outputs;
+    std::vector<CHyprSignalListener> listeners;
+    CHyprSignalListener pointer;     // connected while a card is active
+    std::optional<Vector2D> cursor;  // global, since it first moved over glass
+    Counts counts;
+    bool enabled{}, strict{}, attribution{true};
+
+    struct {
+        bool open{};
+        u64 id{};
+        PHLMONITORREF monitor;
+        std::vector<Item> items;
+        std::vector<std::shared_ptr<Plane>> planes;
+    } frame;
+
+    // Damage recorded while one owner commits, see hkCommit.
+    struct Scope {
+        std::vector<std::pair<Output*, CRegion>> damage;
+    };
+    Scope* scope{};
+
+    [[nodiscard]] bool journaling() const { return !bySurface.empty(); }
+    Output& output(const PHLMONITOR&);
+    Output* find(const Monitor::CDamageRing*);
+    void refresh(Output&);
+
+    // protocol
+    void created(u64, wl_resource*);
+    void destroyed(u64);
+    void setProfile(u64, u32 card, u32 profile, const char* palette);
+    void replace(u64, u64 serial, u32 phase, i32 width, i32 height, const void* cards, std::size_t bytes);
+    void reject(const Binding&, u64 serial, Result);
+
+    // surface state
+    void queued(Binding&, WP<SSurfaceState>);
+    void committed(Binding&);
+    void apply(Binding&, const Binding::Staged&);
+    void clear(Binding&, std::optional<u32> revokeReason);
+    PHLLS layerOf(const Binding&) const;
+    bool eligible(const Binding&) const;
+    Result budget(const Binding&, const std::vector<Card>&, const std::vector<ProfileBinding>&);
+
+    // damage and frames
+    void damage(const PHLMONITOR&, u64 producer, const CRegion&);
+    void damageCards(Binding&);
+    void pointerMoved(const Vector2D&);
+    void followPointer(); // or stop, with the last card
+    Direction lightFor(const PHLMONITOR&, const Lens&, Direction last) const;
+    void stage(const Event::SRenderStageEvent&);
+    void begin(Render::CRenderContext&, const PHLMONITOR&);
+    void lastMoment(Render::CRenderContext&);
+    std::shared_ptr<Plane> plane(Binding&, CSurfacePassElement&, bool live);
+    void draw(Render::CRenderContext&, Plane&);
+
+    // control
+    Result configure(const OptionsV1&);
+    Result setPalette(Palette&&);
+    void stats(Stats&);
+    void shutdown();
+};
+
+std::unique_ptr<Host> host;
+
+// ---- pass element --------------------------------------------------------
+
+constexpr char underlayName[] = "LumenGlassUnderlay";
+
+// Fills and finishes one plane right before its foreground surface draws.
+class Underlay final : public IPassElement {
+  public:
+    explicit Underlay(std::shared_ptr<Plane> plane) : plane_(std::move(plane)) {}
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+        if (host)
+            host->draw(ctx, *plane_);
+        return {};
+    }
+    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
+    const char* passName() override { return underlayName; }
+    ePassElementType type() override { return EK_CUSTOM; }
+    bool disableSimplification(Render::CRenderContext&) override { return plane_->exposed; }
+
+  private:
+    std::shared_ptr<Plane> plane_;
+};
+
+// ---- hooks ---------------------------------------------------------------
+
+namespace hooks {
+
+using AddFn = void (*)(Render::CRenderPass*, UP<IPassElement>&&);
+using CommitFn = void (*)(Desktop::View::CLayerSurface*);
+using DamageFn = bool (*)(Monitor::CDamageRing*, const CRegion&);
+using BeginFn = Monitor::CDamageRing::CTransaction (*)(Monitor::CDamageRing*);
+
+struct Hook {
+    const char* symbol;
+    CFunctionHook* hook{};
+    void* address{};
+    template <class F>
+    [[nodiscard]] F original() const { return reinterpret_cast<F>(hook->m_original); }
+};
+Hook add{"_ZN6Render11CRenderPass3addEON9Hyprutils6Memory14CUniquePointerI12IPassElementEE"};
+Hook commit{"_ZN7Desktop4View13CLayerSurface8onCommitEv"};
+Hook damage{"_ZN7Monitor11CDamageRing6damageERKN9Hyprutils4Math7CRegionE"};
+Hook transaction{"_ZN7Monitor11CDamageRing16beginTransactionEv"};
+u64 selfTest = 0;
+
+void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
+    const auto original = add.original<AddFn>();
+    ++selfTest;
+    if (!host || !host->journaling() || !element) {
+        original(pass, std::move(element));
+        return;
+    }
+    auto& ctx = g_pHyprRenderer->context();
+    const bool live = host->frame.open && pass == &ctx.m_pass;
+    auto* surface = element->type() == EK_SURFACE && !std::strcmp(element->passName(), "CSurfacePassElement")
+        ? static_cast<CSurfacePassElement*>(element.get())
+        : nullptr;
+    if (surface && surface->m_data.pLS) {
+        auto& data = surface->m_data;
+        // Root and subsurfaces share the owner's switch, popups have their own.
+        const auto root = data.popup ? data.surface : data.pLS->wlSurface()->resource();
+        const auto it = root ? host->bySurface.find(root.get()) : host->bySurface.end();
+        if (it != host->bySurface.end() && it->second->scene) {
+            host->counts.blurSuppressed += data.blur;
+            data.blur = false; // only this element, not the layer or its rules
+            data.discardMode &= static_cast<uint8_t>(~DISCARD_ALPHA);
+            data.discardOpacity = 0.F;
+            if (data.surface == root)
+                if (auto plane = host->plane(*it->second, *surface, live)) {
+                    UP<IPassElement> underlay = makeUnique<Underlay>(plane);
+                    original(pass, std::move(underlay));
+                    if (live)
+                        host->frame.planes.push_back(std::move(plane));
+                }
+        }
+    }
+    if (live) {
+        Item item;
+        if (surface) {
+            item.id = surface->m_data.surface.get();
+            item.alpha = surface->m_data.alpha * surface->m_data.fadeAlpha;
+        }
+        const auto monitor = host->frame.monitor.lock();
+        const float scale = monitor->m_scale;
+        const auto bounds = element->boundingBox(ctx);
+        item.bounds = bounds ? outward(bounds->copy().scale(scale)) : monitorRect(monitor);
+        item.blur = element->needsLiveBlur(ctx) || element->needsPrecomputeBlur(ctx);
+        if (!host->frame.planes.empty()) // matters only above a plane
+            element->opaqueRegion(ctx).forEachRect([&](const auto& r) {
+                item.opaque.add(CBox(r.x1, r.y1, r.x2 - r.x1, r.y2 - r.y1).scale(scale).round());
+            });
+        host->frame.items.push_back(std::move(item));
+    }
+    original(pass, std::move(element));
+}
+
+// A layer commit damages its whole box. That is the owner's own text, not new
+// input for its glass, unless the commit also moved or restacked the layer.
+void hkCommit(Desktop::View::CLayerSurface* layer) {
+    const auto original = commit.original<CommitFn>();
+    const auto shell = host && host->journaling() && !host->scope && layer ? layer->m_layerSurface.lock() : nullptr;
+    const auto surface = shell && layer->mapped() ? shell->m_surface.lock() : nullptr;
+    const auto it = surface ? host->bySurface.find(surface.get()) : decltype(host->bySurface.end()){};
+    if (!surface || it == host->bySurface.end()) {
+        original(layer);
+        return;
+    }
+    const u64 owner = it->second->id;
+    const auto before = std::tuple{layer->m_geometry.x, layer->m_geometry.y, layer->m_geometry.w, layer->m_geometry.h, layer->m_layer};
+    bool stationary = shell->m_current.committed == 0;
+    Host::Scope scope;
+    host->scope = &scope;
+    original(layer);
+    host->scope = nullptr;
+    stationary = stationary &&
+        before == std::tuple{layer->m_geometry.x, layer->m_geometry.y, layer->m_geometry.w, layer->m_geometry.h, layer->m_layer};
+    for (const auto& [output, region] : scope.damage)
+        output->record(stationary ? owner : unknown, region);
+}
+
+bool hkDamage(Monitor::CDamageRing* ring, const CRegion& region) {
+    if (host && host->journaling())
+        if (auto* output = host->find(ring)) {
+            if (host->scope)
+                host->scope->damage.emplace_back(output, region);
+            else
+                output->record(unknown, region);
+        }
+    return damage.original<DamageFn>()(ring, region);
+}
+
+Monitor::CDamageRing::CTransaction hkTransaction(Monitor::CDamageRing* ring) {
+    if (host)
+        if (auto* output = host->find(ring))
+            output->seal();
+    return transaction.original<BeginFn>()(ring);
+}
+
+void remove(Hook& h) {
+    if (h.hook)
+        HyprlandAPI::removeFunctionHook(pluginHandle, h.hook);
+    h.hook = nullptr;
+}
+
+// Exact mangled overloads that live in the running Hyprland image itself.
+bool install(Hook& h, void* destination) {
+    Dl_info executable{}, found{};
+    h.address = dlsym(RTLD_DEFAULT, h.symbol);
+    if (!h.address || !dladdr(reinterpret_cast<void*>(&HyprlandAPI::createFunctionHook), &executable) ||
+        !dladdr(h.address, &found) || executable.dli_fbase != found.dli_fbase)
+        return false;
+    h.hook = HyprlandAPI::createFunctionHook(pluginHandle, h.address, destination);
+    if (h.hook && h.hook->hook() && h.hook->m_original)
+        return true;
+    remove(h);
+    return false;
+}
+
+// All three or none: a partial journal would call foreign damage our own.
+bool installAttribution() {
+    if (install(commit, reinterpret_cast<void*>(&hkCommit)) && install(damage, reinterpret_cast<void*>(&hkDamage)) &&
+        install(transaction, reinterpret_cast<void*>(&hkTransaction)))
+        return true;
+    for (auto* h : {&commit, &damage, &transaction})
+        remove(*h);
+    return false;
+}
+
+void removeAll() {
+    for (auto* h : {&add, &commit, &damage, &transaction})
+        remove(*h);
+}
+
+// Calls the public address, as the host does, and expects both our entry and
+// the element to arrive.
+bool verifyAdd() {
+    Render::CRenderPass pass;
+    const u64 before = selfTest;
+    UP<IPassElement> probe = makeUnique<Underlay>(std::make_shared<Plane>());
+    reinterpret_cast<AddFn>(add.address)(&pass, std::move(probe));
+    return selfTest == before + 1 && pass.single();
+}
+
+} // namespace hooks
+
+// ---- outputs and damage --------------------------------------------------
+
+Output* Host::find(const Monitor::CDamageRing* ring) {
+    for (auto& o : outputs)
+        if (o->ring == ring)
+            return o.get();
+    return nullptr;
+}
+
+void Host::refresh(Output& o) {
+    static u64 epochs = 0;
+    const auto m = o.monitor.lock();
+    if (!m || (o.epoch && o.size == m->m_transformedSize && o.scale == m->m_scale && o.transform == m->m_transform))
+        return;
+    o.size = m->m_transformedSize;
+    o.scale = m->m_scale;
+    o.transform = m->m_transform;
+    o.epoch = ++epochs;
+    o.extras.clear();
+}
+
+Output& Host::output(const PHLMONITOR& m) {
+    if (auto* found = find(&m->m_damage)) {
+        refresh(*found);
+        return *found;
+    }
+    auto& o = *outputs.emplace_back(std::make_unique<Output>());
+    o.monitor = m;
+    o.ring = &m->m_damage;
+    refresh(o);
+    return o;
+}
+
+void Host::damage(const PHLMONITOR& m, u64 producer, const CRegion& region) {
+    if (!m || region.empty())
+        return;
+    // Attributed to its owner: our repaints are never input for our own glass.
+    Scope own;
+    auto* const outer = scope;
+    scope = &own;
+    ++counts.framesRequested;
+    m->addDamage(region);
+    scope = outer;
+    for (const auto& [output, r] : own.damage)
+        output->record(producer, r);
+}
+
+void Host::damageCards(Binding& b) {
+    std::map<MONITORID, CRegion> regions;
+    for (const auto& [key, state] : b.cards)
+        if (!state.paint.empty())
+            regions[key.first].add(box(state.paint));
+    for (const auto& [id, region] : regions)
+        for (const auto& o : outputs)
+            if (const auto m = o->monitor.lock(); m && m->m_id == id)
+                damage(m, b.id, region);
+}
+
+// ---- light ---------------------------------------------------------------
+
+Direction Host::lightFor(const PHLMONITOR& m, const Lens& l, Direction last) const {
+    if (!cursor)
+        return last;
+    const double s = m->m_scale;
+    const Vector2D at = *cursor - m->m_position;
+    return pointerLight(at.x, at.y, (l.x + 0.5 * l.w) / s, (l.y + 0.5 * l.h) / s, l.w / s, l.h / s, last);
+}
+
+// Turns the light of the visible cards on the pointer's monitor. Never dirties a
+// pyramid: the changed finish block alone repaints the rim, once per frame.
+void Host::pointerMoved(const Vector2D& position) {
+    cursor = position;
+    ++counts.lightEvents;
+    if (!strict) // cannot tell our own repaint from new input
+        return;
+    for (const auto& o : outputs) {
+        const auto m = o->monitor.lock();
+        if (!m || !m->logicalBox().containsPoint(position))
+            continue;
+        CRegion turnedCards;
+        for (const auto& [surface, b] : bySurface)
+            for (auto& [key, state] : b->cards) {
+                if (key.first != m->m_id || !state.light || state.entry.dirty || state.paint.empty() || state.lens.opacity <= 0)
+                    continue;
+                const auto next = lightFor(m, state.lens, *state.light);
+                if (!turned(*state.light, next))
+                    continue;
+                state.light = next;
+                ++counts.lightTurns;
+                if (!std::exchange(state.turning, true))
+                    turnedCards.add(rim(state.shown, state.paint));
+            }
+        damage(m, lightOnly, turnedCards);
+    }
+}
+
+void Host::followPointer() {
+    if (bySurface.empty())
+        pointer.reset();
+    else if (!pointer)
+        pointer = Event::bus()->m_events.input.mouse.move.listen([](const Vector2D& position, Event::SCallbackInfo&) {
+            if (host)
+                host->pointerMoved(position);
+        });
+}
+
+// ---- protocol ------------------------------------------------------------
+
+void Host::created(u64 id, wl_resource* resource) {
+    const auto surface = CWLSurfaceResource::fromResource(resource);
+    if (!surface)
+        return;
+    auto binding = std::make_unique<Binding>();
+    auto* b = binding.get();
+    b->id = id;
+    b->surface = surface;
+    b->listeners.push_back(surface->m_events.stateCommit.listen([this, b](WP<SSurfaceState> state) { queued(*b, state); }));
+    b->listeners.push_back(surface->m_events.commit.listen([this, b] { committed(*b); }));
+    b->listeners.push_back(surface->m_events.unmap.listen([this, b] {
+        clear(*b, b->scene ? std::optional<u32>{6} : std::nullopt);
+    }));
+    registry.add({id});
+    bindings.emplace(id, std::move(binding));
+}
+
+void Host::destroyed(u64 id) {
+    const auto it = bindings.find(id);
+    if (it == bindings.end())
+        return;
+    clear(*it->second, std::nullopt);
+    registry.destroy({id});
+    bindings.erase(it);
+}
+
+void Host::setProfile(u64 id, u32 card, u32 profile, const char* palette) {
+    const auto it = bindings.find(id);
+    if (it == bindings.end())
+        return;
+    auto& b = *it->second;
+    if (b.profiles.size() >= maxCards || std::strlen(palette) > 64) {
+        b.badSideband = true;
+        return;
+    }
+    b.profiles.push_back({card, static_cast<Profile>(profile)}); // range checked by validate()
+    if (b.revision && *b.revision != palette)
+        b.badSideband = true; // one list, one palette
+    b.revision = palette;
+}
+
+void Host::reject(const Binding& b, u64 serial, Result result) {
+    ++counts.rejected;
+    shim->rejected(b.id, serial, static_cast<u32>(result));
+}
+
+PHLLS Host::layerOf(const Binding& b) const {
+    const auto surface = b.surface.lock();
+    const auto view = surface && surface->m_hlSurface ? surface->m_hlSurface->view() : nullptr;
+    if (!view)
+        return nullptr;
+    if (const auto popup = Desktop::View::CPopup::fromView(view))
+        return popup->layerOwner();
+    return Desktop::View::CLayerSurface::fromView(view);
+}
+
+// Top and overlay layers and their popups. The layers below feed the host's
+// precomputed blur, where glass would sample itself.
+bool Host::eligible(const Binding& b) const {
+    const auto layer = layerOf(b);
+    if (!layer)
+        return false;
+    const auto surface = b.surface.lock();
+    const bool popup = layer->wlSurface()->resource() != surface;
+    return popup || layer->m_layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+}
+
+Result Host::budget(const Binding& b, const std::vector<Card>& cards, const std::vector<ProfileBinding>& profiles) {
+    const auto layer = layerOf(b);
+    const auto m = layer ? layer->m_monitor.lock() : nullptr;
+    if (!m)
+        return Result::unavailable;
+    const Rect everywhere{-maxExtent, -maxExtent, maxExtent, maxExtent};
+    u64 bytes = 0, swap = 0; // a rebuild fills a second set before it drops the first
+    for (const auto& c : cards) {
+        const auto p = std::ranges::find(profiles, c.id, &ProfileBinding::id);
+        const auto lens = makeLens(c, p == profiles.end() ? Profile::balancedOptical : p->profile, 0,
+                                   {0, 0, m->m_scale, m->m_scale}, 1.0F);
+        if (!gl.prepared(variantFor(lens))) { // an animated card list arrives every frame
+            g_pHyprOpenGL->makeEGLCurrent();
+            StateGuard guard;
+            if (!gl.prepare(variantFor(lens)))
+                return Result::unavailable;
+        }
+        const Rect paint = paintBox(lens, everywhere);
+        const i32 pad = 2 * (displacement(lens) + filterSupport) + 2 * tileGrid;
+        const u64 cost = Pool::cost(static_cast<u64>((std::min(paint.x1 - paint.x0, monitorRect(m).x1) + pad) & ~(tileGrid - 1)),
+                                    static_cast<u64>((std::min(paint.y1 - paint.y0, monitorRect(m).y1) + pad) & ~(tileGrid - 1)));
+        bytes += cost;
+        swap = std::max(swap, cost);
+    }
+    for (const auto& [id, other] : bindings)
+        if (id != b.id)
+            for (const auto& [key, state] : other->cards)
+                bytes += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+    return bytes + swap <= gl.pool.limit() ? Result::ok : Result::overBudget;
+}
+
+void Host::replace(u64 id, u64 serial, u32 phase, i32 width, i32 height, const void* data, std::size_t bytes) {
+    const auto it = bindings.find(id);
+    if (it == bindings.end())
+        return;
+    auto& b = *it->second;
+    const auto profiles = std::exchange(b.profiles, {});
+    const auto revision = std::exchange(b.revision, std::nullopt);
+    const bool bad = std::exchange(b.badSideband, false);
+
+    std::vector<Card> cards;
+    if (bad || phase > 2 || !decodeCards(data, bytes, cards))
+        return reject(b, serial, Result::invalid);
+    const auto kind = static_cast<Phase>(phase);
+    Replacement msg{{id}, serial, kind, width, height, cards, profiles, 0};
+    if (const auto result = registry.check(msg); result != Result::ok)
+        return reject(b, serial, result);
+    if (kind != Phase::clear) {
+        if (!enabled || !eligible(b))
+            return reject(b, serial, Result::unavailable);
+        if (revision && !revision->empty() && !(msg.paletteRevision = palettes.find(*revision)))
+            return reject(b, serial, Result::unavailable);
+        if (const auto result = budget(b, cards, profiles); result != Result::ok)
+            return reject(b, serial, result);
+    }
+    if (kind == Phase::prepare) {
+        registry.accept({id}, serial);
+        ++counts.prepared;
+        shim->prepared(id, serial);
+        return;
+    }
+    static u64 markers = 0;
+    if (b.pending) // replaced before its commit
+        registry.drop({id}, b.pending->marker);
+    b.pending.reset();
+    const u64 marker = ++markers;
+    if (const auto result = registry.stage(msg, marker); result != Result::ok)
+        return reject(b, serial, result);
+    b.pending = Binding::Staged{marker, serial, kind};
+}
+
+// ---- commit synchronization ----------------------------------------------
+
+// The request travels with the exact wl_surface state it was written before,
+// through fences and merges. A wl_surface.frame marker is not needed for that,
+// clients may send one anyway.
+void Host::queued(Binding& b, WP<SSurfaceState> state) {
+    if (b.pending && state) {
+        ++(state->callbacks.empty() ? counts.plainCommits : counts.frameMarkers);
+        // An otherwise empty commit of a mapped surface is dropped without an
+        // event. Flag its (empty) damage so that the replacement is applied.
+        if (!state->updated.all)
+            state->updated.bits.damage = true;
+    }
+    b.queue.push_back({state, std::exchange(b.pending, std::nullopt)});
+}
+
+void Host::committed(Binding& b) {
+    const auto surface = b.surface.lock();
+    if (!surface)
+        return;
+    if (!surface->m_current.texture) { // unmapped, or not mapped yet
+        const bool cleared = b.pending && b.pending->phase == Phase::clear;
+        clear(b, b.scene && !cleared ? std::optional<u32>{6} : std::nullopt);
+        return;
+    }
+    // Expired states before the first live one were dropped by the host. The
+    // live one is being applied. Expired ones after it were merged into it.
+    const auto live = std::ranges::find_if(b.queue, [](const auto& q) { return !q.state.expired(); });
+    for (auto it = b.queue.begin(); it != live; ++it)
+        if (it->staged)
+            registry.drop({b.id}, it->staged->marker);
+    auto end = live;
+    std::optional<Binding::Staged> staged;
+    for (; end != b.queue.end() && (end == live || end->state.expired()); ++end)
+        if (end->staged)
+            staged = end->staged;
+    b.queue.erase(b.queue.begin(), end);
+    if (staged)
+        apply(b, *staged);
+}
+
+void Host::apply(Binding& b, const Binding::Staged& staged) {
+    const auto surface = b.surface.lock();
+    const auto size = surface->m_current.size;
+    auto result = registry.apply({b.id}, staged.marker, static_cast<i32>(std::lround(size.x)), static_cast<i32>(std::lround(size.y)));
+    if (staged.phase == Phase::clear) {
+        clear(b, std::nullopt);
+        return;
+    }
+    const auto layer = layerOf(b);
+    const auto m = layer ? layer->m_monitor.lock() : nullptr;
+    if (result == Result::ok && (!enabled || !m || !eligible(b)))
+        result = Result::unavailable;
+    if (result != Result::ok)
+        return reject(b, staged.serial, result);
+
+    const auto active = registry.active({b.id});
+    auto next = std::make_shared<Scene>();
+    next->cards.assign(active.cards.begin(), active.cards.end());
+    for (const auto& c : next->cards) {
+        const auto p = std::ranges::find(active.profiles, c.id, &ProfileBinding::id);
+        next->profiles.push_back(p == active.profiles.end() ? Profile::balancedOptical : p->profile);
+    }
+    next->palette = active.paletteRevision;
+    next->serial = active.serial;
+    next->width = active.surfaceWidth;
+    next->height = active.surfaceHeight;
+
+    // Old and new bounds of every card that changed.
+    const auto popup = Desktop::View::CPopup::fromView(surface->m_hlSurface->view());
+    const Vector2D origin = (popup ? popup->coordsGlobal() : Vector2D{layer->m_geometry.x, layer->m_geometry.y}) - m->m_position;
+    CRegion changed;
+    const auto unchanged = [&](std::size_t i, const Scene& in) {
+        const auto j = static_cast<std::size_t>(std::ranges::find(in.cards, next->cards[i]) - in.cards.begin());
+        return j < in.cards.size() && in.profiles[j] == next->profiles[i] && in.palette == next->palette;
+    };
+    for (std::size_t i = 0; i < next->cards.size(); ++i) {
+        if (b.scene && unchanged(i, *b.scene))
+            continue;
+        const auto& c = next->cards[i];
+        CBox area{origin.x + c.x / 256.0, origin.y + c.y / 256.0, c.w / 256.0, c.h / 256.0};
+        changed.add(box(outward(area.scale(m->m_scale).expand(2))));
+        if (const auto old = b.cards.find({m->m_id, c.id}); old != b.cards.end())
+            changed.add(box(old->second.paint));
+    }
+    std::vector<CardState*> gone;
+    for (auto& [key, state] : b.cards)
+        if (std::ranges::find(next->cards, key.second, &Card::id) == next->cards.end()) {
+            changed.add(box(state.paint));
+            gone.push_back(&state);
+        }
+    if (!gone.empty()) {
+        g_pHyprOpenGL->makeEGLCurrent();
+        for (auto* state : gone)
+            gl.release(state->entry.levels);
+        std::erase_if(b.cards, [&](const auto& kv) { return std::ranges::find(next->cards, kv.first.second, &Card::id) == next->cards.end(); });
+    }
+
+    b.scene = std::move(next);
+    bySurface[surface.get()] = &b;
+    followPointer();
+    (void)output(m);
+    damage(m, b.id, changed);
+    ++counts.activated;
+    shim->active(b.id, staged.serial);
+}
+
+// Drops ownership and every staged list. Idempotent.
+void Host::clear(Binding& b, std::optional<u32> revokeReason) {
+    b.pending.reset();
+    b.queue.clear();
+    registry.unmap({b.id});
+    if (b.scene) {
+        damageCards(b);
+        std::erase_if(bySurface, [&](const auto& kv) { return kv.second == &b; });
+        b.scene.reset();
+    }
+    if (!b.cards.empty()) {
+        if (g_pHyprOpenGL)
+            g_pHyprOpenGL->makeEGLCurrent();
+        for (auto& [key, state] : b.cards)
+            gl.release(state.entry.levels);
+        b.cards.clear();
+        if (bySurface.empty()) // nothing left to swap with
+            gl.pool.trim();
+    }
+    if (bySurface.empty())
+        outputs.clear();
+    followPointer();
+    if (revokeReason) {
+        ++counts.revoked;
+        shim->revoked(b.id, *revokeReason);
+    }
+}
+
+// ---- frame ---------------------------------------------------------------
+
+void Host::stage(const Event::SRenderStageEvent& event) {
+    switch (event.stage) {
+        case RENDER_PRE:
+            frame.open = false;
+            if (!strict && journaling() && event.monitor) {
+                auto& o = output(event.monitor);
+                const auto now = event.monitor->m_damage.getBufferDamage(1);
+                Output::add(o.sealed, unknown, now);
+                o.snapshots.push_front(now);
+                if (o.snapshots.size() > Monitor::DAMAGE_RING_PREVIOUS_LEN + 1)
+                    o.snapshots.pop_back();
+            }
+            break;
+        case RENDER_BEGIN:
+            frame.open = false;
+            if (journaling() && event.monitor && event.context)
+                begin(event.context->get(), event.monitor);
+            break;
+        case RENDER_LAST_MOMENT:
+            if (frame.open && event.context)
+                lastMoment(event.context->get());
+            frame.open = false;
+            break;
+        case RENDER_POST:
+            frame.open = false;
+            frame.items.clear();
+            frame.planes.clear();
+            break;
+        default: break;
+    }
+}
+
+void Host::begin(Render::CRenderContext& ctx, const PHLMONITOR& m) {
+    auto& o = output(m);
+    // Nothing gets drawn, so nothing is consumed either.
+    if (ctx.m_data.damage.empty())
+        return;
+    if (!strict) {
+        // Later damage, forced repaints and buffers older than our snapshots.
+        CRegion rest = ctx.m_data.damage.copy();
+        for (const auto& s : o.snapshots)
+            rest.subtract(s);
+        rest.intersect(box(monitorRect(m)));
+        if (!rest.empty())
+            Output::add(o.sealed, unknown, rest);
+    }
+    frame.open = true;
+    ++frame.id;
+    frame.monitor = m;
+    frame.items.clear();
+    frame.planes.clear();
+    gl.pool.beginFrame();
+}
+
+std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, bool live) {
+    const auto& data = element.m_data;
+    const auto m = data.pMonitor.lock();
+    if (!m || !data.surface)
+        return nullptr;
+    const auto size = data.surface->m_current.size;
+    // Same rounding as the foreground texture, so both share one pixel grid.
+    const auto target = element.getTexBox().scale(m->m_scale).round();
+    if (size.x < 1 || size.y < 1 || target.w <= 1 || target.h <= 1)
+        return nullptr;
+    const Mapping map{target.x, target.y, target.w / size.x, target.h / size.y};
+    const auto view = Desktop::View::CWLSurface::fromResource(data.surface);
+    const float opacity = data.alpha * data.fadeAlpha * (view ? view->m_alphaModifier * view->m_overallOpacity : 1.0F);
+
+    auto& o = output(m);
+    auto p = std::make_shared<Plane>();
+    p->binding = b.id;
+    p->frame = live ? frame.id : 0;
+    p->order = frame.items.size();
+    p->scene = b.scene;
+    p->monitor = m->m_id;
+    const auto screen = monitorRect(m);
+    for (std::size_t i = 0; i < b.scene->cards.size(); ++i) {
+        const auto& card = b.scene->cards[i];
+        Island island;
+        island.lens = makeLens(card, b.scene->profiles[i], b.scene->palette, map, opacity);
+        island.paint = paintBox(island.lens, screen);
+        const auto f = lensFootprint(island.paint, screen.x1, screen.y1, island.lens);
+        island.key = {{b.id}, card.id, o.epoch, 0, 0, 2, f.tile, f.read};
+        View view{map.scale(), restingLight};
+        const auto state = b.cards.find({p->monitor, card.id});
+        if (state != b.cards.end() && state->second.light)
+            view.light = *state->second.light;
+        else if (strict)
+            view.light = lightFor(m, island.lens, restingLight);
+        p->views.push_back(view);
+        p->blocks.push_back(finishBlock(island.lens, palettes.get(island.lens.paletteRevision), f.paint, f.tile, view));
+        p->islands.push_back(island);
+    }
+    return p;
+}
+
+bool opticalFormat(const SP<Render::IFramebuffer>& fb, u64& epoch) {
+    const auto description = fb->imageDescription();
+    if (!description)
+        return false;
+    epoch = mix(description->id() + 1, fb->m_drmFormat);
+    const auto tf = description->value().transferFunction;
+    return tf == NColorManagement::CM_TRANSFER_FUNCTION_SRGB || tf == NColorManagement::CM_TRANSFER_FUNCTION_GAMMA22;
+}
+
+// Every element is queued and none has drawn: the one place where a plane can
+// still ask for a freshly composed backdrop in the same frame.
+void Host::lastMoment(Render::CRenderContext& ctx) {
+    const auto m = frame.monitor.lock();
+    if (!m)
+        return;
+    auto& o = output(m);
+    const auto screen = box(monitorRect(m));
+    u64 format = 0;
+    const bool optical = ctx.m_data.currentFB && opticalFormat(ctx.m_data.currentFB, format);
+
+    CRegion base = ctx.m_data.damage.copy().intersect(screen);
+    for (const auto& extra : o.extras)
+        base.add(extra);
+    CRegion added;
+    std::vector<std::pair<std::size_t, CRegion>> changedGlass;
+    counts.frames += !frame.planes.empty();
+
+    for (std::size_t index = 0; index < frame.planes.size(); ++index) {
+        auto& p = *frame.planes[index];
+        auto* const b = bindings.contains(p.binding) ? bindings.at(p.binding).get() : nullptr;
+        if (!b)
+            continue;
+        p.plate = !optical;
+
+        CRegion below;
+        for (const auto& [producer, region] : o.sealed) {
+            if (producer == lightOnly)
+                continue;
+            const auto owner = std::ranges::find(frame.planes, producer, [](const auto& x) { return x->binding; });
+            const auto at = static_cast<std::size_t>(owner - frame.planes.begin());
+            if (producer == unknown || at < index || owner == frame.planes.end())
+                below.add(region);
+        }
+        for (const auto& [at, region] : changedGlass)
+            below.add(region);
+        below.intersect(screen);
+        // Native blur under this plane spreads a change inside its own box.
+        for (std::size_t i = 0; i < p.order; ++i)
+            if (frame.items[i].blur) {
+                CRegion spread = below.copy().intersect(box(frame.items[i].bounds));
+                if (spread.empty())
+                    continue;
+                g_pHyprRenderer->expandBlurDamage(spread);
+                below.add(spread.intersect(box(frame.items[i].bounds)).intersect(screen));
+            }
+
+        const auto belowRects = rects(below), repairRects = rects(base);
+        for (std::size_t i = 0; i < p.islands.size(); ++i) {
+            auto& island = p.islands[i];
+            auto& state = b->cards[{p.monitor, island.key.card}];
+            state.frame = frame.id;
+            island.entry = &state.entry;
+            if (!gl.pool.valid(state.entry.levels.lease))
+                state.entry.levels = {}; // evicted
+            u64 scene = 1;
+            for (std::size_t j = 0; j < p.order; ++j)
+                if (!frame.items[j].bounds.clip(island.key.read).empty())
+                    scene = mix(mix(scene, reinterpret_cast<std::uintptr_t>(frame.items[j].id)), std::bit_cast<u32>(frame.items[j].alpha));
+            island.key.planeEpoch = scene;
+            island.key.formatEpoch = format;
+
+            CRegion hidden;
+            for (std::size_t j = p.order; j < frame.items.size(); ++j)
+                hidden.add(frame.items[j].opaque);
+            const auto hiddenRects = rects(hidden);
+            const bool visible = optical && !covers(hiddenRects, island.paint);
+            const bool changed = p.blocks[i] != state.shown || island.paint != state.paint;
+            const bool relit = changed && island.paint == state.paint && sameButLight(p.blocks[i], state.shown);
+            island.scheduled = plan(state.entry, island.key, island.paint, {belowRects, repairRects}, visible, changed);
+            if (island.scheduled.work == Work::rebuildAndFinish) {
+                ++counts.misses;
+                base.add(box(island.scheduled.requireBelow));
+                p.exposed = p.exposed || touches(hiddenRects, island.scheduled.requireBelow);
+            } else if (island.scheduled.work == Work::finish) {
+                ++counts.hits;
+                gl.pool.pin(state.entry.levels.lease);
+            } else
+                gl.pool.pin(state.entry.levels.lease);
+            if (!island.scheduled.invalidate.empty()) {
+                const bool rimOnly = relit && island.scheduled.work == Work::finish;
+                CRegion touched = rimOnly ? rim(p.blocks[i], island.paint) : CRegion{box(island.scheduled.invalidate)};
+                if (!rimOnly && !state.paint.empty())
+                    touched.add(box(state.paint));
+                base.add(touched);
+                added.add(touched);
+                if (!rimOnly)
+                    changedGlass.emplace_back(index, CRegion{box(island.scheduled.invalidate)});
+            }
+            state.shown = p.blocks[i];
+            state.paint = island.paint;
+            state.lens = island.lens;
+            state.light = p.views[i].light;
+            state.turning = false;
+        }
+    }
+
+    // A card this frame did not show missed the damage we are about to forget.
+    for (auto& [id, b] : bindings)
+        for (auto& [key, state] : b->cards)
+            if (key.first == m->m_id && state.frame != frame.id)
+                state.entry.dirty = true;
+    for (const auto& [producer, region] : o.sealed)
+        ++(producer == unknown ? counts.unknownDamage : counts.ownDamage);
+    o.sealed.clear();
+
+    o.extras.push_front(added);
+    if (o.extras.size() > Monitor::DAMAGE_RING_PREVIOUS_LEN)
+        o.extras.pop_back();
+
+    base.intersect(screen);
+    ctx.m_data.damage.add(base);
+    ctx.m_data.finalDamage.add(base);
+}
+
+void Host::draw(Render::CRenderContext& ctx, Plane& p) {
+    const auto it = bindings.find(p.binding);
+    auto* const fb = ctx.m_data.currentFB ? dynamic_cast<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get()) : nullptr;
+    const auto texture = fb ? fb->getTexture() : nullptr;
+    if (it == bindings.end() || !texture || ctx.m_data.damage.empty())
+        return;
+    auto& b = *it->second;
+    const bool still = ctx.m_data.renderModif.modifs.empty() || !ctx.m_data.renderModif.enabled;
+    const bool live = p.frame && p.frame == frame.id && still;
+    u64 format = 0;
+    if (!live)
+        p.plate = !still || !opticalFormat(ctx.m_data.currentFB, format);
+
+    const auto damage = rects(ctx.m_data.damage);
+    const Target target{fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y), damage, damage};
+    StateGuard guard;
+    if (live && !p.plate)
+        for (auto& island : p.islands) {
+            if (island.scheduled.work != Work::rebuildAndFinish || !island.entry)
+                continue;
+            island.scheduled.work = Work::finish; // once
+            const auto result = fill(gl, *island.entry, island.key, target);
+            if (result == Result::ok)
+                gl.pool.pin(island.entry->levels.lease);
+            else
+                ++(result == Result::unavailable ? counts.coverageFailures : counts.fillFailures);
+        }
+    counts.replays += !live;
+    for (std::size_t i = 0; i < p.islands.size(); ++i) {
+        auto& island = p.islands[i];
+        gl.view = p.views[i];
+        Pyramid levels; // none: an opaque, readable plate
+        if (!p.plate) {
+            // Snapshots and captures reuse the last live backdrop and never fill.
+            const auto state = b.cards.find({p.monitor, island.key.card});
+            if (state != b.cards.end()) {
+                const auto& entry = state->second.entry;
+                if (gl.pool.valid(entry.levels.lease) && entry.key.tile == island.key.tile && (!live || !entry.dirty))
+                    levels = entry.levels;
+            }
+        }
+        if (!still) {
+            CBox area{island.lens.x, island.lens.y, island.lens.w, island.lens.h};
+            const float before = island.lens.w;
+            ctx.m_data.renderModif.applyToBox(area);
+            const float scale = before > 0 ? static_cast<float>(area.w) / before : 1.0F;
+            island.lens.x = static_cast<float>(area.x);
+            island.lens.y = static_cast<float>(area.y);
+            island.lens.w = static_cast<float>(area.w);
+            island.lens.h = static_cast<float>(area.h);
+            island.lens.radius = std::min(island.lens.radius * scale, 0.5F * std::min(island.lens.w, island.lens.h));
+            for (float* px : {&island.lens.bevelPx, &island.lens.refractionPx, &island.lens.dispersionPx, &gl.view.scale})
+                *px *= scale;
+            island.paint = paintBox(island.lens, {0, 0, target.width, target.height});
+        }
+        (void)gl.finish(target, island, levels);
+    }
+}
+
+// ---- control -------------------------------------------------------------
+
+Result Host::configure(const OptionsV1& o) {
+    if (invalidReason(o))
+        return Result::invalid;
+    g_pHyprOpenGL->makeEGLCurrent();
+    gl.pool.beginFrame(); // no frame is open here: the last one's leases may go too
+    gl.pool.setLimit(u64{o.budgetMiB} << 20);
+    if (!o.enabled) {
+        shim->withdraw();
+        enabled = false;
+        for (auto& [id, b] : bindings)
+            clear(*b, b->scene ? std::optional<u32>{5} : std::nullopt);
+        return Result::ok;
+    }
+    if (!enabled) {
+        StateGuard guard;
+        if (!gl.prepare(0) || !gl.prepare(1)) {
+            Log::logger->log(Log::ERR, "[lumen-glass] shader: {}", gl.error());
+            return Result::unavailable;
+        }
+        if (shim->publish(g_pCompositor->m_wlDisplay))
+            return Result::unavailable;
+        enabled = true;
+    }
+    return Result::ok;
+}
+
+Result Host::setPalette(Palette&& p) {
+    if (invalidReason(p))
+        return Result::invalid;
+    const u64 before = palettes.activeToken();
+    if (palettes.publish(std::move(p)) != before) // colors only, the pyramids stay
+        for (auto& [id, b] : bindings)
+            if (b->scene)
+                damageCards(*b);
+    return Result::ok;
+}
+
+void Host::stats(Stats& out) {
+    const auto n = [&](const char* name, u64 v) { out.push_back({name, {Stat::Kind::integer, v, {}}}); };
+    const auto t = [&](const char* name, std::string v) { out.push_back({name, {Stat::Kind::text, 0, std::move(v)}}); };
+    n("d1", gl.counters.d1);
+    n("d2", gl.counters.d2);
+    n("finish", gl.counters.finish);
+    n("finish_pixels", gl.counters.pixels);
+    n("plates", gl.counters.plates);
+    n("gl_errors", gl.counters.errors);
+    n("cache_hits", counts.hits);
+    n("cache_misses", counts.misses);
+    n("pool_bytes", gl.pool.bytes());
+    n("pool_peak", gl.pool.peak());
+    n("pool_limit", gl.pool.limit());
+    n("pool_leases", gl.pool.leases());
+    n("allocations", gl.pool.allocations());
+    n("evictions", gl.pool.evictions());
+    n("bindings", bindings.size());
+    n("active_surfaces", bySurface.size());
+    u64 cards = 0;
+    for (const auto& [surface, b] : bySurface)
+        cards += b->scene->cards.size();
+    n("active_cards", cards);
+    n("frames", counts.frames);
+    n("frames_requested", counts.framesRequested);
+    n("timers", 0); // this file creates none
+    n("wakeups", 0);
+    n("damage_unknown", counts.unknownDamage);
+    n("damage_own", counts.ownDamage);
+    n("coverage_failures", counts.coverageFailures);
+    n("fill_failures", counts.fillFailures);
+    n("replays", counts.replays);
+    n("light_events", counts.lightEvents);
+    n("light_turns", counts.lightTurns);
+    n("blur_suppressed", counts.blurSuppressed);
+    n("frame_markers", counts.frameMarkers);
+    n("plain_commits", counts.plainCommits);
+    n("prepared", counts.prepared);
+    n("activated", counts.activated);
+    n("rejected", counts.rejected);
+    n("revoked", counts.revoked);
+    t("attribution", strict ? "strict" : "degraded");
+    t("palette", palettes.active().revision);
+    t("mode", palettes.active().isLight ? "light" : "dark");
+    out.push_back({"enabled", {Stat::Kind::boolean, enabled, {}}});
+}
+
+void Host::shutdown() {
+    // Clients first: the shim revokes, goes inert and forgets this library.
+    for (auto& [id, b] : bindings)
+        clear(*b, std::nullopt);
+    shim->stop();
+    pointer.reset();
+    listeners.clear();
+    bindings.clear();
+    if (g_pHyprRenderer)
+        g_pHyprRenderer->context().m_pass.removeAllOfType(underlayName);
+    frame.planes.clear();
+    if (g_pHyprOpenGL)
+        g_pHyprOpenGL->makeEGLCurrent();
+}
+
+// ---- startup checks ------------------------------------------------------
+
+std::string runningBuildId() {
+    std::string id;
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, std::size_t, void* out) {
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_NOTE)
+                    continue;
+                const auto* p = reinterpret_cast<const unsigned char*>(info->dlpi_addr + ph.p_vaddr);
+                const auto* const end = p + ph.p_memsz;
+                while (p + sizeof(ElfW(Nhdr)) <= end) {
+                    ElfW(Nhdr) note;
+                    std::memcpy(&note, p, sizeof note);
+                    const auto* const name = p + sizeof note;
+                    const auto* const desc = name + ((note.n_namesz + 3) & ~3U);
+                    if (desc + note.n_descsz > end)
+                        break;
+                    if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 && !std::memcmp(name, "GNU", 4))
+                        for (u32 k = 0; k < note.n_descsz; ++k)
+                            *static_cast<std::string*>(out) += std::format("{:02x}", desc[k]);
+                    p = desc + ((note.n_descsz + 3) & ~3U);
+                }
+            }
+            return 1; // the first object is the executable
+        },
+        &id);
+    return id;
+}
+
+// One resident copy per process, shared by every later load of this plugin.
+const lumen_glass_shim_api* loadShim() {
+    if (auto* known = dlsym(RTLD_DEFAULT, LUMEN_GLASS_SHIM_SYMBOL))
+        return static_cast<const lumen_glass_shim_api*>(known);
+    int fd = memfd_create("lumen-glass-shim", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    const auto size = static_cast<std::size_t>(lumenShimEnd - lumenShimStart);
+    for (std::size_t done = 0; fd >= 0 && done < size;) {
+        const auto n = write(fd, lumenShimStart + done, size - done);
+        if (n <= 0) {
+            close(fd);
+            return nullptr;
+        }
+        done += static_cast<std::size_t>(n);
+    }
+    // glibc identifies libraries by path. Find a descriptor number that no
+    // library loaded this way has used before.
+    for (int attempt = 0; fd >= 0 && attempt < 64; ++attempt) {
+        const auto path = std::format("/proc/self/fd/{}", fd);
+        if (void* taken = dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD)) {
+            dlclose(taken);
+            const int next = fcntl(fd, F_DUPFD_CLOEXEC, fd + 1);
+            close(fd);
+            fd = next;
+            continue;
+        }
+        void* const library = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL | RTLD_NODELETE);
+        close(fd);
+        return library ? static_cast<const lumen_glass_shim_api*>(dlsym(library, LUMEN_GLASS_SHIM_SYMBOL)) : nullptr;
+    }
+    if (fd >= 0)
+        close(fd);
+    return nullptr;
+}
+
+const lumen_glass_shim_events events{
+    .created = [](void* h, u64 id, wl_resource* surface) { static_cast<Host*>(h)->created(id, surface); },
+    .destroyed = [](void* h, u64 id) { static_cast<Host*>(h)->destroyed(id); },
+    .set_profile = [](void* h, u64 id, u32 card, u32 profile, const char* palette) {
+        static_cast<Host*>(h)->setProfile(id, card, profile, palette);
+    },
+    .replace = [](void* h, u64 id, u64 serial, u32 phase, i32 width, i32 height, const void* cards, std::size_t bytes) {
+        static_cast<Host*>(h)->replace(id, serial, phase, width, height, cards, bytes);
+    },
+};
+
+void setAttribution(void* h, bool on) noexcept {
+    auto& self = *static_cast<Host*>(h);
+    if (self.attribution == on)
+        return;
+    self.attribution = on;
+    self.outputs.clear();
+    for (auto& [id, b] : self.bindings)
+        for (auto& [key, state] : b->cards)
+            state.entry.dirty = true;
+    if (on)
+        self.strict = hooks::installAttribution();
+    else {
+        for (auto* hook : {&hooks::commit, &hooks::damage, &hooks::transaction})
+            hooks::remove(*hook);
+        self.strict = false;
+    }
+}
+
+void start() {
+    if (std::strcmp(__hyprland_api_get_hash(), __hyprland_api_get_client_hash()))
+        throw std::runtime_error("[lumen-glass] built for another Hyprland ABI, rebuild it");
+    if (runningBuildId() != LUMEN_HOST_BUILD_ID)
+        throw std::runtime_error("[lumen-glass] built for another Hyprland binary, rebuild it");
+    if (!g_pHyprOpenGL || !g_pHyprRenderer || !g_pCompositor)
+        throw std::runtime_error("[lumen-glass] needs the GLES renderer");
+    if (!(shim = loadShim()))
+        throw std::runtime_error("[lumen-glass] could not load the protocol library");
+    if (!hooks::install(hooks::add, reinterpret_cast<void*>(&hooks::hkAdd)))
+        throw std::runtime_error("[lumen-glass] CRenderPass::add is not available, another plugin (hyprglass?) may own it");
+    if (!hooks::verifyAdd())
+        throw std::runtime_error("[lumen-glass] the render pass hook does not respond");
+
+    auditErrors = std::getenv("LUMEN_GLASS_AUDIT") != nullptr; // the nested tests set it
+    host = std::make_unique<Host>();
+    host->strict = hooks::installAttribution();
+    auto& bus = Event::bus()->m_events;
+    host->listeners.push_back(bus.render.stage.listen([](const Event::SRenderStageEvent& e) {
+        if (host)
+            host->stage(e);
+    }));
+    const auto forget = [](PHLMONITOR m) {
+        if (!host || !m)
+            return;
+        g_pHyprOpenGL->makeEGLCurrent();
+        for (auto& [id, b] : host->bindings)
+            std::erase_if(b->cards, [&](auto& kv) {
+                if (kv.first.first != m->m_id)
+                    return false;
+                host->gl.release(kv.second.entry.levels);
+                return true;
+            });
+        std::erase_if(host->outputs, [&](const auto& o) { return o->ring == &m->m_damage; });
+    };
+    host->listeners.push_back(bus.monitor.removed.listen(forget));
+    host->listeners.push_back(bus.monitor.destroyMon.listen(forget));
+
+    luaHost.instance = host.get();
+    luaHost.configure = [](void* h, const OptionsV1* o) noexcept -> u32 {
+        try {
+            return static_cast<u32>(static_cast<Host*>(h)->configure(*o));
+        } catch (...) { return static_cast<u32>(Result::unavailable); }
+    };
+    luaHost.ready = [](void* h) noexcept -> u32 { return static_cast<Host*>(h)->enabled; };
+    luaHost.setPalette = [](void* h, Palette&& p) noexcept {
+        try {
+            return static_cast<Host*>(h)->setPalette(std::move(p));
+        } catch (...) { return Result::unavailable; }
+    };
+    luaHost.setAttribution = setAttribution;
+    luaHost.stats = [](void* h, Stats& out) { static_cast<Host*>(h)->stats(out); };
+    for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette},
+                                   {"ready", &lua::ready}, {"stats", &lua::stats}})
+        if (!HyprlandAPI::addLuaFunction(pluginHandle, lua::nameSpace, name, fn))
+            throw std::runtime_error("[lumen-glass] could not register the Lua functions");
+    shim->start(&events, host.get()); // the global follows configure{enabled=true}
+}
+
+void stop() {
+    if (host)
+        host->shutdown();
+    else if (shim)
+        shim->stop();
+    luaHost = {};
+    hooks::removeAll();
+    host.reset(); // frees the GL objects, the context is current
+    shim = nullptr;
+}
+
+} // namespace
+} // namespace lumen::glass
+
+APICALL EXPORT std::string PLUGIN_API_VERSION() { return HYPRLAND_API_VERSION; }
+
+APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+    lumen::glass::pluginHandle = handle;
+    try {
+        lumen::glass::start();
+    } catch (...) { // the host ejects us without calling PLUGIN_EXIT
+        lumen::glass::stop();
+        throw;
+    }
+    return {"lumen-glass", "Analytic Liquid Glass for layer surfaces", "LumenGlass", "1.0"};
+}
+
+APICALL EXPORT void PLUGIN_EXIT() { lumen::glass::stop(); }
