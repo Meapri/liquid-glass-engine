@@ -685,7 +685,7 @@ std::optional<float> Host::lookAhead(const Binding& b, const std::vector<Card>& 
         lens.y = static_cast<float>(area.y);
         lens.w = static_cast<float>(area.w);
         lens.h = static_cast<float>(area.h);
-        const Rect paint = paintBox(lens, screen);
+        const Rect paint = cardBox(lens, screen);
         if (paint.empty())
             continue;
         const auto f = lensFootprint(paint, screen.x1, screen.y1, lens);
@@ -846,7 +846,7 @@ Result Host::budget(const Binding& b, const std::vector<Card>& cards, const std:
             if (!gl.prepare(variantFor(lens)))
                 return Result::unavailable;
         }
-        const Rect paint = paintBox(lens, everywhere);
+        const Rect paint = cardBox(lens, everywhere);
         const i32 pad = 2 * (displacement(lens) + filterSupport) + 2 * tileGrid;
         const u64 cost = Pool::cost(static_cast<u64>((std::min(paint.x1 - paint.x0, monitorRect(m).x1) + pad) & ~(tileGrid - 1)),
                                     static_cast<u64>((std::min(paint.y1 - paint.y0, monitorRect(m).y1) + pad) & ~(tileGrid - 1)));
@@ -988,8 +988,8 @@ void Host::apply(Binding& b, const Binding::Staged& staged) {
         if (b.scene && unchanged(i, *b.scene))
             continue;
         const auto& c = next->cards[i];
-        CBox area{origin.x + c.x / 256.0, origin.y + c.y / 256.0, c.w / 256.0, c.h / 256.0};
-        changed.add(box(outward(area.scale(m->m_scale).expand(2))));
+        const auto lens = makeLens(c, next->profiles[i], 0, {origin.x * m->m_scale, origin.y * m->m_scale, m->m_scale, m->m_scale}, 1.0F);
+        changed.add(box(paintBox(lens, {-maxExtent, -maxExtent, maxExtent, maxExtent})).expand(2));
         if (const auto old = b.cards.find({m->m_id, c.id}); old != b.cards.end())
             changed.add(box(old->second.paint));
     }
@@ -1169,8 +1169,8 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
         else if (strict)
             view.light = lightFor(m, island.lens, restingLight);
         p->views.push_back(view);
-        p->blocks.push_back(p->darkMix ? finishBlock(island.lens, f.paint, f.tile, view, *p->darkMix)
-                                    : finishBlock(island.lens, palettes.get(island.lens.paletteRevision), f.paint, f.tile, view));
+        p->blocks.push_back(p->darkMix ? finishBlock(island.lens, island.paint, f.tile, view, *p->darkMix)
+                                    : finishBlock(island.lens, palettes.get(island.lens.paletteRevision), island.paint, f.tile, view));
         p->islands.push_back(island);
     }
     return p;
@@ -1343,7 +1343,7 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             if (result == Result::ok) {
                 gl.pool.pin(island.entry->levels.lease);
                 if (b.tone.active()) // here and nowhere else: no new pyramid, no measurement
-                    measured = gl.sampleLuma(island.key, island.paint, island.entry->levels.quarter) || measured;
+                    measured = gl.sampleLuma(island.key, cardBox(island.lens, {0, 0, target.width, target.height}), island.entry->levels.quarter) || measured;
             } else
                 ++(result == Result::unavailable ? counts.coverageFailures : counts.fillFailures);
         }
@@ -1374,7 +1374,7 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             island.lens.w = static_cast<float>(area.w);
             island.lens.h = static_cast<float>(area.h);
             island.lens.radius = std::min(island.lens.radius * scale, 0.5F * std::min(island.lens.w, island.lens.h));
-            for (float* px : {&island.lens.bevelPx, &island.lens.refractionPx, &island.lens.dispersionPx, &gl.view.scale})
+            for (float* px : {&island.lens.bevelPx, &island.lens.refractionPx, &island.lens.dispersionPx, &island.lens.shadowPx, &island.lens.shadowDropPx, &gl.view.scale})
                 *px *= scale;
             island.paint = paintBox(island.lens, {0, 0, target.width, target.height});
             const auto& lens = island.lens;

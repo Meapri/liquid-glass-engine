@@ -74,6 +74,7 @@ struct ResolvedGlass {
     double bleedWhite{1}, bleedBlack{}, bleedSaturation{1};
     double bleedDarkenBlend{1}; // 1: dark parts take less of it, 0: bright parts do
     double ringShadowWidth{}, ringShadowBlurRadius{}, ringShadowOffset{}, ringShadowOpacity{}, ringShadowMask{1};
+    double shadowOpacity{}, shadowRadius{}, shadowOffset{}; // the drop shadow, of UiUi's black at 0.3
     double lightingAmount{}, lightingHeight{}, lightingSpread{}, lightingOffset{}, lightingColorBias{-0.3};
     double highlightSpread{};
     double aberrationAmount{}, aberrationHeight{}, aberrationAngle{};
@@ -113,12 +114,16 @@ struct Mapping {
     [[nodiscard]] float scale() const noexcept { return static_cast<float>(sx < sy ? sx : sy); }
 };
 [[nodiscard]] Lens makeLens(const Card&, Profile, u64 palette, const Mapping&, float opacity) noexcept;
-[[nodiscard]] Rect paintBox(const Lens&, Rect clip) noexcept; // the card, its fringe and the outer contour
+[[nodiscard]] Rect cardBox(const Lens&, Rect clip) noexcept;  // the card, its fringe and the outer contour
+// The card box and the drop shadow around it: all a card paints. The shadow reads no backdrop, so what is
+// sampled, measured or lit by the pointer stays with the card box. Empty as soon as that one is.
+[[nodiscard]] Rect paintBox(const Lens&, Rect clip) noexcept;
 [[nodiscard]] i32 displacement(const Lens&) noexcept;         // farthest outward read, at most maxDisplacement
 
 // A tile on a 32 px grid keeps the blur levels still while a card slides. Damage
 // counts only on the source texels the pyramid really reads.
 inline constexpr i32 tileGrid = 32;
+// Of the card box within `paint`: a shadow samples nothing.
 [[nodiscard]] Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens&) noexcept;
 
 // What the finish shader reads. Order matches the names in shaders.hpp.
@@ -127,7 +132,7 @@ struct FinishBlock {
         frame, shape0, shape1, sourceMap, refraction, outerAndBlur, blurDistances, blurWidths, blurFill,
         faceMatrix, faceAndClamp = faceMatrix + 3, bleedMatrix, bleedParams = bleedMatrix + 3, bleedBand,
         dispersion, directions, rimGeometry, rimStyle, ringGeometry, keyLight, diffuseLight,
-        catchlight, contour, spot, vibrance, slots
+        catchlight, contour, spot, vibrance, dropShadow, slots
     };
     std::array<Row, slots> v{};
     u32 variant{};

@@ -14,6 +14,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <numbers>
@@ -68,6 +69,12 @@ Island island(Style style, Profile profile, float power = 4, float radius = 33, 
     i.paint = paintBox(i.lens, {0, 0, W, H});
     const auto f = lensFootprint(i.paint, W, H, i.lens);
     i.key = {{1}, 1, 1, 1, 1, 1, f.tile, f.read};
+    return i;
+}
+
+Island withoutShadow(Island i) {
+    i.lens.shadowPx = i.lens.shadowDropPx = 0;
+    i.paint = cardBox(i.lens, i.paint);
     return i;
 }
 
@@ -147,7 +154,7 @@ void edges(GlesPipeline& gl) {
     CHECK(at(plate, 320, 200) == at(plate, 260, 200) && luma(at(plate, 320, 200)) > 0.8);
     // Zero radius, full radius and a card cut by the screen edge.
     for (const auto& [power, radius] : {std::pair{4.0F, 0.0F}, {2.0F, 100.0F}, {4.0F, 100.0F}, {5.5F, 60.0F}, {2.0F, 0.4F}}) {
-        const auto out = render(gl, island(Style::neutral, Profile::balancedOptical, power, radius), [](int, int) { return Pixel{200, 90, 40, 255}; });
+        const auto out = render(gl, withoutShadow(island(Style::neutral, Profile::balancedOptical, power, radius)), [](int, int) { return Pixel{200, 90, 40, 255}; });
         CHECK(at(out, 320, 200)[3] == 255 && at(out, 320, 200)[0] > 100);
         CHECK((at(out, 121, 101) == Pixel{200, 90, 40, 255}) == (radius > 1));
     }
@@ -423,7 +430,7 @@ void main() { // GlassLayers: the glass, then the vibrant highlight above it
     glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    int worstInside = 0, worstEdge = 0;
+    int worstInside = 0, worstEdge = 0, shadows = 0;
     for (const auto profile : {Profile::clearLiquid, Profile::balancedOptical, Profile::focusedSheet})
         for (const bool dark : {false, true})
             for (const float scale : {1.0F, 1.5F})
@@ -463,13 +470,14 @@ void main() { // GlassLayers: the glass, then the vibrant highlight above it
                         glCopyImageSubData(k ? entry.levels.quarter.texture : half.texture, GL_TEXTURE_2D, k ? static_cast<GLint>(k - 1) : 0, 0, 0, 0, chain, GL_TEXTURE_2D, static_cast<GLint>(k), 0, 0, 0,
                                            static_cast<GLsizei>(half.width >> k), static_cast<GLsizei>(half.height >> k), 1);
 
-                    const u32 flags = 1 | (v[b.blurFill][3] > 0 ? 2 : 0) | (v[b.bleedParams][3] > 0 ? 4 : 0) | 8 | (v[b.rimStyle][2] > 0 ? 16 : 0) | 64;
+                    const u32 flags = 1 | (v[b.blurFill][3] > 0 ? 2 : 0) | (v[b.bleedParams][3] > 0 ? 4 : 0) | 8 | (v[b.rimStyle][2] > 0 ? 16 : 0) | (v[b.dropShadow][2] > 0 ? 32 : 0) | 64;
+                    shadows += v[b.dropShadow][2] > 0;
                     const Row none{};
                     const std::array<Row, 29> params{Row{scale * 0.5F / w, 0, 0, scale * 0.5F / h}, v[b.refraction], v[b.outerAndBlur], v[b.blurDistances], v[b.blurWidths], v[b.blurFill],
                         v[b.faceMatrix], v[b.faceMatrix + 1], v[b.faceMatrix + 2], Row{v[b.faceAndClamp][0], v[b.faceAndClamp][1], 0, v[b.faceAndClamp][2]},
                         v[b.bleedMatrix], v[b.bleedMatrix + 1], v[b.bleedMatrix + 2], v[b.bleedParams], v[b.bleedBand], v[b.dispersion], v[b.directions], v[b.rimGeometry],
                         Row{v[b.rimStyle][0], v[b.rimStyle][1], 0, 0}, v[b.ringGeometry], Row{v[b.rimStyle][2], v[b.rimStyle][3], 0, 0},
-                        none, none, none, none, none, none, none, Row{std::bit_cast<float>(flags), 0, 0, 0}};
+                        Row{0, -v[b.dropShadow][0], v[b.dropShadow][1], v[b.dropShadow][2] / 0.3F}, none, none, none, none, Row{0, 0.3F, 0, 0}, none, Row{std::bit_cast<float>(flags), 0, 0, 0}};
                     const auto& lens = i.lens;
                     const std::array<Row, 19> draw{none, none, none, Row{1 / scale, 0, 0, 1 / scale},
                         Row{-(lens.x + lens.w / 2) / scale, -(lens.y + lens.h / 2) / scale, lens.w / 2 / scale, lens.h / 2 / scale},
@@ -515,7 +523,8 @@ void main() { // GlassLayers: the glass, then the vibrant highlight above it
                     StateGuard guard;
                     gl.release(entry.levels);
                 }
-    std::printf("  against IPR's Glass.glsl, 36 cards: worst pixel %d/255 inside, %d/255 on the outline\n", worstInside, worstEdge);
+    std::printf("  against IPR's Glass.glsl, 36 cards, %d with their drop shadow: worst pixel %d/255 inside and around, %d/255 on the outline\n", shadows, worstInside, worstEdge);
+    CHECK(shadows == 24); // all but Clear
     gl.view = {};
     glUseProgram(0);
     glDeleteProgram(id);
@@ -551,13 +560,13 @@ void backdropLuma(GlesPipeline& gl) {
         {
             StateGuard guard;
             CHECK(fill(gl, entry, i.key, target) == Result::ok);
-            CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(7, 3));
+            CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(7, 3));
             gl.release(entry.levels);
         }
         const auto read = awaitLuma(gl);
         CHECK(read.size() == 1 && read[0].owner == 7 && read[0].output == 3 && read[0].cells.size() == 1 && read[0].cells[0].card == 1);
         double truth = 0;
-        const auto area = i.paint;
+        const auto area = cardBox(i.lens, i.paint);
         for (int y = area.y0; y < area.y1; ++y)
             for (int x = area.x0; x < area.x1; ++x)
                 truth += display(f(x, y));
@@ -594,7 +603,7 @@ void backdropLuma(GlesPipeline& gl) {
         CacheEntry entry;
         StateGuard guard;
         CHECK(fill(gl, entry, i.key, {canvas.fbo, canvas.texture, W, H, everything, everything}) == Result::ok);
-        CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(9, 0));
+        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(9, 0));
         gl.release(entry.levels);
         const auto read = gl.collectLuma(2'000'000'000);
         CHECK(read.size() == 1 && read[0].owner == 9 && read[0].cells[0].luma > 0.99F && !gl.lumaPending());
@@ -612,13 +621,13 @@ void backdropLuma(GlesPipeline& gl) {
         for (u32 n = 1; n <= maxCards; ++n) {
             auto key = i.key;
             key.card = n;
-            CHECK(gl.sampleLuma(key, i.paint, entry.levels.quarter));
+            CHECK(gl.sampleLuma(key, cardBox(i.lens, i.paint), entry.levels.quarter));
         }
-        CHECK(!gl.sampleLuma(i.key, i.paint, entry.levels.quarter)); // full
+        CHECK(!gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter)); // full
         CHECK(gl.submitLuma(1, 0));
         for (int n = 0; n < 4; ++n)
-            CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(2, n));
-        CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(3, 0));
+            CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(2, n));
+        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(3, 0));
         gl.forgetLuma(3);
         gl.release(entry.levels);
     }
@@ -736,7 +745,7 @@ void stateGuard(GlesPipeline& gl) {
         CHECK(gl.finish(target, i, entry.levels) == Result::ok);
         CHECK(gl.pool.bytes() == Pool::cost(u64(i.key.tile.x1 - i.key.tile.x0), u64(i.key.tile.y1 - i.key.tile.y0)));
         CHECK(entry.levels.quarter.width * 2 == entry.levels.half.width);
-        CHECK(gl.sampleLuma(i.key, i.paint, entry.levels.quarter) && gl.submitLuma(1, 0));
+        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(1, 0));
         gl.release(entry.levels);
         gl.pool.trim();
         CHECK(gl.pool.bytes() == 0);
@@ -912,7 +921,7 @@ void rimRepaint(GlesPipeline& gl) {
                 CHECK(gl.finish(part.target(strips), i, entry.levels) == Result::ok);
                 shaded += gl.counters.pixels - before;
                 CHECK(gl.finish(whole.target(all), i, entry.levels) == Result::ok);
-                full += i.paint.area();
+                full += cardBox(i.lens, i.paint).area();
             };
             for (const auto& [u, v] : {std::pair{0.02, 0.02}, {0.5, 0.01}, {0.98, 0.05}, {0.99, 0.6}, {0.6, 0.97}, {0.03, 0.96}, {0.5, 0.5}, {-0.1, 1.3}}) {
                 move(s.x + u * s.w, s.y + v * s.h, false);
@@ -1053,7 +1062,8 @@ void vibrance(GlesPipeline& gl) {
     was::GlesPipeline old(book);
     const auto i = island(Style::darkInk, Profile::clearLiquid);
     was::Island j;
-    j.lens = std::bit_cast<was::Lens>(i.lens);
+    CHECK(i.lens.shadowPx == 0); // Clear: nothing the older Lens cannot say
+    std::memcpy(static_cast<void*>(&j.lens), &i.lens, sizeof j.lens);
     j.paint = std::bit_cast<was::Rect>(i.paint);
     j.key.tile = std::bit_cast<was::Rect>(i.key.tile);
     j.key.read = std::bit_cast<was::Rect>(i.key.read);
@@ -1088,7 +1098,7 @@ void vibrance(GlesPipeline& gl) {
     CHECK(chroma(1) > chroma(0) * 1.15);
 }
 
-// Dark glass, whole: the block, the area and every pixel, against the plugin as it was.
+// Dark glass, whole but for its new drop shadow: the block, the area and every pixel, against the plugin as it was.
 void darkUnchanged(GlesPipeline& gl) {
     namespace was = lumen::darkReference;
     const std::vector<Rect> all{{0, 0, Monitor::w, Monitor::h}};
@@ -1107,7 +1117,7 @@ void darkUnchanged(GlesPipeline& gl) {
             for (const auto& [u, v] : {std::pair{0.02, 0.02}, {0.7, 0.98}, {-0.4, 1.6}}) {
                 s.profile = profile;
                 const float opacity = v > 1 ? 0.6F : 1;
-                auto i = place(s, Style::lightInk);
+                auto i = withoutShadow(place(s, Style::lightInk)); // iprParity() compares the shadow
                 i.lens.opacity = opacity;
                 was::Island j;
                 const auto fixed = [&](double x) { return static_cast<i32>(std::lround(x * unit)); };

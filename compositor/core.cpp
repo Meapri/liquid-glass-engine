@@ -121,6 +121,7 @@ constexpr double mixed(double a, double b, double t) noexcept { return a + (b - 
 // GlassMaterialProvider.cpp. A parameter follows the tint amount in two straight
 // lines: `clear` at 0, `standard` at 0.5, `tinted` at 1.
 constexpr double standardTintAmount = 0.5;
+constexpr double shadowBlack = 0.3; // ResolvedGlass::shadowColor: black at this alpha
 double tinting(double clear, double standard, double tinted, double amount) noexcept {
     const double end = amount < standardTintAmount ? clear : tinted;
     return standard + (end - standard) * std::abs(2 * amount - 1);
@@ -172,6 +173,9 @@ ResolvedGlass resolveRegular(double m, bool dark, double tint) noexcept {
     g.ringShadowOffset = 8;
     g.ringShadowOpacity = 0.06;
     g.ringShadowMask = 1;
+    g.shadowOpacity = mixed(0.04, dark ? 0.6 : 0.4, t);
+    g.shadowRadius = mixed(4, 24, t);
+    g.shadowOffset = 8;
     g.lightingAmount = 0.4;
     g.lightingSpread = dark ? 5.0 * pi / 12.0 : 106.0 * pi / 180.0;
     g.highlightSpread = highlightSpread(m);
@@ -250,7 +254,7 @@ ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& 
         &G::faceSaturation, &G::faceFillOpacity, &G::faceFillWhite, &G::faceOpacity, &G::faceMaxLuminance, &G::bleed,
         &G::bleedBlurRadius, &G::bleedOpacity, &G::bleedDistance, &G::bleedWhite, &G::bleedBlack, &G::bleedSaturation,
         &G::bleedDarkenBlend, &G::ringShadowWidth, &G::ringShadowBlurRadius, &G::ringShadowOffset, &G::ringShadowOpacity,
-        &G::ringShadowMask, &G::lightingAmount, &G::lightingHeight, &G::lightingSpread, &G::lightingOffset,
+        &G::ringShadowMask, &G::shadowOpacity, &G::shadowRadius, &G::shadowOffset, &G::lightingAmount, &G::lightingHeight, &G::lightingSpread, &G::lightingOffset,
         &G::lightingColorBias, &G::highlightSpread, &G::aberrationAmount, &G::aberrationHeight, &G::aberrationAngle,
         &G::fixedBackdropScale};
     static_assert(sizeof(G) == fields.size() * sizeof(double)); // a new field must fade too
@@ -378,6 +382,10 @@ Lens makeLens(const Card& c, Profile profile, u64 palette, const Mapping& m, flo
     const auto g = resolveGlass(profile, l.w / scale, l.h / scale, false, scale);
     const double outward = std::max(g.outerRefractionOpacity > 0 ? g.outerRefractionAmount : 0.0,
                                     g.bleedOpacity > 0 ? g.bleed : 0.0);
+    if (g.shadowOpacity > 0) { // its falloff ends two radii out; light and dark differ in opacity alone
+        l.shadowPx = static_cast<float>(2 * g.shadowRadius * scale);
+        l.shadowDropPx = static_cast<float>(g.shadowOffset * scale);
+    }
     l.bevelPx = static_cast<float>(g.innerRefractionHeight * scale);
     l.refractionPx = static_cast<float>(std::min(outward * scale, double{maxDisplacement}));
     l.dispersionPx = static_cast<float>(std::min(g.aberrationAmount * scale, double{maxDisplacement} - l.refractionPx));
@@ -393,10 +401,21 @@ i32 bounded(double v) noexcept {
 
 // The outer contour is one pixel up to 2x and at most 1.6 px above. Its own
 // fringe ends within two pixels of the outline, like the card's within one.
-Rect paintBox(const Lens& l, Rect clip) noexcept {
+Rect cardBox(const Lens& l, Rect clip) noexcept {
     return Rect{bounded(std::floor(double{l.x}) - 1), bounded(std::floor(double{l.y}) - 1),
                 bounded(std::ceil(double{l.x} + l.w) + 1), bounded(std::ceil(double{l.y} + l.h) + 1)}
         .clip(clip);
+}
+
+Rect paintBox(const Lens& l, Rect clip) noexcept {
+    const auto card = cardBox(l, clip);
+    if (card.empty() || !(l.shadowPx > 0))
+        return card;
+    const double side = l.shadowPx, up = side - l.shadowDropPx, down = side + l.shadowDropPx;
+    const auto shadow = Rect{bounded(std::floor(l.x - side)), bounded(std::floor(l.y - up)),
+                             bounded(std::ceil(double{l.x} + l.w + side)), bounded(std::ceil(double{l.y} + l.h + down))}
+                            .clip(clip);
+    return {std::min(card.x0, shadow.x0), std::min(card.y0, shadow.y0), std::max(card.x1, shadow.x1), std::max(card.y1, shadow.y1)};
 }
 
 i32 displacement(const Lens& l) noexcept {
@@ -405,7 +424,7 @@ i32 displacement(const Lens& l) noexcept {
 
 Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens& l) noexcept {
     const i32 d = displacement(l);
-    auto f = footprint(paint, width, height, d);
+    auto f = footprint(cardBox(l, paint), width, height, d);
     if (f.paint.empty())
         return f;
     // Room for the wide blur around the farthest read. Past it the pyramid mirrors,
@@ -433,13 +452,20 @@ bool sameButLight(const FinishBlock& a, const FinishBlock& b) noexcept {
 // (applyBevelCatchlight) or with the key and fill lobes (evaluateKeyFillHighlight).
 std::array<Rect, 4> rimRegion(const FinishBlock& b, Rect paint) noexcept {
     const auto& shape = b.v[b.shape0];
+    { // The shadow around the card is not lit. This is cardBox(), a hair wider for the rounding of the block.
+        const double x = double{b.v[b.frame][0]} + shape[0], y = double{b.v[b.frame][1]} + shape[1];
+        paint = paint.clip({bounded(std::floor(x - shape[2] - 0.01)) - 1, bounded(std::floor(y - shape[3] - 0.01)) - 1,
+                            bounded(std::ceil(x + shape[2] + 0.01)) + 1, bounded(std::ceil(y + shape[3] + 0.01)) + 1});
+        if (paint.empty())
+            return {};
+    }
     const float scale = b.v[b.frame][3], radius = std::min(b.v[b.shape1][0], std::min(shape[2], shape[3]));
     const float reach = 1 + std::max({16 * b.v[b.catchlight][3], scale * b.v[b.keyLight][0], scale * b.v[b.diffuseLight][0]});
     // A corner is a ball of the norm `power`. The one left inside it after `reach` holds a square
     // whose corners lie radius - (radius - reach) / 2^(1 / power) from both sides.
     const float corner = radius - (radius - reach) / std::exp2(1 / std::max(b.v[b.shape1][1], 2.0F));
     const float inset = std::max(reach, radius > reach ? corner : 0.0F);
-    const float cx = static_cast<float>(paint.x0) + shape[0], cy = static_cast<float>(paint.y0) + shape[1];
+    const float cx = b.v[b.frame][0] + shape[0], cy = b.v[b.frame][1] + shape[1];
     const Rect still = Rect{bounded(std::ceil(cx - shape[2] + inset)), bounded(std::ceil(cy - shape[3] + inset)),
                             bounded(std::floor(cx + shape[2] - inset)), bounded(std::floor(cy + shape[3] - inset))}
                            .clip(paint);
@@ -534,6 +560,8 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
     // 1 changes nothing and 0 is off, so a fade ends at 1.
     if (m < 1 && on > 0)
         b.v[b.vibrance] = {fade(1.22F, 1.0F)};
+    if (l.shadowPx > 0)
+        b.v[b.dropShadow] = {f(g.shadowOffset), f(g.shadowRadius), f(shadowBlack * g.shadowOpacity)};
     return b;
 }
 

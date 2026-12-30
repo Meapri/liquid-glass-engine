@@ -115,7 +115,7 @@ void footprints() {
                     const float reach = std::max(outer, bleed) * scale;
                     const i32 d = displacement(lens);
                     CHECK(reach <= float(d) && d <= maxDisplacement && b.v[b.refraction][0] < 0);
-                    CHECK(f.read.x0 <= paint.x0 - d - 24 && f.read.y1 >= paint.y1 + d + 24);
+                    CHECK(f.read.x0 <= f.paint.x0 - d - 24 && f.read.y1 >= f.paint.y1 + d + 24 && f.paint == cardBox(lens, paint));
                     CHECK(f.tile.x0 <= f.read.x0 && f.tile.y0 <= f.read.y0 && f.tile.x1 >= f.read.x1 && f.tile.y1 >= f.read.y1);
                     for (const i32 v : {f.tile.x0, f.tile.y0, f.tile.x1, f.tile.y1})
                         CHECK(v % tileGrid == 0);
@@ -456,6 +456,39 @@ void palettes() {
     CHECK(&book.get(first) == &book.active()); // forgotten tokens fall back
 }
 
+// UiUi's drop shadow: GlassMaterialProvider.cpp's values, painted around the card and nowhere else counted.
+void shadows() {
+    const Rect all{0, 0, 8000, 8000};
+    for (const float scale : {1.0F, 1.5F, 2.0F, 3.0F}) {
+        const auto lens = [&](int side, Profile p, Style s) { return makeLens(card(1, 200, 200, 400, side, 20, 4, s), p, 0, {0, 0, scale, scale}, 1); };
+        struct Want { int side; float light, dark, radius; };
+        for (const auto& w : {Want{44, 0.04F, 0.04F, 4}, {64, 0.04F, 0.04F, 4}, {112, 0.22F, 0.32F, 14}, {160, 0.4F, 0.6F, 24}, {390, 0.4F, 0.6F, 24}})
+            for (const auto profile : {Profile::balancedOptical, Profile::focusedSheet})
+                for (const auto style : {Style::darkInk, Style::lightInk}) {
+                    const auto l = lens(w.side, profile, style);
+                    const auto paint = paintBox(l, all), inner = cardBox(l, all);
+                    const auto b = finishBlock(l, defaultPalette(), paint, {}, {scale});
+                    const auto& s = b.v[b.dropShadow];
+                    CHECK(s[0] == 8 && std::abs(s[1] - w.radius) < 1e-4F && std::abs(s[2] - 0.3F * (style == Style::lightInk ? w.dark : w.light)) < 1e-6F);
+                    // Two radii out the falloff is zero, and the box ends there, 8 points further down.
+                    const auto px = [&](float pt) { return static_cast<i32>(std::ceil(pt * scale)); };
+                    CHECK(std::abs(paint.x0 - (inner.x0 + 1 - px(2 * w.radius))) <= 1 && std::abs(paint.x1 - (inner.x1 - 1 + px(2 * w.radius))) <= 1);
+                    CHECK(std::abs(paint.y0 - std::min(inner.y0, inner.y0 + 1 - px(2 * w.radius - 8))) <= 1 && std::abs(paint.y1 - (inner.y1 - 1 + px(2 * w.radius + 8))) <= 1);
+                    CHECK(paint.clip(inner) == inner);
+                    // What is sampled is the card's: the pyramid is as large as without a shadow.
+                    auto plain = l;
+                    plain.shadowPx = plain.shadowDropPx = 0;
+                    const auto f = lensFootprint(paint, 8000, 8000, l), g = lensFootprint(paintBox(plain, all), 8000, 8000, plain);
+                    CHECK(f.paint == inner && f.tile == g.tile && f.read == g.read && paintBox(plain, all) == inner);
+                    CHECK(finishBlock(plain, defaultPalette(), inner, {}, {scale}).v[b.dropShadow] == Row{});
+                }
+        const auto clear = lens(390, Profile::clearLiquid, Style::darkInk); // UiUi gives Clear none
+        CHECK(paintBox(clear, all) == cardBox(clear, all) && finishBlock(clear, defaultPalette(), all, {}, {scale}).v[FinishBlock::dropShadow] == Row{});
+    }
+    const auto gone = makeLens(card(1, 0, 2000, 400, 300, 20), Profile::balancedOptical, 0, {}, 1);
+    CHECK(paintBox(gone, {0, 0, 1920, 1200}).empty()); // no card, no shadow
+}
+
 // Four disjoint strips inside the paint box, and nothing the light can reach between them.
 void rims() {
     std::mt19937 rng(5);
@@ -467,6 +500,7 @@ void rims() {
         const auto paint = paintBox(l, {0, 0, 1920, 1200});
         if (paint.empty())
             continue;
+        const auto lit = cardBox(l, paint); // the light stays on the card, the shadow does not change with it
         const auto strips = rimRegion(finishBlock(l, defaultPalette(), paint, {}, {scale}), paint);
         u64 area = 0;
         for (std::size_t i = 0; i < 4; ++i) {
@@ -477,7 +511,7 @@ void rims() {
         }
         CHECK(area <= paint.area());
         for (int k = 0; k < 40; ++k) { // depth below the outline, as element() in shaders.hpp measures it, but shallower or equal
-            const int x = pick(paint.x0, paint.x1 - 1), y = pick(paint.y0, paint.y1 - 1);
+            const int x = pick(lit.x0, lit.x1 - 1), y = pick(lit.y0, lit.y1 - 1);
             const double qx = std::abs(x + 0.5 - l.x - l.w / 2) - l.w / 2 + l.radius, qy = std::abs(y + 0.5 - l.y - l.h / 2) - l.h / 2 + l.radius;
             const double norm = std::min(qx, qy) > 0 ? std::pow(std::pow(qx, l.power) + std::pow(qy, l.power), 1.0 / l.power) : std::max(qx, qy);
             const bool inside = std::ranges::any_of(strips, [&](const Rect& r) { return x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1; });
@@ -681,6 +715,7 @@ int main() {
     pool();
     registry();
     palettes();
+    shadows();
     rims();
     blocks();
     adaptiveTone();

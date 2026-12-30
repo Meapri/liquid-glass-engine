@@ -78,7 +78,7 @@ precision highp float;
 uniform sampler2D halfLevel;
 uniform sampler2D quarterLevel; // with mips
 uniform highp vec2 extent;      // the monitor, also read by the vertex stage
-uniform vec4 u[29];
+uniform vec4 u[30];
 // Lengths are points unless a name says px. Distances are negative inside.
 #define frame         u[0]  // paint origin px, backdrop (-1 = opaque plate), px per point
 #define shape0        u[1]  // center and half extents px, relative to the paint origin
@@ -109,6 +109,7 @@ uniform vec4 u[29];
 #define contour       u[26] // unused, unused, tint around the light, shade behind the gleam
 #define spot          u[27] // light from the center, its height, its distance to the outline
 #define vibrance      u[28] // light glass: backdrop saturation
+#define dropShadow    u[29] // offset down, radius, opacity
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 mirrorColor; // discarded without an attachment
 
@@ -338,6 +339,14 @@ float evaluateRingShadow(vec2 v, float coverage) {
     return opacity * band * mix(1.0, coverage, interiorMask);
 }
 
+// Outside the card only, where the glass does not cover it. Reads no backdrop: UiUi's is plain black.
+float evaluateDropShadow(vec2 v, float coverage) {
+    if (dropShadow.z <= 0.0 || coverage >= 1.0)
+        return 0.0;
+    float shadowField = elementDistance(v - vec2(0.0, dropShadow.x * frame.w));
+    return dropShadow.z * gaussianShadowFalloff(shadowField / max(dropShadow.y, kEps));
+}
+
 vec4 applyRimLighting(vec4 composited, float highlight, vec2 sourceUV) {
     vec3 rgb = composited.rgb;
     vec3 backdrop = vec3(0.0);
@@ -563,8 +572,9 @@ void main() {
     float highlight = evaluateRimHighlight(dist, fw, coverage, normal, lit);
     float ring = ringFree ? 0.0 : evaluateRingShadow(v, coverage);
     vec4 color = vec4(0.0);
-    if (coverage > 0.0 || highlight >= kEps || ring >= kEps) {
-        color = vec4(face, 1.0) * coverage;
+    float shadow = evaluateDropShadow(v, coverage);
+    if (coverage > 0.0 || highlight >= kEps || ring >= kEps || shadow >= kEps) {
+        color = vec4(face, 1.0) * coverage + vec4(0.0, 0.0, 0.0, shadow * (1.0 - coverage));
         color = color * (1.0 - ring) + vec4(0.0, 0.0, 0.0, ring);
         if (highlight > kEps)
             color = applyRimLighting(color, highlight, sourceUV);
@@ -585,7 +595,7 @@ precision highp float;
 uniform sampler2D halfLevel;
 uniform sampler2D quarterLevel;
 uniform highp vec2 extent;
-uniform vec4 u[29];
+uniform vec4 u[30];
 uniform vec4 aux; // fillLod, bleedLod, invHalfTex.x, invHalfTex.y
 #define frame         u[0]
 #define shape0        u[1]

@@ -163,7 +163,7 @@ using Region = std::span<const Rect>; // disjoint pixman rectangles, never just 
 }
 
 struct Footprint {
-    Rect paint{}; // clipped, outward-rounded card including the AA fringe
+    Rect paint{}; // clipped, outward-rounded card including the AA fringe, without its shadow
     Rect tile{};  // virtual, aligned to four, may extend beyond the monitor
     Rect read{};  // tile intersected with the real source
     [[nodiscard]] constexpr u64 texels() const noexcept { return tile.area() / 4 + tile.area() / 16; }
@@ -250,6 +250,9 @@ struct Lens {
     Style style{};
     Profile profile{Profile::balancedOptical};
     u64 paletteRevision{};
+    // How far the drop shadow reaches past the card on every side, and how far down it lies.
+    // Zero for a card without one. Kept last: the tests read the front as the older Lens.
+    float shadowPx{}, shadowDropPx{};
 };
 struct Target {
     u32 fbo{}, texture{}; // borrowed current work buffer, valid only within draw
