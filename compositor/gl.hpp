@@ -21,11 +21,12 @@ class StateGuard {
 
   private:
     std::array<i32, 2> texture_{}, sampler_{};
-    std::array<i32, 4> viewport_{}, scissor_{}, blend_{};
+    std::array<i32, 4> viewport_{}, blend_{};
     std::array<i32, 2> equation_{};
     std::array<unsigned char, 4> mask_{};
     std::array<bool, 5> caps_{};
     i32 program_{}, vao_{}, draw_{}, unit_{};
+    bool maskModified_{};
 };
 
 struct Counters {
@@ -50,6 +51,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     Result downQuarter(const Level& half, const Level& quarter) noexcept override;
     void release(Pyramid&) noexcept override;
     Result finish(const Target&, const Island&, const Pyramid&) noexcept override; // no lease: plate
+    Result finishWithBlock(const Target&, const Island&, const Pyramid&, FinishBlock) noexcept;
     void loseContext() noexcept override;
 
     Pool pool{*this};
@@ -59,7 +61,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
   private:
     struct Program {
         u32 id{};
-        i32 rect{-1}, extent{-1}, window{-1}, origin{-1}, block{-1};
+        i32 rect{-1}, extent{-1}, window{-1}, origin{-1}, block{-1}, aux{-1};
     };
     bool create(u32 width, u32 height, Pyramid& out) noexcept override;
     void destroy(Pyramid&) noexcept override;
@@ -73,7 +75,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     Deleted deleted_{};
     std::string error_;
     std::array<Program, variantCount> finish_{};
-    Program capture_{}, binomial_{};
+    Program interior_{}, interiorQuarter_{}, interiorPlain_{}, capture_{}, binomial_{};
     u32 vao_{}, linear_{}, trilinear_{};
 };
 

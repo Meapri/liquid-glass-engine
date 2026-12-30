@@ -58,10 +58,9 @@ constexpr u64 lightOnly = ~u64{0};
 
 // ---- conversions ---------------------------------------------------------
 
-std::vector<Rect> rects(const CRegion& region) {
-    std::vector<Rect> out;
+void fillRects(const CRegion& region, std::vector<Rect>& out) {
+    out.clear();
     region.forEachRect([&](const auto& r) { out.push_back({r.x1, r.y1, r.x2, r.y2}); });
-    return out;
 }
 CBox box(const Rect& r) {
     return {double(r.x0), double(r.y0), double(r.x1 - r.x0), double(r.y1 - r.y0)};
@@ -202,9 +201,33 @@ class Host {
         std::vector<std::shared_ptr<Plane>> planes;
     } frame;
 
+    // Reused per-frame scratch buffers to avoid heap allocations on hot paths.
+    struct {
+        std::vector<Rect> belowRects;
+        std::vector<Rect> repairRects;
+        std::vector<Rect> hiddenRects;
+        std::vector<Rect> damageRects;
+        std::vector<std::pair<std::size_t, CRegion>> changedGlass;
+    } scratch;
+
     // Damage recorded while one owner commits, see hkCommit.
     struct Scope {
-        std::vector<std::pair<Output*, CRegion>> damage;
+        std::array<std::pair<Output*, CRegion>, 2> inlineDamage;
+        std::size_t count{};
+        std::vector<std::pair<Output*, CRegion>> overflow;
+        void push(Output* o, const CRegion& r) {
+            if (count < inlineDamage.size())
+                inlineDamage[count++] = {o, r};
+            else
+                overflow.emplace_back(o, r);
+        }
+        template <class Fn>
+        void forEach(Fn&& fn) const {
+            for (std::size_t i = 0; i < count; ++i)
+                fn(inlineDamage[i].first, inlineDamage[i].second);
+            for (const auto& [o, r] : overflow)
+                fn(o, r);
+        }
     };
     Scope* scope{};
 
@@ -366,15 +389,16 @@ void hkCommit(Desktop::View::CLayerSurface* layer) {
     host->scope = nullptr;
     stationary = stationary &&
         before == std::tuple{layer->m_geometry.x, layer->m_geometry.y, layer->m_geometry.w, layer->m_geometry.h, layer->m_layer};
-    for (const auto& [output, region] : scope.damage)
+    scope.forEach([&](Output* output, const CRegion& region) {
         output->record(stationary ? owner : unknown, region);
+    });
 }
 
 bool hkDamage(Monitor::CDamageRing* ring, const CRegion& region) {
     if (host && host->journaling())
         if (auto* output = host->find(ring)) {
             if (host->scope)
-                host->scope->damage.emplace_back(output, region);
+                host->scope->push(output, region);
             else
                 output->record(unknown, region);
         }
@@ -478,8 +502,7 @@ void Host::damage(const PHLMONITOR& m, u64 producer, const CRegion& region) {
     ++counts.framesRequested;
     m->addDamage(region);
     scope = outer;
-    for (const auto& [output, r] : own.damage)
-        output->record(producer, r);
+    own.forEach([&](Output* output, const CRegion& r) { output->record(producer, r); });
 }
 
 void Host::damageCards(Binding& b) {
@@ -894,7 +917,11 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
     p->scene = b.scene;
     p->monitor = m->m_id;
     const auto screen = monitorRect(m);
-    for (std::size_t i = 0; i < b.scene->cards.size(); ++i) {
+    const std::size_t cardCount = b.scene->cards.size();
+    p->views.reserve(cardCount);
+    p->blocks.reserve(cardCount);
+    p->islands.reserve(cardCount);
+    for (std::size_t i = 0; i < cardCount; ++i) {
         const auto& card = b.scene->cards[i];
         Island island;
         island.lens = makeLens(card, b.scene->profiles[i], b.scene->palette, map, opacity);
@@ -938,7 +965,7 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
     for (const auto& extra : o.extras)
         base.add(extra);
     CRegion added;
-    std::vector<std::pair<std::size_t, CRegion>> changedGlass;
+    scratch.changedGlass.clear();
     counts.frames += !frame.planes.empty();
 
     for (std::size_t index = 0; index < frame.planes.size(); ++index) {
@@ -957,7 +984,7 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
             if (producer == unknown || at < index || owner == frame.planes.end())
                 below.add(region);
         }
-        for (const auto& [at, region] : changedGlass)
+        for (const auto& [at, region] : scratch.changedGlass)
             below.add(region);
         below.intersect(screen);
         // Native blur under this plane spreads a change inside its own box.
@@ -970,7 +997,12 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
                 below.add(spread.intersect(box(frame.items[i].bounds)).intersect(screen));
             }
 
-        const auto belowRects = rects(below), repairRects = rects(base);
+        fillRects(below, scratch.belowRects);
+        fillRects(base, scratch.repairRects);
+        CRegion hidden;
+        for (std::size_t j = p.order; j < frame.items.size(); ++j)
+            hidden.add(frame.items[j].opaque);
+        fillRects(hidden, scratch.hiddenRects);
         for (std::size_t i = 0; i < p.islands.size(); ++i) {
             auto& island = p.islands[i];
             auto& state = b->cards[{p.monitor, island.key.card}];
@@ -985,18 +1017,14 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
             island.key.planeEpoch = scene;
             island.key.formatEpoch = format;
 
-            CRegion hidden;
-            for (std::size_t j = p.order; j < frame.items.size(); ++j)
-                hidden.add(frame.items[j].opaque);
-            const auto hiddenRects = rects(hidden);
-            const bool visible = optical && !covers(hiddenRects, island.paint);
+            const bool visible = optical && !covers(scratch.hiddenRects, island.paint);
             const bool changed = p.blocks[i] != state.shown || island.paint != state.paint;
             const bool relit = changed && island.paint == state.paint && sameButLight(p.blocks[i], state.shown);
-            island.scheduled = plan(state.entry, island.key, island.paint, {belowRects, repairRects}, visible, changed);
+            island.scheduled = plan(state.entry, island.key, island.paint, {scratch.belowRects, scratch.repairRects}, visible, changed);
             if (island.scheduled.work == Work::rebuildAndFinish) {
                 ++counts.misses;
                 base.add(box(island.scheduled.requireBelow));
-                p.exposed = p.exposed || touches(hiddenRects, island.scheduled.requireBelow);
+                p.exposed = p.exposed || touches(scratch.hiddenRects, island.scheduled.requireBelow);
             } else if (island.scheduled.work == Work::finish) {
                 ++counts.hits;
                 gl.pool.pin(state.entry.levels.lease);
@@ -1010,7 +1038,7 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
                 base.add(touched);
                 added.add(touched);
                 if (!rimOnly)
-                    changedGlass.emplace_back(index, CRegion{box(island.scheduled.invalidate)});
+                    scratch.changedGlass.emplace_back(index, CRegion{box(island.scheduled.invalidate)});
             }
             state.shown = p.blocks[i];
             state.paint = island.paint;
@@ -1051,8 +1079,23 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
     if (!live)
         p.plate = !still || !opticalFormat(ctx.m_data.currentFB, format);
 
-    const auto damage = rects(ctx.m_data.damage);
-    const Target target{fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y), damage, damage};
+    fillRects(ctx.m_data.damage, scratch.damageRects);
+    counts.replays += !live;
+    if (still) {
+        bool anyWork = false;
+        for (const auto& island : p.islands) {
+            if ((live && !p.plate && island.scheduled.work == Work::rebuildAndFinish && island.entry) ||
+                touches(scratch.damageRects, island.paint)) {
+                anyWork = true;
+                break;
+            }
+        }
+        if (!anyWork)
+            return;
+    }
+
+    const Target target{fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y),
+                        scratch.damageRects, scratch.damageRects};
     StateGuard guard;
     if (live && !p.plate)
         for (auto& island : p.islands) {
@@ -1065,19 +1108,19 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             else
                 ++(result == Result::unavailable ? counts.coverageFailures : counts.fillFailures);
         }
-    counts.replays += !live;
     for (std::size_t i = 0; i < p.islands.size(); ++i) {
         auto& island = p.islands[i];
         gl.view = p.views[i];
         Pyramid levels; // none: an opaque, readable plate
         if (!p.plate) {
             // Snapshots and captures reuse the last live backdrop and never fill.
-            const auto state = b.cards.find({p.monitor, island.key.card});
-            if (state != b.cards.end()) {
-                const auto& entry = state->second.entry;
-                if (gl.pool.valid(entry.levels.lease) && entry.key.tile == island.key.tile && (!live || !entry.dirty))
-                    levels = entry.levels;
-            }
+            const CacheEntry* entry = nullptr;
+            if (live && island.entry)
+                entry = island.entry;
+            else if (const auto state = b.cards.find({p.monitor, island.key.card}); state != b.cards.end())
+                entry = &state->second.entry;
+            if (entry && gl.pool.valid(entry->levels.lease) && entry->key.tile == island.key.tile && (!live || !entry->dirty))
+                levels = entry->levels;
         }
         if (!still) {
             CBox area{island.lens.x, island.lens.y, island.lens.w, island.lens.h};
@@ -1092,8 +1135,10 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             for (float* px : {&island.lens.bevelPx, &island.lens.refractionPx, &island.lens.dispersionPx, &gl.view.scale})
                 *px *= scale;
             island.paint = paintBox(island.lens, {0, 0, target.width, target.height});
+            (void)gl.finish(target, island, levels);
+        } else {
+            (void)gl.finishWithBlock(target, island, levels, p.blocks[i]);
         }
-        (void)gl.finish(target, island, levels);
     }
 }
 

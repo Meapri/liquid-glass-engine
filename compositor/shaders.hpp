@@ -27,17 +27,21 @@ uniform vec2 origin;       // source texel at the target's first corner, capture
 layout(location = 0) out vec4 fragColor;
 
 #if LG_CAPTURE
-vec3 tap(vec2 p) {
-    vec2 lo = window.xy + 0.5, hi = window.zw - 0.5;
+vec3 tap(vec2 p, vec2 lo, vec2 hi, vec2 texSize) {
     p = mix(p, 2.0 * lo - p, lessThan(p, lo));
     p = mix(p, 2.0 * hi - p, greaterThan(p, hi));
     p = clamp(p, lo, hi);
-    return clamp(textureLod(source, p / vec2(textureSize(source, 0)), 0.0).rgb, 0.0, 1.0);
+    return clamp(textureLod(source, p / texSize, 0.0).rgb, 0.0, 1.0);
 }
 void main() {
     vec2 p = origin + 2.0 * gl_FragCoord.xy;
-    fragColor = vec4(0.125 * (4.0 * tap(p) + tap(p + vec2(-1.0, -1.0)) + tap(p + vec2(1.0, -1.0))
-                            + tap(p + vec2(-1.0, 1.0)) + tap(p + vec2(1.0, 1.0))), 1.0);
+    vec2 lo = window.xy + 0.5, hi = window.zw - 0.5;
+    vec2 texSize = vec2(textureSize(source, 0));
+    fragColor = vec4(0.125 * (4.0 * tap(p, lo, hi, texSize)
+                            + tap(p + vec2(-1.0, -1.0), lo, hi, texSize)
+                            + tap(p + vec2( 1.0, -1.0), lo, hi, texSize)
+                            + tap(p + vec2(-1.0,  1.0), lo, hi, texSize)
+                            + tap(p + vec2( 1.0,  1.0), lo, hi, texSize)), 1.0);
 }
 #else
 vec3 tap(vec2 uv) { return textureLod(source, uv, 0.0).rgb; } // LOD 0 is the source's base level
@@ -119,32 +123,26 @@ float lpNorm(vec2 v, out vec2 grad) {
 #endif
 }
 
-struct Field {
-    float distance;
-    vec2 gradient; // of the distance, unit length
-    vec2 normal;   // the gradient leaned toward the ellipse of a large card
-};
-
-// sdfElementTexel(). The corner is the one the client clips to, so that glass and
-// foreground share an outline, in place of IPR's continuous corner.
-Field element(vec2 px) {
+vec2 ovalizeNormal(vec2 px, vec2 grad) {
     vec2 halfSize = shape0.zw;
-    float r = min(shape1.x, min(halfSize.x, halfSize.y));
-    vec2 q = abs(px) - halfSize + r;
-    vec2 grad = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-    float d = max(q.x, q.y) - r;
-    if (min(q.x, q.y) > 0.0) {
-        d = lpNorm(q, grad) - r;
-        float slope = inversesqrt(max(dot(grad, grad), 0.25));
-        d *= slope;
-        grad = normalize(grad);
-    }
-    grad *= vec2(px.x >= 0.0 ? 1.0 : -1.0, px.y >= 0.0 ? 1.0 : -1.0);
     vec2 ellipse = vec2(px.x, halfSize.x * px.y / max(halfSize.y, kEps));
     float squared = dot(ellipse, ellipse);
     vec2 mixed = mix(grad, squared > 0.0 ? ellipse * inversesqrt(squared) : grad, shape1.w);
     float mixedSquared = dot(mixed, mixed);
-    return Field(d / frame.w, grad, mixedSquared > kEps ? mixed * inversesqrt(mixedSquared) : grad);
+    return mixedSquared > kEps ? mixed * inversesqrt(mixedSquared) : grad;
+}
+
+float elementDistance(vec2 px) {
+    vec2 halfSize = shape0.zw;
+    float r = min(shape1.x, min(halfSize.x, halfSize.y));
+    vec2 q = abs(px) - halfSize + r;
+    float d = max(q.x, q.y) - r;
+    if (min(q.x, q.y) > 0.0) {
+        vec2 grad;
+        d = lpNorm(q, grad) - r;
+        d *= inversesqrt(max(dot(grad, grad), 0.25));
+    }
+    return d / frame.w;
 }
 
 // ---- Common.glsl ----------------------------------------------------------
@@ -164,25 +162,8 @@ float gaussianShadowFalloff(float z) {
 
 // ---- Glass.glsl -----------------------------------------------------------
 
-struct GlassSurface {
-    vec2 sourceUV;
-    float ringField;
-    float distance;
-    float aaWidth;
-    vec2 normal;
-    float coverage;
-    vec2 uvAxis;
-    vec2 lit; // by our point light: toward it, across from it
-    float along; // points along the outline from the light, clockwise
-};
-
-vec2 projectNormalToUV(vec2 normal) {
-    return normal * frame.w * sourceMap.zw / vec2(textureSize(halfLevel, 0));
-}
-
-vec2 dispersionAxisUV(vec2 normal, vec2 dirCS) {
-    vec2 tangent = vec2(-normal.y, normal.x);
-    return projectNormalToUV(tangent * dirCS.x + normal * dirCS.y);
+vec2 projectNormalToUV(vec2 normal, vec2 halfTexSize) {
+    return normal * frame.w * sourceMap.zw / halfTexSize;
 }
 
 float bevelDisplacement(float depth, float offset, float amount, float height) {
@@ -191,6 +172,8 @@ float bevelDisplacement(float depth, float offset, float amount, float height) {
     float effectiveDepth = depth - offset;
     if (height <= 0.0)
         return effectiveDepth <= 0.0 ? amount : 0.0;
+    if (effectiveDepth >= height)
+        return 0.0;
     float t = saturate(effectiveDepth / height);
     return amount * (1.0 - sqrt(max(0.0, t * (2.0 - t))));
 }
@@ -259,6 +242,8 @@ vec3 applyFaceTransfer(vec3 rgb) {
 }
 
 vec3 sampleSpectralDispersion(vec2 center, vec2 offset, float lod) {
+    if (frame.z < 0.0)
+        return vec3(faceAndClamp.w);
     if (dot(offset, offset) < 1e-12)
         return sampleBackdrop(center, lod);
     const float taps[5] = float[5](-1.0, -0.5, 0.0, 0.5, 1.0);
@@ -270,26 +255,39 @@ vec3 sampleSpectralDispersion(vec2 center, vec2 offset, float lod) {
         vec3(0.65, 0.00, 0.00)
     );
     vec3 accumRGB = vec3(0.0);
-    for (int i = 0; i < 5; ++i)
-        accumRGB += sampleBackdrop(center + taps[i] * offset, lod) * weights[i];
+    if (lod >= 1.0) {
+        float qlod = lod - 1.0;
+        for (int i = 0; i < 5; ++i)
+            accumRGB += textureLod(quarterLevel, center + taps[i] * offset, qlod).rgb * weights[i];
+        return accumRGB;
+    }
+    if (lod <= 0.0) {
+        for (int i = 0; i < 5; ++i)
+            accumRGB += textureLod(halfLevel, center + taps[i] * offset, 0.0).rgb * weights[i];
+        return accumRGB;
+    }
+    for (int i = 0; i < 5; ++i) {
+        vec2 uv = center + taps[i] * offset;
+        accumRGB += mix(textureLod(halfLevel, uv, 0.0).rgb, textureLod(quarterLevel, uv, 0.0).rgb, lod) * weights[i];
+    }
     return accumRGB;
 }
 
-float evaluateRimHighlight(GlassSurface surface) {
+float evaluateRimHighlight(float dist, float aaWidth, float coverage, vec2 normal, vec2 lit) {
     float height = rimGeometry.x;
     float amount = rimGeometry.w;
     if (height <= 0.0 || amount <= 0.0)
         return 0.0;
     float offset = rimGeometry.y;
-    float shifted = offset + surface.distance;
+    float shifted = offset + dist;
     float depth = -shifted;
-    float halfWidth = surface.aaWidth * 0.5;
+    float halfWidth = aaWidth * 0.5;
     bool exteriorStroke = (offset < 0.0) && (abs(height + offset) < 1e-3);
-    if (shifted >= halfWidth || (exteriorStroke ? (surface.coverage >= 1.0) : (depth >= height + halfWidth)))
+    if (shifted >= halfWidth || (exteriorStroke ? (coverage >= 1.0) : (depth >= height + halfWidth)))
         return 0.0;
-    float invWidth = 1.0 / surface.aaWidth;
+    float invWidth = 1.0 / aaWidth;
     float outerEdge = saturate(depth * invWidth + 0.5);
-    float innerEdge = 1.0 - surface.coverage;
+    float innerEdge = 1.0 - coverage;
     float radial = 1.0;
     if (!exteriorStroke) {
         innerEdge = saturate((height - depth) * invWidth + 0.5);
@@ -298,76 +296,35 @@ float evaluateRimHighlight(GlassSurface surface) {
     }
     float envelope = radial * innerEdge * outerEdge;
     float cosSpread = rimGeometry.z;
-    float alignment = abs(dot(directions.zw, surface.normal));
-    if (catchlight.x > 0.0) // even all round, for a direction would draw a long edge at once
-        alignment = mix(0.7, 1.0, max(surface.lit.x, surface.lit.y));
+    float alignment = catchlight.x > 0.0
+        ? mix(0.7, 1.0, max(lit.x, lit.y))
+        : abs(dot(directions.zw, normal));
     float lobe = saturate((alignment - cosSpread) / max(1.0 - cosSpread, kEps));
     return envelope * pow(lobe, 1.0 + amount);
 }
 
-float evaluateRingShadow(GlassSurface surface) {
+float evaluateRingShadow(vec2 v, float coverage) {
     float opacity = rimStyle.z;
     float interiorMask = rimStyle.w;
-    if (opacity <= 0.0 || (surface.coverage <= 0.0 && interiorMask >= 1.0))
+    if (opacity <= 0.0 || (coverage <= 0.0 && interiorMask >= 1.0))
         return 0.0;
+    float ringField = elementDistance(v + ringGeometry.xy * frame.w);
     float invRadius = 1.0 / max(ringGeometry.w, kEps);
-    float r0 = surface.ringField * invRadius;
+    float r0 = ringField * invRadius;
     float r1 = r0 + ringGeometry.z * invRadius;
-    float band = saturate(gaussianShadowFalloff(r0 * kInverseSqrt2) - gaussianShadowFalloff(r1 * kInverseSqrt2));
-    return opacity * band * mix(1.0, surface.coverage, interiorMask);
+    float z0 = r0 * kInverseSqrt2;
+    float z1 = r1 * kInverseSqrt2;
+    if (max(z0, z1) <= -2.0 || min(z0, z1) >= 2.0)
+        return 0.0;
+    float band = saturate(gaussianShadowFalloff(z0) - gaussianShadowFalloff(z1));
+    return opacity * band * mix(1.0, coverage, interiorMask);
 }
 
-vec3 evaluateFaceLayer(GlassSurface surface) {
-    if (surface.coverage <= 0.0)
-        return vec3(0.0);
-    float depth = -surface.distance;
-    float innerShift = bevelDisplacement(depth, 0.0, refraction.x, refraction.y);
-    float lod = blurSigmaToLod(evaluateLayeredBlurSigma(surface.distance + innerShift));
-    vec2 refractedUV = surface.sourceUV + innerShift * surface.uvAxis;
-    float amp = bevelDisplacement(depth, dispersion.z, dispersion.x, dispersion.y);
-    vec3 face = sampleSpectralDispersion(refractedUV, amp * dispersionAxisUV(surface.normal, directions.xy), lod);
-
-    float darken = blurFill.y;
-    float lighten = blurFill.z;
-    if (darken + lighten + blurFill.w > 0.0) {
-        vec3 fillRGB = sampleBackdrop(surface.sourceUV, blurSigmaToLod(blurFill.x));
-        vec3 blended = lighten * max(face, fillRGB) + darken * min(face, fillRGB) + (1.0 - darken - lighten) * face;
-        face = mix(blended, fillRGB, blurFill.w);
-    }
-
-    if (outerAndBlur.z > 0.0) {
-        float mixFactor = hermiteRamp(surface.distance, outerAndBlur.x, outerAndBlur.y);
-        if (mixFactor > 0.0) {
-            float outerShift = bevelDisplacement(depth, 0.0, refraction.z, refraction.w);
-            float outerSigma = evaluateLayeredBlurSigma(surface.distance + outerShift);
-            vec3 outerSample = sampleBackdrop(surface.sourceUV + outerShift * surface.uvAxis, blurSigmaToLod(outerSigma));
-            face = mix(face, outerSample, outerAndBlur.z * mixFactor);
-        }
-    }
-
-    if (vibrance.x > 0.0) // the white of light glass turns colors chalky
-        face = clamp(mix(vec3(dot(face, kRec709Luma)), face, vibrance.x), 0.0, 1.0);
-    face = mix(face, applyFaceTransfer(face), faceAndClamp.x);
-
-    if (bleedParams.w > 0.0) {
-        float band = hermiteRamp(surface.distance, bleedBand.x, bleedBand.y);
-        if (band > 0.0) {
-            float bleedShift = bevelDisplacement(depth, 0.0, bleedParams.x, bleedParams.y);
-            vec3 bleedSrc = sampleBackdrop(surface.sourceUV + bleedShift * surface.uvAxis, blurSigmaToLod(bleedParams.z));
-            vec3 bleedRGB = applyColorMatrix3x4(bleedSrc, bleedMatrix0, bleedMatrix1, bleedMatrix2);
-            float luma = saturate(dot(face, kRec709Luma));
-            float tone = bleedBand.z > 0.5 ? luma : (1.0 - luma);
-            face = mix(face, bleedRGB, band * (tone * tone * tone) * bleedParams.w);
-        }
-    }
-    return face;
-}
-
-vec4 applyRimLighting(vec4 composited, float highlight, GlassSurface surface) {
+vec4 applyRimLighting(vec4 composited, float highlight, vec2 sourceUV) {
     vec3 rgb = composited.rgb;
     vec3 backdrop = vec3(0.0);
     if (composited.a < 1.0) {
-        backdrop = sampleBackdrop(surface.sourceUV, 0.0);
+        backdrop = sampleBackdrop(sourceUV, 0.0);
         vec3 exterior = mix(backdrop, applyFaceTransfer(backdrop), faceAndClamp.x * highlight);
         rgb = exterior * (1.0 - composited.a) + composited.rgb;
     }
@@ -380,74 +337,79 @@ vec4 applyRimLighting(vec4 composited, float highlight, GlassSurface surface) {
 
 // ---- SDFEffect.glsl: the opposed key and fill lights of UiUi's second layer -
 
-float evaluateHighlightLobe(GlassSurface surface, vec2 direction, vec3 light, float curvature, bool usesStepCurvature) {
-    float depth = -surface.distance;
-    if (depth <= -surface.aaWidth || light.x <= 1e-4)
+float evaluateHighlightLobe(float depth, float aaWidth, vec2 normal, vec2 direction, vec3 light, float curvature, bool usesStepCurvature) {
+    if (depth <= -aaWidth || light.x <= 1e-4)
         return 0.0;
     float t = saturate(depth / light.x);
     // At 1.5x a pixel centre lies exactly one light height deep. The margin puts it past
     // the step on every side of the card, where the last bit would decide otherwise.
     float radial = usesStepCurvature ? mix((t < 0.999) ? 1.0 : 0.0, 1.0 - t, curvature) : (1.0 - t);
-    float edgeEnvelope = saturate(depth / surface.aaWidth + 0.5) * saturate((light.x - depth) / surface.aaWidth + 0.5);
-    float angular = saturate((dot(direction, surface.normal) - light.y) / max(1.0 - light.y, 1e-4));
+    float edgeEnvelope = saturate(depth / aaWidth + 0.5) * saturate((light.x - depth) / aaWidth + 0.5);
+    float angular = saturate((dot(direction, normal) - light.y) / max(1.0 - light.y, 1e-4));
     float lobe = radial * edgeEnvelope * angular;
     return lobe / max((1.0 - lobe) * light.z + 1.0, 1e-4);
 }
 
-float evaluateKeyFillHighlight(GlassSurface surface) {
-    // Under our point light every edge faces it, and `near` alone says how much arrives.
-    vec2 key = catchlight.x > 0.0 ? surface.normal : directions.zw;
-    float near = catchlight.x > 0.0 ? max(surface.lit.x, surface.lit.y) : 1.0;
-    return near * saturate(evaluateHighlightLobe(surface, key, keyLight.xyz, keyLight.w, true)
-                  + evaluateHighlightLobe(surface, -key, keyLight.xyz, keyLight.w, true)
-                  + evaluateHighlightLobe(surface, key, diffuseLight.xyz, keyLight.w, false)
-                  + evaluateHighlightLobe(surface, -key, diffuseLight.xyz, keyLight.w, false));
+float evaluateKeyFillHighlight(float depth, float aaWidth, vec2 normal, vec2 lit) {
+    if (depth <= -aaWidth || depth >= max(keyLight.x, diffuseLight.x) + aaWidth * 0.5)
+        return 0.0;
+    if (catchlight.x > 0.0) {
+        float near = max(lit.x, lit.y);
+        return near * saturate(evaluateHighlightLobe(depth, aaWidth, normal, normal, keyLight.xyz, keyLight.w, true)
+                             + evaluateHighlightLobe(depth, aaWidth, normal, normal, diffuseLight.xyz, keyLight.w, false));
+    }
+    vec2 key = directions.zw;
+    return saturate(evaluateHighlightLobe(depth, aaWidth, normal, key, keyLight.xyz, keyLight.w, true)
+                  + evaluateHighlightLobe(depth, aaWidth, normal, -key, keyLight.xyz, keyLight.w, true)
+                  + evaluateHighlightLobe(depth, aaWidth, normal, key, diffuseLight.xyz, keyLight.w, false)
+                  + evaluateHighlightLobe(depth, aaWidth, normal, -key, diffuseLight.xyz, keyLight.w, false));
 }
 
 // highlightVibrancy: luminance gain 0.912, chroma gain 1.1765, bias 0.147, limited to white.
 vec4 applyHighlightVibrancy(vec4 color, float highlight) {
+    if (highlight <= 0.0)
+        return color;
     vec3 lifted = 1.1765 * color.rgb + (0.912 - 1.1765) * dot(color.rgb, kRec709Luma) + 0.147 * color.a;
     return vec4(mix(color.rgb, clamp(lifted, vec3(0.0), vec3(color.a)), highlight), color.a);
 }
 
 // ---- the bevel catchlight: ours, not IPR's ---------------------------------
 
-// How much of a light `at` (points from the center) reaches the outline at q. A straight
-// edge lights up before the light only and fades along its length, however long it is.
-float pointLight(vec2 q, vec2 normal, vec2 at) {
-    vec2 halfSize = shape0.zw / frame.w, away = at - q;
-    float beyond = abs(dot(away, normal)), along = dot(away, vec2(-normal.y, normal.x));
+// How much of a light at distance `beyond` (normal) and `along` (tangent) reaches the outline.
+// How much of a light at distance `beyond` (normal) and `along` (tangent) reaches the outline.
+float pointLightTerm(float beyond, float along2, float side) {
     float rise = min(beyond, 120.0) + spot.z;
-    float squared = rise * rise / (rise * rise + along * along);
-    float dim = 1.0 + pow(max(beyond - spot.w, 0.0) / spot.z, 2.0);
-    float side = smoothstep(-0.3, 0.3, dot(at, normal) / dot(halfSize, abs(normal)));
+    float rise2 = rise * rise;
+    float squared = rise2 / (rise2 + along2);
+    float excess = max(beyond - spot.w, 0.0) / spot.z;
+    float dim = 1.0 + excess * excess;
     return squared * squared * side / (dim * dim);
 }
 
 // White over the bevel, brighter toward the light than where it leaves the glass. A crisp core
 // and a sheen that ends 3.5 px deep, 1.5 px (UiUi's one point) wide at half height.
-vec4 applyBevelCatchlight(vec4 color, GlassSurface surface) {
-    float depth = -surface.distance * frame.w / catchlight.w;
+vec4 applyBevelCatchlight(vec4 color, float dist, float aaWidth, float coverage, vec2 lit, float along) {
+    float depth = -dist * frame.w / catchlight.w;
     if (depth > 16.0 || catchlight.x <= 0.0)
         return color;
-    float toward = surface.lit.x, across = surface.lit.y * (1.0 - toward);
+    float toward = lit.x, across = lit.y * (1.0 - toward);
     vec3 white = catchlight.xyz;
 
-    float outline = saturate((1.0 - surface.distance * frame.w) / (surface.aaWidth * frame.w) + 0.5) * (1.0 - surface.coverage);
+    float outline = saturate((1.0 - dist * frame.w) / (aaWidth * frame.w) + 0.5) * (1.0 - coverage);
     float lip = outline * (contour.x * toward + contour.y * across);
     float fade = 1.0 - saturate(depth / 16.0); // long and without an end: a narrow one reads as a second border
     float behind = smoothstep(1.2, 3.5, depth) * fade * fade;
     float shade = contour.w * behind * (toward + 0.4 * across);
-    float ink = saturate(lip + shade * surface.coverage);
+    float ink = saturate(lip + shade * coverage);
     color = vec4(color.rgb * (1.0 - ink), color.a + (1.0 - color.a) * ink);
 
     // White on white paper does not show, so there the light splits: blue on one side of the
     // pointer, pink on the other. Only near it, a far one leaves no color.
     if (contour.z > 0.0) {
-        vec3 tint = mix(vec3(0.36, 0.70, 1.0), vec3(1.0, 0.50, 0.74), smoothstep(-55.0, 55.0, surface.along));
+        vec3 tint = mix(vec3(0.36, 0.70, 1.0), vec3(1.0, 0.50, 0.74), smoothstep(-55.0, 55.0, along));
         float band = smoothstep(0.6, 2.0, depth) * (1.0 - smoothstep(2.0, 8.0, depth));
         float close = 1.0 - smoothstep(10.0, 90.0, spot.w);
-        color = mix(color, vec4(tint, 1.0), contour.z * toward * band * close * surface.coverage);
+        color = mix(color, vec4(tint, 1.0), contour.z * toward * band * close * coverage);
     }
 
     float core = 1.0 - smoothstep(0.8, 2.1, depth);
@@ -455,46 +417,315 @@ vec4 applyBevelCatchlight(vec4 color, GlassSurface surface) {
     float gleam = (0.7 * core + 0.3 * sheen) * (white.z + (white.x - white.z) * toward + (white.y - white.z) * across);
     // The light carries some of the color it leaves the glass with. Gray stays white.
     vec3 hue = (color.rgb + 0.1) / (max(color.r, max(color.g, color.b)) + 0.1);
-    return mix(color, vec4(mix(vec3(1.0), hue, 0.4), 1.0), gleam * surface.coverage);
+    return mix(color, vec4(mix(vec3(1.0), hue, 0.4), 1.0), gleam * coverage);
 }
 
 void main() {
     vec2 p = gl_FragCoord.xy - frame.xy;
     vec2 v = p - shape0.xy;
-    Field field = element(v);
-    // fwidth() of the distance, exact at the seams between two damage rectangles too.
-    float fw = (abs(field.gradient.x) + abs(field.gradient.y)) / frame.w;
-    GlassSurface surface;
-    surface.sourceUV = (sourceMap.xy + p * sourceMap.zw) / vec2(textureSize(halfLevel, 0));
-    surface.distance = field.distance;
-    surface.aaWidth = fw;
-    surface.normal = field.normal;
-    surface.coverage = saturate(-field.distance / fw + 0.5);
-    surface.uvAxis = projectNormalToUV(field.normal);
-    surface.ringField = rimStyle.z > 0.0 ? element(v + ringGeometry.xy * frame.w).distance : 0.0;
+    vec2 halfSize = shape0.zw;
+    float r = min(shape1.x, min(halfSize.x, halfSize.y));
+    vec2 q = abs(v) - halfSize + r;
+    vec2 grad = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+    float dPx = max(q.x, q.y) - r;
+    if (min(q.x, q.y) > 0.0) {
+        dPx = lpNorm(q, grad) - r;
+        float slope = inversesqrt(max(dot(grad, grad), 0.25));
+        dPx *= slope;
+        grad = normalize(grad);
+    }
+    grad *= vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
 
-    vec2 q = v / frame.w;
-    // Light that crosses the glass leaves straight across, so it moves along with the
-    // pointer, and every 90 points of glass halve it: a bar shows it, a sheet does not.
-    float thickness = 2.0 * dot(shape0.zw / frame.w, abs(field.gradient));
-    surface.lit = vec2(pointLight(q, field.gradient, spot.xy),
-                       pointLight(q, field.gradient, reflect(spot.xy, field.gradient)) * exp2(-thickness / 90.0));
-    surface.along = dot(q - spot.xy, vec2(-field.gradient.y, field.gradient.x));
-    surface.lit *= 1.0 - 0.5 * smoothstep(20.0, 120.0, spot.w); // half is left for a far pointer
+    float dist = dPx / frame.w;
+    float depth = -dist;
+    float fw = (abs(grad.x) + abs(grad.y)) / frame.w;
+    vec2 halfTexSize = vec2(textureSize(halfLevel, 0));
+    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) / halfTexSize;
 
-    float highlight = evaluateRimHighlight(surface);
-    float ring = evaluateRingShadow(surface);
+    float lightReach = max(catchlight.x > 0.0 ? 16.0 * catchlight.w / frame.w : 0.0,
+                           max(max(keyLight.x, diffuseLight.x), max(0.0, rimGeometry.x + rimGeometry.y)) + 0.5 * fw);
+    float ringReach = 0.0;
+    bool ringFree = rimStyle.z <= 0.0;
+    if (!ringFree) {
+        float ringShift = max(abs(ringGeometry.x), abs(ringGeometry.y));
+        ringReach = 2.8284272 * max(ringGeometry.w, kEps) + max(ringGeometry.z, 0.0) + ringShift;
+        ringFree = depth > ringReach && max(q.x, q.y) <= -ringShift * frame.w;
+    }
+
+    float coverage = depth >= 0.5 * fw ? 1.0 : saturate(depth / fw + 0.5);
+    bool flatInterior = depth > lightReach && ringFree;
+
+    // Evaluate face layer once (shared between interior fast path and bevel/rim path).
+    vec3 face = vec3(0.0);
+    bool haveNormal = false;
+    vec2 normal = grad;
+    vec2 uvAxis = vec2(0.0);
+    if (coverage > 0.0) {
+        float innerShift = bevelDisplacement(depth, 0.0, refraction.x, refraction.y);
+        float amp = bevelDisplacement(depth, dispersion.z, dispersion.x, dispersion.y);
+        float lod = blurSigmaToLod(evaluateLayeredBlurSigma(dist + innerShift));
+        if (innerShift != 0.0 || amp != 0.0) {
+            normal = ovalizeNormal(v, grad);
+            uvAxis = projectNormalToUV(normal, halfTexSize);
+            haveNormal = true;
+            vec2 refractedUV = sourceUV + innerShift * uvAxis;
+            if (amp != 0.0) {
+                vec2 tangent = vec2(-normal.y, normal.x);
+                vec2 dispAxis = projectNormalToUV(tangent * directions.x + normal * directions.y, halfTexSize);
+                face = sampleSpectralDispersion(refractedUV, amp * dispAxis, lod);
+            } else {
+                face = sampleBackdrop(refractedUV, lod);
+            }
+        } else {
+            face = sampleBackdrop(sourceUV, lod);
+        }
+
+        float darken = blurFill.y;
+        float lighten = blurFill.z;
+        if (darken + lighten + blurFill.w > 0.0) {
+            vec3 fillRGB = sampleBackdrop(sourceUV, blurSigmaToLod(blurFill.x));
+            vec3 blended = lighten * max(face, fillRGB) + darken * min(face, fillRGB) + (1.0 - darken - lighten) * face;
+            face = mix(blended, fillRGB, blurFill.w);
+        }
+
+        if (!flatInterior && outerAndBlur.z > 0.0) {
+            float mixFactor = hermiteRamp(dist, outerAndBlur.x, outerAndBlur.y);
+            if (mixFactor > 0.0) {
+                if (!haveNormal) {
+                    normal = ovalizeNormal(v, grad);
+                    uvAxis = projectNormalToUV(normal, halfTexSize);
+                    haveNormal = true;
+                }
+                float outerShift = bevelDisplacement(depth, 0.0, refraction.z, refraction.w);
+                float outerSigma = evaluateLayeredBlurSigma(dist + outerShift);
+                vec3 outerSample = sampleBackdrop(sourceUV + outerShift * uvAxis, blurSigmaToLod(outerSigma));
+                face = mix(face, outerSample, outerAndBlur.z * mixFactor);
+            }
+        }
+
+        if (vibrance.x > 0.0) // the white of light glass turns colors chalky
+            face = clamp(mix(vec3(dot(face, kRec709Luma)), face, vibrance.x), 0.0, 1.0);
+        face = mix(face, applyFaceTransfer(face), faceAndClamp.x);
+
+        if (bleedParams.w > 0.0) {
+            float band = hermiteRamp(dist, bleedBand.x, bleedBand.y);
+            if (band > 0.0) {
+                float bleedShift = bevelDisplacement(depth, 0.0, bleedParams.x, bleedParams.y);
+                vec2 bleedUV = sourceUV;
+                if (bleedShift != 0.0) {
+                    if (!haveNormal) {
+                        normal = ovalizeNormal(v, grad);
+                        uvAxis = projectNormalToUV(normal, halfTexSize);
+                        haveNormal = true;
+                    }
+                    bleedUV = sourceUV + bleedShift * uvAxis;
+                }
+                vec3 bleedSrc = sampleBackdrop(bleedUV, blurSigmaToLod(bleedParams.z));
+                vec3 bleedRGB = applyColorMatrix3x4(bleedSrc, bleedMatrix0, bleedMatrix1, bleedMatrix2);
+                float luma = saturate(dot(face, kRec709Luma));
+                float tone = bleedBand.z > 0.5 ? luma : (1.0 - luma);
+                face = mix(face, bleedRGB, band * (tone * tone * tone) * bleedParams.w);
+            }
+        }
+
+        if (flatInterior) {
+            vec4 outColor = shape1.z * clamp(vec4(face, 1.0), 0.0, 1.0);
+            fragColor = outColor;
+            mirrorColor = outColor;
+            return;
+        }
+    }
+
+    if (!haveNormal)
+        normal = ovalizeNormal(v, grad);
+
+    vec2 lit = vec2(0.0);
+    float along = 0.0;
+    if (catchlight.x > 0.0 && depth <= lightReach) {
+        vec2 qp = v / frame.w;
+        vec2 halfPt = halfSize / frame.w;
+        float halfThick = dot(halfPt, abs(grad));
+        float spotN = dot(spot.xy, grad);
+        along = dot(qp - spot.xy, vec2(-grad.y, grad.x));
+        float along2 = along * along;
+        float side1 = smoothstep(-0.3, 0.3, spotN / halfThick);
+        float side2 = smoothstep(-0.3, 0.3, dot(reflect(spot.xy, grad), grad) / halfThick);
+        float l0 = side1 > 0.0 ? pointLightTerm(abs(dot(spot.xy - qp, grad)), along2, side1) : 0.0;
+        float l1 = side2 > 0.0 ? pointLightTerm(abs(dot(reflect(spot.xy, grad) - qp, grad)), along2, side2) * exp2(-2.0 * halfThick / 90.0) : 0.0;
+        lit = vec2(l0, l1) * (1.0 - 0.5 * smoothstep(20.0, 120.0, spot.w));
+    }
+
+    float highlight = evaluateRimHighlight(dist, fw, coverage, normal, lit);
+    float ring = ringFree ? 0.0 : evaluateRingShadow(v, coverage);
     vec4 color = vec4(0.0);
-    if (surface.coverage > 0.0 || highlight >= kEps || ring >= kEps) {
-        color = vec4(evaluateFaceLayer(surface), 1.0) * surface.coverage;
+    if (coverage > 0.0 || highlight >= kEps || ring >= kEps) {
+        color = vec4(face, 1.0) * coverage;
         color = color * (1.0 - ring) + vec4(0.0, 0.0, 0.0, ring);
         if (highlight > kEps)
-            color = applyRimLighting(color, highlight, surface);
-        color = applyHighlightVibrancy(color, evaluateKeyFillHighlight(surface));
+            color = applyRimLighting(color, highlight, sourceUV);
+        color = applyHighlightVibrancy(color, evaluateKeyFillHighlight(depth, fw, normal, lit));
     }
-    color = applyBevelCatchlight(color, surface);
+    color = applyBevelCatchlight(color, dist, fw, coverage, lit, along);
     fragColor = shape1.z * clamp(color, 0.0, 1.0);
     mirrorColor = fragColor;
+}
+)";
+
+// Slim shader for the flat interior rectangle of a card (strictly deeper than bevel,
+// dispersion, outer refraction, ring shadow, key/fill highlights, and catchlight).
+// Keeps register pressure low for high Intel Xe3 EU occupancy while producing identical
+// results to `finish`.
+inline constexpr char interior[] = R"(
+precision highp float;
+uniform sampler2D halfLevel;
+uniform sampler2D quarterLevel;
+uniform highp vec2 extent;
+uniform vec4 u[29];
+uniform vec4 aux; // fillLod, bleedLod, invHalfTex.x, invHalfTex.y
+#define frame         u[0]
+#define shape0        u[1]
+#define shape1        u[2]
+#define sourceMap     u[3]
+#define outerAndBlur  u[5]
+#define blurDistances u[6]
+#define blurWidths    u[7]
+#define blurFill      u[8]
+#define faceMatrix0   u[9]
+#define faceMatrix1   u[10]
+#define faceMatrix2   u[11]
+#define faceAndClamp  u[12]
+#define bleedMatrix0  u[13]
+#define bleedMatrix1  u[14]
+#define bleedMatrix2  u[15]
+#define bleedParams   u[16]
+#define bleedBand     u[17]
+#define vibrance      u[28]
+layout(location = 0) out vec4 fragColor;
+layout(location = 1) out vec4 mirrorColor;
+
+const float kEps = 1e-6;
+const vec3 kRec709Luma = vec3(0.2126, 0.7152, 0.0722);
+
+float saturate(float v) { return clamp(v, 0.0, 1.0); }
+
+float blurSigmaToLod(float sigma) {
+    if (sigma <= 0.0)
+        return max(0.0, 0.5 * log2(faceAndClamp.z));
+    return 0.5 * log2(max(1.0, faceAndClamp.z + (12.0 / 11.0) * sigma * sigma));
+}
+
+float evaluateLayeredBlurSigma(float d) {
+    vec4 dists = blurDistances, widths = blurWidths;
+    float w = widths.x;
+    if (d > dists.x) {
+        if (d < dists.y) {
+            float span = dists.y - dists.x;
+            w = span > kEps ? mix(widths.x, widths.y, (d - dists.x) / span) : widths.y;
+        } else if (d < dists.z) {
+            float span = dists.z - dists.y;
+            w = span > kEps ? mix(widths.y, widths.z, (d - dists.y) / span) : widths.z;
+        } else if (d < dists.w) {
+            float span = dists.w - dists.z;
+            w = span > kEps ? mix(widths.z, widths.w, (d - dists.z) / span) : widths.w;
+        } else {
+            w = widths.w;
+        }
+    }
+    return outerAndBlur.w * w;
+}
+
+vec3 sampleBackdrop(vec2 uv, float lod) {
+#if LG_QUARTER_ONLY
+    return textureLod(quarterLevel, uv, lod - 1.0).rgb;
+#else
+    if (frame.z < 0.0)
+        return vec3(faceAndClamp.w);
+    if (lod >= 1.0)
+        return textureLod(quarterLevel, uv, lod - 1.0).rgb;
+    vec3 fine = textureLod(halfLevel, uv, 0.0).rgb;
+    return lod > 0.0 ? mix(fine, textureLod(quarterLevel, uv, 0.0).rgb, lod) : fine;
+#endif
+}
+
+vec3 applyColorMatrix3x4(vec3 rgb, vec4 row0, vec4 row1, vec4 row2) {
+    return vec3(dot(rgb, row0.xyz), dot(rgb, row1.xyz), dot(rgb, row2.xyz)) + vec3(row0.w, row1.w, row2.w);
+}
+
+float hermiteRamp(float x, float edge0, float edge1) {
+    float span = edge1 - edge0;
+    if (abs(span) < kEps)
+        return x >= edge0 ? 1.0 : 0.0;
+    float t = saturate((x - edge0) / span);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+void main() {
+    vec2 p = gl_FragCoord.xy - frame.xy;
+    vec2 v = p - shape0.xy;
+    vec2 halfSize = shape0.zw;
+    float r = min(shape1.x, min(halfSize.x, halfSize.y));
+    vec2 q = abs(v) - halfSize + r;
+    bool useX = q.x > q.y;
+    float dist = ((useX ? q.x : q.y) - r) / frame.w;
+    float depth = -dist;
+    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) / aux.zw;
+
+    float lod = blurSigmaToLod(evaluateLayeredBlurSigma(dist));
+    vec3 face = sampleBackdrop(sourceUV, lod);
+
+#if !LG_PLAIN_INTERIOR
+    float darken = blurFill.y;
+    float lighten = blurFill.z;
+    if (darken + lighten + blurFill.w > 0.0) {
+        vec3 fillRGB = sampleBackdrop(sourceUV, blurSigmaToLod(blurFill.x));
+        vec3 blended = lighten * max(face, fillRGB) + darken * min(face, fillRGB) + (1.0 - darken - lighten) * face;
+        face = mix(blended, fillRGB, blurFill.w);
+    }
+#endif
+
+    if (vibrance.x > 0.0)
+        face = clamp(mix(vec3(dot(face, kRec709Luma)), face, vibrance.x), 0.0, 1.0);
+    if (faceAndClamp.x > 0.0) {
+        vec3 rolled = face;
+        if (faceAndClamp.y < 0.9999) {
+            float luma = max(dot(face, kRec709Luma), 0.0);
+            rolled *= faceAndClamp.y / max(faceAndClamp.y + (1.0 - faceAndClamp.y) * luma, kEps);
+        }
+        vec3 transferred = applyColorMatrix3x4(rolled, faceMatrix0, faceMatrix1, faceMatrix2);
+        face = mix(face, transferred, faceAndClamp.x);
+    }
+
+#if !LG_PLAIN_INTERIOR
+    if (bleedParams.w > 0.0) {
+        float band = hermiteRamp(dist, bleedBand.x, bleedBand.y);
+        if (band > 0.0) {
+            vec2 bleedUV = sourceUV;
+            if (bleedParams.x != 0.0 && depth < bleedParams.y && bleedParams.y > 0.0) {
+                float t = saturate(depth / bleedParams.y);
+                float bleedShift = bleedParams.x * (1.0 - sqrt(max(0.0, t * (2.0 - t))));
+                vec2 grad = useX ? vec2(v.x >= 0.0 ? 1.0 : -1.0, 0.0) : vec2(0.0, v.y >= 0.0 ? 1.0 : -1.0);
+                vec2 normal = grad;
+                if (shape1.w > 0.0) {
+                    vec2 ellipse = vec2(v.x, halfSize.x * v.y / max(halfSize.y, kEps));
+                    float squared = dot(ellipse, ellipse);
+                    vec2 mixed = mix(grad, squared > 0.0 ? ellipse * inversesqrt(squared) : grad, shape1.w);
+                    float mixedSquared = dot(mixed, mixed);
+                    normal = mixedSquared > kEps ? mixed * inversesqrt(mixedSquared) : grad;
+                }
+                bleedUV = sourceUV + bleedShift * (normal * frame.w * sourceMap.zw / aux.zw);
+            }
+            vec3 bleedSrc = sampleBackdrop(bleedUV, blurSigmaToLod(bleedParams.z));
+            vec3 bleedRGB = applyColorMatrix3x4(bleedSrc, bleedMatrix0, bleedMatrix1, bleedMatrix2);
+            float luma = saturate(dot(face, kRec709Luma));
+            float tone = bleedBand.z > 0.5 ? luma : (1.0 - luma);
+            face = mix(face, bleedRGB, band * (tone * tone * tone) * bleedParams.w);
+        }
+    }
+#endif
+
+    vec4 outColor = shape1.z * clamp(vec4(face, 1.0), 0.0, 1.0);
+    fragColor = outColor;
+    mirrorColor = outColor;
 }
 )";
 

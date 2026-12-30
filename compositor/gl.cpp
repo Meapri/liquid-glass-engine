@@ -4,6 +4,8 @@
 
 #include <GLES3/gl32.h>
 
+#include <cmath>
+
 namespace lumen::glass {
 
 namespace {
@@ -11,6 +13,54 @@ constexpr std::array<GLenum, 5> caps{GL_SCISSOR_TEST, GL_BLEND, GL_STENCIL_TEST,
 
 void drainErrors() noexcept { // bounded: a lost context reports forever
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
+}
+
+// Conservative integer rectangle strictly deeper than corner radii, inner/outer refraction,
+// dispersion, ring shadow, rim/key/fill highlights, and bevel catchlight.
+Rect interiorRect(const FinishBlock& b, Rect paint) noexcept {
+    const auto& shape0 = b.v[FinishBlock::shape0];
+    const auto& shape1 = b.v[FinishBlock::shape1];
+    const auto& refr = b.v[FinishBlock::refraction];
+    const auto& outer = b.v[FinishBlock::outerAndBlur];
+    const auto& disp = b.v[FinishBlock::dispersion];
+    const auto& rimGeo = b.v[FinishBlock::rimGeometry];
+    const auto& rimSt = b.v[FinishBlock::rimStyle];
+    const auto& ringGeo = b.v[FinishBlock::ringGeometry];
+    const auto& keyL = b.v[FinishBlock::keyLight];
+    const auto& diffL = b.v[FinishBlock::diffuseLight];
+    const auto& catchL = b.v[FinishBlock::catchlight];
+    const float scale = b.v[FinishBlock::frame][3];
+    if (!(scale > 0.0F))
+        return {};
+    const float r = std::min(shape1[0], std::min(shape0[2], shape0[3]));
+    float inset = r + 1.5F;
+    if (refr[0] != 0.0F)
+        inset = std::max(inset, std::max(0.0F, refr[1]) * scale + 1.5F);
+    if (disp[0] != 0.0F)
+        inset = std::max(inset, std::max(0.0F, disp[1] + disp[2]) * scale + 1.5F);
+    if (outer[2] > 0.0F) {
+        if (outer[1] < outer[0])
+            return {};
+        inset = std::max(inset, std::max(0.0F, -outer[0]) * scale + 1.5F);
+    }
+    inset = std::max(inset, std::max(0.0F, rimGeo[0] + rimGeo[1]) * scale + 2.0F);
+    inset = std::max(inset, std::max(keyL[0], diffL[0]) * scale + 2.0F);
+    if (catchL[0] > 0.0F)
+        inset = std::max(inset, 16.0F * catchL[3] + 1.5F);
+    if (rimSt[2] > 0.0F) {
+        const float ringShift = std::max(std::abs(ringGeo[0]), std::abs(ringGeo[1]));
+        inset = std::max(inset, r + ringShift * scale + 1.5F);
+        const float ringReach = 2.8284272F * std::max(ringGeo[3], 1e-6F) + std::max(ringGeo[2], 0.0F) + ringShift;
+        inset = std::max(inset, ringReach * scale + 1.5F);
+    }
+    const double cx = static_cast<double>(paint.x0) + shape0[0], cy = static_cast<double>(paint.y0) + shape0[1];
+    const auto bound = [](double v) {
+        constexpr double limit = maxExtent * 2.0;
+        return static_cast<i32>(std::clamp(v, -limit, limit));
+    };
+    return Rect{bound(std::ceil(cx - shape0[2] + inset)), bound(std::ceil(cy - shape0[3] + inset)),
+                bound(std::floor(cx + shape0[2] - inset)), bound(std::floor(cy + shape0[3] - inset))}
+        .clip(paint);
 }
 } // namespace
 
@@ -23,7 +73,6 @@ StateGuard::StateGuard() noexcept {
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao_);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_);
     glGetIntegerv(GL_VIEWPORT, viewport_.data());
-    glGetIntegerv(GL_SCISSOR_BOX, scissor_.data());
     glGetIntegerv(GL_BLEND_SRC_RGB, &blend_[0]);
     glGetIntegerv(GL_BLEND_DST_RGB, &blend_[1]);
     glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend_[2]);
@@ -39,32 +88,40 @@ StateGuard::StateGuard() noexcept {
     }
     for (std::size_t i = 0; i < caps.size(); ++i) {
         caps_[i] = glIsEnabled(caps[i]);
-        glDisable(caps[i]);
+        if (caps_[i])
+            glDisable(caps[i]);
     }
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    maskModified_ = !(mask_[0] && mask_[1] && mask_[2] && mask_[3]);
+    if (maskModified_)
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
 StateGuard::~StateGuard() {
-    for (u32 i = 0; i < texture_.size(); ++i) {
+    for (u32 i = static_cast<u32>(texture_.size()); i-- > 0;) {
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_[i]));
         glBindSampler(i, static_cast<GLuint>(sampler_[i]));
     }
-    glActiveTexture(static_cast<GLenum>(unit_));
+    if (unit_ != GL_TEXTURE0)
+        glActiveTexture(static_cast<GLenum>(unit_));
     glUseProgram(static_cast<GLuint>(program_));
     glBindVertexArray(static_cast<GLuint>(vao_));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_));
     glViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3]);
-    glScissor(scissor_[0], scissor_[1], scissor_[2], scissor_[3]);
-    glBlendEquationSeparate(static_cast<GLenum>(equation_[0]), static_cast<GLenum>(equation_[1]));
-    glBlendFuncSeparate(static_cast<GLenum>(blend_[0]), static_cast<GLenum>(blend_[1]), static_cast<GLenum>(blend_[2]),
-                        static_cast<GLenum>(blend_[3]));
-    glColorMask(mask_[0], mask_[1], mask_[2], mask_[3]);
-    for (std::size_t i = 0; i < caps.size(); ++i)
+    if (equation_[0] != GL_FUNC_ADD || equation_[1] != GL_FUNC_ADD)
+        glBlendEquationSeparate(static_cast<GLenum>(equation_[0]), static_cast<GLenum>(equation_[1]));
+    if (blend_[0] != GL_ONE || blend_[1] != GL_ONE_MINUS_SRC_ALPHA ||
+        blend_[2] != GL_ONE || blend_[3] != GL_ONE_MINUS_SRC_ALPHA)
+        glBlendFuncSeparate(static_cast<GLenum>(blend_[0]), static_cast<GLenum>(blend_[1]), static_cast<GLenum>(blend_[2]),
+                            static_cast<GLenum>(blend_[3]));
+    if (maskModified_)
+        glColorMask(mask_[0], mask_[1], mask_[2], mask_[3]);
+    for (std::size_t i = 0; i < caps.size(); ++i) {
         if (caps_[i])
             glEnable(caps[i]);
-        else
-            glDisable(caps[i]);
+        else if (caps[i] == GL_BLEND)
+            glDisable(GL_BLEND);
+    }
 }
 
 GlesPipeline::~GlesPipeline() {
@@ -72,7 +129,7 @@ GlesPipeline::~GlesPipeline() {
     for (auto& p : finish_)
         if (p.id)
             glDeleteProgram(p.id);
-    for (const u32 id : {capture_.id, binomial_.id})
+    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id})
         if (id)
             glDeleteProgram(id);
     for (const u32 id : {linear_, trilinear_})
@@ -85,7 +142,7 @@ GlesPipeline::~GlesPipeline() {
 void GlesPipeline::loseContext() noexcept {
     pool.forget();
     finish_ = {};
-    capture_ = binomial_ = {};
+    interior_ = interiorQuarter_ = interiorPlain_ = capture_ = binomial_ = {};
     vao_ = linear_ = trilinear_ = 0;
 }
 
@@ -141,6 +198,7 @@ bool GlesPipeline::build(Program& out, const char* fragment, const std::string& 
     p.window = glGetUniformLocation(p.id, "window");
     p.origin = glGetUniformLocation(p.id, "origin");
     p.block = glGetUniformLocation(p.id, "u");
+    p.aux = glGetUniformLocation(p.id, "aux");
     glUseProgram(p.id);
     glUniform1i(glGetUniformLocation(p.id, "source"), 0);
     glUniform1i(glGetUniformLocation(p.id, "halfLevel"), 0);
@@ -163,7 +221,10 @@ bool GlesPipeline::objects() noexcept {
             glSamplerParameteri(*sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         }
     return vao_ && linear_ && trilinear_ && (capture_.id || build(capture_, shaders::down, "#define LG_CAPTURE 1\n")) &&
-        (binomial_.id || build(binomial_, shaders::down, "#define LG_CAPTURE 0\n"));
+        (binomial_.id || build(binomial_, shaders::down, "#define LG_CAPTURE 0\n")) &&
+        (interior_.id || build(interior_, shaders::interior, "#define LG_QUARTER_ONLY 0\n#define LG_PLAIN_INTERIOR 0\n")) &&
+        (interiorQuarter_.id || build(interiorQuarter_, shaders::interior, "#define LG_QUARTER_ONLY 1\n#define LG_PLAIN_INTERIOR 0\n")) &&
+        (interiorPlain_.id || build(interiorPlain_, shaders::interior, "#define LG_QUARTER_ONLY 0\n#define LG_PLAIN_INTERIOR 1\n"));
 }
 
 bool GlesPipeline::prepare(u32 variant) noexcept {
@@ -277,27 +338,46 @@ Result GlesPipeline::downQuarter(const Level& half, const Level& quarter) noexce
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
     const u32 mips = Pool::quarterMips(quarter.width * 4ULL, quarter.height * 4ULL);
-    for (u32 mip = 1; mip < mips; ++mip) {
+    if (mips > 1) {
+        const GLenum attachment = GL_COLOR_ATTACHMENT0;
         glBindTexture(GL_TEXTURE_2D, quarter.texture);
-        // Reading level n - 1 while drawing to n is defined only with n out of the sampler's reach,
-        // whatever framebuffer holds it. Mesa also turns compression off for an overlap.
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, static_cast<GLint>(mip - 1));
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mip - 1));
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, quarter.mipFbos[mip - 1]);
-        draw(binomial_, quarter.texture, quarter.width >> mip, quarter.height >> mip);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        for (u32 mip = 1; mip < mips; ++mip) {
+            // Reading level n - 1 while drawing to n is defined only with n out of the sampler's reach,
+            // whatever framebuffer holds it. Mesa also turns compression off for an overlap.
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, static_cast<GLint>(mip - 1));
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mip - 1));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, quarter.mipFbos[mip - 1]);
+            const u32 mw = quarter.width >> mip, mh = quarter.height >> mip;
+            const auto fw = static_cast<float>(mw), fh = static_cast<float>(mh);
+            glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &attachment);
+            glViewport(0, 0, static_cast<GLsizei>(mw), static_cast<GLsizei>(mh));
+            glUniform4f(binomial_.rect, 0, 0, fw, fh);
+            glUniform2f(binomial_.extent, fw, fh);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mips - 1));
     }
-    glBindTexture(GL_TEXTURE_2D, quarter.texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mips - 1));
     return passed();
 }
 
 Result GlesPipeline::finish(const Target& target, const Island& island, const Pyramid& levels) noexcept {
-    auto block = finishBlock(island.lens, palettes_.get(island.lens.paletteRevision), island.paint, island.key.tile, view);
+    return finishWithBlock(target, island, levels,
+                           finishBlock(island.lens, palettes_.get(island.lens.paletteRevision), island.paint, island.key.tile, view));
+}
+
+Result GlesPipeline::finishWithBlock(const Target& target, const Island& island, const Pyramid& levels, FinishBlock block) noexcept {
     const auto& p = finish_[block.variant];
     if (!p.id || !target.fbo || target.width <= 0 || target.height <= 0)
         return Result::unavailable;
+    bool any = false;
+    for (const auto& r : target.repaint)
+        if (!r.clip(island.paint).empty()) {
+            any = true;
+            break;
+        }
+    if (!any)
+        return passed();
     const bool plate = !levels.lease;
     if (plate)
         block = plateBlock(block);
@@ -314,18 +394,100 @@ Result GlesPipeline::finish(const Target& target, const Island& island, const Py
         glBindSampler(i, i ? trilinear_ : linear_);
     }
     glBindVertexArray(vao_);
-    glUseProgram(p.id);
-    glUniform2f(p.extent, static_cast<float>(target.width), static_cast<float>(target.height));
-    glUniform4fv(p.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
-    bool drawn = false;
-    for (const auto& r : target.repaint) {
-        const Rect b = r.clip(island.paint);
-        if (b.empty())
-            continue;
-        glUniform4f(p.rect, static_cast<float>(b.x0), static_cast<float>(b.y0), static_cast<float>(b.x1), static_cast<float>(b.y1));
+
+    const Rect inner = interior_.id && (!plate ? (levels.half.width > 0 && levels.half.height > 0) : true)
+        ? interiorRect(block, island.paint)
+        : Rect{};
+    bool useInterior = false;
+    if (!inner.empty()) {
+        for (const auto& r : target.repaint)
+            if (r.clip(island.paint).clip(inner).area() >= 4096) {
+                useInterior = true;
+                break;
+            }
+    }
+
+    const auto emitQuad = [](const Program& prog, const Rect& b) noexcept {
+        glUniform4f(prog.rect, static_cast<float>(b.x0), static_cast<float>(b.y0), static_cast<float>(b.x1), static_cast<float>(b.y1));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        drawn = true;
-        counters.pixels += b.area();
+    };
+
+    bool drawn = false;
+    if (!useInterior) {
+        glUseProgram(p.id);
+        glUniform2f(p.extent, static_cast<float>(target.width), static_cast<float>(target.height));
+        glUniform4fv(p.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
+        for (const auto& r : target.repaint) {
+            const Rect b = r.clip(island.paint);
+            if (b.empty())
+                continue;
+            emitQuad(p, b);
+            drawn = true;
+            counters.pixels += b.area();
+        }
+    } else {
+        // Pass 1: border strips (anything outside `inner`) with full finish shader.
+        bool boundFinish = false;
+        const auto drawFinish = [&](const Rect& s) noexcept {
+            if (s.empty())
+                return;
+            if (!boundFinish) {
+                glUseProgram(p.id);
+                glUniform2f(p.extent, static_cast<float>(target.width), static_cast<float>(target.height));
+                glUniform4fv(p.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
+                boundFinish = true;
+            }
+            emitQuad(p, s);
+            drawn = true;
+            counters.pixels += s.area();
+        };
+        for (const auto& r : target.repaint) {
+            const Rect b = r.clip(island.paint);
+            if (b.empty())
+                continue;
+            const Rect ic = b.clip(inner);
+            if (ic.area() < 4096) {
+                drawFinish(b);
+            } else {
+                drawFinish({b.x0, b.y0, b.x1, ic.y0});
+                drawFinish({b.x0, ic.y1, b.x1, b.y1});
+                drawFinish({b.x0, ic.y0, ic.x0, ic.y1});
+                drawFinish({ic.x1, ic.y0, b.x1, ic.y1});
+            }
+        }
+        // Pass 2: flat interior rectangles with the slim interior shader.
+        const float blurBase = block.v[FinishBlock::faceAndClamp][2];
+        const auto lodAtLeast1 = [blurBase](float sigma) noexcept {
+            if (sigma <= 0.0F)
+                return blurBase >= 4.0F;
+            return blurBase + (12.0F / 11.0F) * sigma * sigma >= 4.0F;
+        };
+        const auto& bD = block.v[FinishBlock::blurDistances];
+        const auto& bW = block.v[FinishBlock::blurWidths];
+        const float minW = std::min({bW[0], bW[1], bW[2], bW[3]});
+        const bool hasFill = block.v[FinishBlock::blurFill][1] + block.v[FinishBlock::blurFill][2] + block.v[FinishBlock::blurFill][3] > 0.0F;
+        const bool hasBleed = block.v[FinishBlock::bleedParams][3] > 0.0F;
+        const bool plain = !hasFill && !hasBleed && interiorPlain_.id;
+        const bool quarterOnly = !plain && !plate && interiorQuarter_.id &&
+            lodAtLeast1(block.v[FinishBlock::outerAndBlur][3] * minW) &&
+            (!hasFill || lodAtLeast1(block.v[FinishBlock::blurFill][0])) &&
+            (!hasBleed || lodAtLeast1(block.v[FinishBlock::bleedParams][2]));
+        (void)bD;
+        const auto& ip = plain ? interiorPlain_ : quarterOnly ? interiorQuarter_ : interior_;
+        const float halfW = static_cast<float>(levels.half.width);
+        const float halfH = static_cast<float>(levels.half.height);
+        glUseProgram(ip.id);
+        glUniform2f(ip.extent, static_cast<float>(target.width), static_cast<float>(target.height));
+        glUniform4fv(ip.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
+        glUniform4f(ip.aux, 0.0F, 0.0F, halfW, halfH);
+        for (const auto& r : target.repaint) {
+            const Rect ic = r.clip(island.paint).clip(inner);
+            if (ic.area() < 4096)
+                continue;
+            emitQuad(ip, ic);
+            drawn = true;
+            counters.pixels += ic.area();
+        }
     }
     counters.finish += drawn;
     counters.plates += drawn && plate;
