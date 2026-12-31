@@ -47,6 +47,7 @@ class PackGuard {
 struct Counters {
     u64 d1{}, d2{}, finish{}, plates{}, errors{}, pixels{}; // pixels: shaded by finish()
     u64 lumaReads{};                                        // batches of cards that came back
+    u64 glasses{}, accents{};                               // of window accents: finished, and laid over a window
 };
 
 // The backdrop of some cards of one surface, measured on the GPU and back without a wait.
@@ -60,6 +61,20 @@ struct LumaRead {
     std::vector<Cell> cells;
 };
 
+// The finished glass of one window accent by itself, so that a frame which only redraws the window needs no other shader.
+struct AccentGlass {
+    u32 texture{}, fbo{};
+    i32 width{}, height{}; // as allocated, the glass fills the first corner of it
+    [[nodiscard]] static u64 cost(i32 width, i32 height) noexcept { return static_cast<u64>(width) * static_cast<u64>(height) * 4; }
+    [[nodiscard]] u64 bytes() const noexcept { return cost(width, height); }
+};
+
+// One accent and the window under it, all in pixels of the target. Order as in shaders::windowAccent.
+struct AccentBlock {
+    enum Slot : u32 { card, shape, content, uvBox, windowBox, cut, style, glassAt, ink, slots };
+    std::array<Row, slots> v{};
+};
+
 class GlesPipeline final : public Pipeline, private Pool::Backend {
   public:
     using Deleted = void (*)(u32 fbo) noexcept; // lets a host drop its FBO cache
@@ -70,6 +85,9 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     // Compiles. Never called from a draw.
     [[nodiscard]] bool prepare(u32 variant) noexcept;
     [[nodiscard]] bool prepared(u32 variant) const noexcept { return variant < variantCount && finish_[variant].id; } // no GL
+    // The same finish for glass that belongs to a window, see cutTo(). Needs prepare() first.
+    [[nodiscard]] bool prepareCut(u32 variant) noexcept;
+    [[nodiscard]] bool preparedCut(u32 variant) const noexcept { return variant < variantCount && cut_[variant].id; } // no GL
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
     Result reserve(const SampleKey&, Pyramid& out) noexcept override;
@@ -82,6 +100,14 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     // Everything in the target out of focus by so many pixels (sigma). All of it has to be drawn in this frame.
     Result defocus(const Target&, float sigma) noexcept;
     void loseContext() noexcept override;
+
+    // Window accents. prepareAccent() compiles, never from a draw. renderAccent() finishes the glass of an island into a
+    // texture of its own, all of it or only `parts`, and makes that texture if it has to. drawAccent() lays it over the window.
+    [[nodiscard]] bool prepareAccent() noexcept;
+    Result renderAccent(AccentGlass&, const Island&, const Pyramid&, const FinishBlock&, Region parts) noexcept;
+    Result drawAccent(const Target&, Region parts, u32 window, const AccentGlass&, const AccentBlock&) noexcept;
+    bool sampleAccent(u32 card, u32 window, const AccentBlock&) noexcept; // the bar's own color, for submitLuma()
+    void release(AccentGlass&) noexcept;
 
     // After fill(): averages the levels under `paint` into 4 x 4 texels of a shared atlas. submitLuma()
     // sends all of them to a pixel buffer behind a fence. Neither waits for the GPU.
@@ -100,12 +126,12 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
   private:
     struct Program {
         u32 id{};
-        i32 rect{-1}, extent{-1}, window{-1}, origin{-1}, block{-1}, aux{-1}, lod{-1};
+        i32 rect{-1}, extent{-1}, window{-1}, origin{-1}, block{-1}, aux{-1}, lod{-1}, accent{-1};
     };
     bool create(u32 width, u32 height, Pyramid& out) noexcept override;
     void destroy(Pyramid&) noexcept override;
     bool objects() noexcept;
-    bool build(Program&, const char* fragment, const std::string& defines) noexcept;
+    bool build(Program&, const char* fragment, const std::string& defines, const char* vertex = nullptr) noexcept;
     void draw(const Program&, u32 texture, u32 width, u32 height) noexcept;
     Result check() noexcept;  // always asks
     Result passed() noexcept { return auditErrors ? check() : Result::ok; }
@@ -118,12 +144,13 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     };
     bool lumaObjects() noexcept;
     void discard(Readback&) noexcept;
+    [[nodiscard]] std::optional<std::array<i32, 2>> lumaSlot(u32 card) noexcept; // the corner of its cell in the atlas
 
     const PaletteBook& palettes_;
     Deleted deleted_{};
     std::string error_;
-    std::array<Program, variantCount> finish_{};
-    Program interior_{}, interiorQuarter_{}, interiorPlain_{}, capture_{}, binomial_{}, luma_{}, defocus_{};
+    std::array<Program, variantCount> finish_{}, cut_{};
+    Program interior_{}, interiorQuarter_{}, interiorPlain_{}, capture_{}, binomial_{}, luma_{}, defocus_{}, accent_{}, accentTone_{};
     u32 vao_{}, linear_{}, trilinear_{};
     u32 atlas_{}, atlasFbo_{};
     std::vector<LumaRead::Cell> cells_; // drawn into the atlas since the last submitLuma()

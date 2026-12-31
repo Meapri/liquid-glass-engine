@@ -1,3 +1,8 @@
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized" // libstdc++ about itself, and only with a sanitizer
+#include <regex>
+#pragma GCC diagnostic pop
+
 #include "core.hpp"
 
 #include <bit>
@@ -552,6 +557,14 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
     return b;
 }
 
+FinishBlock cutTo(FinishBlock b, Rect paint, const WindowShape& w) noexcept {
+    const auto f = [](double v) { return static_cast<float>(v); };
+    const double hw = 0.5 * (double(w.box.x1) - w.box.x0), hh = 0.5 * (double(w.box.y1) - w.box.y0);
+    b.v[b.windowBox] = {f(w.box.x0 + hw - paint.x0), f(w.box.y0 + hh - paint.y0), f(hw), f(hh)};
+    b.v[b.windowCut] = {f(std::clamp(double{w.radius}, 0.0, std::max(0.0, std::min(hw, hh)))), std::max(w.power, 1.0F), std::clamp(w.light, 0.0F, 1.0F), 1.0F};
+    return b;
+}
+
 FinishBlock plateBlock(FinishBlock b) noexcept {
     b.v[b.frame][2] = -1.0F;
     return b;
@@ -651,6 +664,73 @@ std::optional<float> surfaceLuma(std::span<const LumaPart> parts) noexcept {
         area += static_cast<double>(p.area);
     }
     return area > 0 ? std::optional{static_cast<float>(sum / area)} : std::nullopt;
+}
+
+// ---- window accents ------------------------------------------------------
+
+// The class comes from the application, and std::regex recurses with the length of what it reads.
+constexpr std::size_t longestClass = 256, longestPattern = 512;
+
+struct WindowRule::Expression {
+    std::regex regex;
+};
+
+bool WindowRule::compile() noexcept try {
+    expression_.reset();
+    if (match.empty() || match.size() > longestPattern)
+        return false;
+    expression_ = std::make_shared<const Expression>(std::regex{match, std::regex::ECMAScript | std::regex::optimize});
+    return true;
+} catch (...) {
+    return false;
+}
+
+bool WindowRule::matches(std::string_view windowClass) const noexcept try {
+    return expression_ && !windowClass.empty() && windowClass.size() <= longestClass && std::regex_match(windowClass.begin(), windowClass.end(), expression_->regex);
+} catch (...) {
+    return false; // too complex for this class
+}
+
+const char* invalidReason(const WindowRegion& r) noexcept {
+    const auto within = [](float v, float low, float high) { return v >= low && v <= high; }; // no NaN is
+    if (r.edge > Edge::right)
+        return "edge must be \"top\", \"left\", \"bottom\" or \"right\"";
+    if (!within(r.size, 16, 1024))
+        return "size must lie in 16..1024";
+    if (!within(r.inset, 0, 128))
+        return "inset must lie in 0..128";
+    if (!within(r.radius, 0, 256))
+        return "radius must lie in 0..256";
+    if (r.profile > Profile::focusedSheet)
+        return "profile must be \"clear_liquid\", \"balanced_optical\" or \"focused_sheet\"";
+    if (r.mode > AccentMode::alpha)
+        return "mode must be \"chroma_key\" or \"alpha\"";
+    if (!within(r.tolerance, 0.005F, 0.5F))
+        return "tolerance must lie in 0.005..0.5";
+    if (!within(r.strength, 0, 1))
+        return "strength must lie in 0..1";
+    return nullptr;
+}
+
+AccentRect windowAccentRect(Rect window, const WindowRegion& reg, float scale) noexcept {
+    if (!(scale > 0) || window.empty() || invalidReason(reg))
+        return {};
+    const bool across = reg.edge == Edge::top || reg.edge == Edge::bottom; // a bar, not a sidebar
+    const double width = (double(window.x1) - window.x0) / scale, height = (double(window.y1) - window.y0) / scale;
+    if ((across ? height : width) < double{reg.size} + 2 * double{reg.inset} + accentRest || (across ? width : height) < 2 * double{reg.inset} + accentAcross)
+        return {};
+    const auto px = [scale](float points) { return static_cast<i32>(std::lround(double{points} * scale)); };
+    const i32 inset = px(reg.inset), depth = px(reg.size);
+    Rect b{window.x0 + inset, window.y0 + inset, window.x1 - inset, window.y1 - inset};
+    switch (reg.edge) {
+        case Edge::top: b.y1 = b.y0 + depth; break;
+        case Edge::bottom: b.y0 = b.y1 - depth; break;
+        case Edge::left: b.x1 = b.x0 + depth; break;
+        case Edge::right: b.x0 = b.x1 - depth; break;
+    }
+    AccentRect out{b, static_cast<float>(b.x1 - b.x0) / scale, static_cast<float>(b.y1 - b.y0) / scale, 0};
+    out.radius = std::min(reg.radius, 0.5F * std::min(out.width, out.height));
+    return out;
 }
 
 // ---- ownership -----------------------------------------------------------
@@ -842,6 +922,22 @@ void Pool::setLimit(u64 bytes) noexcept {
             break;
 }
 
+bool Pool::charge(u64 bytes) noexcept {
+    while (bytes_ + bytes > limit_)
+        if (!evictOne(true))
+            return false;
+    bytes_ += bytes;
+    charged_ += bytes;
+    peak_ = std::max(peak_, bytes_);
+    return true;
+}
+
+void Pool::refund(u64 bytes) noexcept { // what forget() dropped is not there to come back
+    bytes = std::min(bytes, charged_);
+    bytes_ -= bytes;
+    charged_ -= bytes;
+}
+
 void Pool::trim() noexcept {
     while (evictOne(true)) {}
 }
@@ -849,12 +945,13 @@ void Pool::trim() noexcept {
 void Pool::clear() noexcept {
     for (auto& s : slots_)
         backend_.destroy(s.levels);
-    forget();
+    slots_.clear();
+    bytes_ = charged_;
 }
 
 void Pool::forget() noexcept {
     slots_.clear();
-    bytes_ = 0;
+    bytes_ = charged_ = 0;
 }
 
 std::size_t Pool::leases() const noexcept {

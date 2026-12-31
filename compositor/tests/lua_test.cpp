@@ -3,6 +3,8 @@
 
 #include <lua.hpp>
 
+#include <tuple>
+
 using namespace lumen::glass;
 
 namespace {
@@ -12,6 +14,8 @@ struct Fake {
     bool attribution = true, adaptive = true;
     int configured = 0, painted = 0;
     Result answer = Result::ok;
+    WindowRules rules;
+    int ruled = 0;
 } fake;
 
 bool run(lua_State* L, const char* code) {
@@ -28,7 +32,7 @@ int main() {
     luaL_openlibs(L);
     lua_newtable(L);
     for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette},
-                                   {"ready", &lua::ready}, {"stats", &lua::stats}}) {
+                                   {"ready", &lua::ready}, {"stats", &lua::stats}, {"set_window_rules", &lua::set_window_rules}}) {
         lua_pushcfunction(L, fn);
         lua_setfield(L, -2, name);
     }
@@ -41,7 +45,7 @@ int main() {
         function no(ok, message) assert(ok == nil and type(message) == "string", message) end
     )"));
     // Before the host is there: no crash, an explanation.
-    CHECK(run(L, "no(lg.configure{ enabled = true }) no(lg.set_palette(good)) assert(lg.ready() == false) assert(next(lg.stats()) == nil)"));
+    CHECK(run(L, "no(lg.configure{ enabled = true }) no(lg.set_palette(good)) no(lg.set_window_rules{}) assert(lg.ready() == false) assert(next(lg.stats()) == nil)"));
 
     luaHost.instance = &fake;
     luaHost.configure = [](void* f, const OptionsV1* o) noexcept -> u32 {
@@ -75,7 +79,68 @@ int main() {
         no(lg.set_palette(setmetatable({}, { __index = function() error("metamethod ran") end })))
     )"));
     CHECK(fake.configured == configured && fake.painted == painted); // nothing half applied
+
+    // ---- set_window_rules
+    luaHost.setWindowRules = [](void* f, WindowRules&& r) noexcept {
+        auto& x = *static_cast<Fake*>(f);
+        x.rules = std::move(r);
+        ++x.ruled;
+        return x.answer;
+    };
+    CHECK(run(L, R"(
+        chrome = { match = "^(google-chrome|chromium|brave-browser|vivaldi-stable)$",
+            regions = { { edge = "top", size = 84, inset = 0, radius = 12, profile = "balanced_optical", mode = "chroma_key", tolerance = 0.085, strength = 0.88 } },
+            exclude_fullscreen = true }
+        files = { match = "org\\.kde\\.dolphin", regions = { { edge = "left", size = 220.5 }, { edge = "bottom", size = 40, inset = 6, profile = "clear_liquid", mode = "alpha" } },
+            exclude_fullscreen = false }
+        assert(lg.set_window_rules{ chrome, files } == true)
+    )"));
+    CHECK(fake.ruled == 1 && fake.rules.size() == 2);
+    if (fake.rules.size() == 2) {
+        const auto& [chrome, files] = std::tie(fake.rules[0], fake.rules[1]);
+        CHECK(chrome.matches("chromium") && !chrome.matches("firefox") && chrome.excludeFullscreen && chrome.regions.size() == 1);
+        CHECK(chrome.regions[0] == WindowRegion{Edge::top, 84, 0, 12, Profile::balancedOptical, AccentMode::chromaKey, 0.085F, 0.88F});
+        CHECK(files.matches("org.kde.dolphin") && !files.matches("org-kde-dolphin") && !files.excludeFullscreen && files.regions.size() == 2);
+        CHECK(files.regions[0].edge == Edge::left && files.regions[0].size == 220.5F && files.regions[0].mode == AccentMode::chromaKey); // the rest as documented
+        CHECK(files.regions[0].tolerance == 0.085F && files.regions[0].strength == 0.88F && files.regions[0].profile == Profile::balancedOptical);
+        CHECK(files.regions[1] == WindowRegion{Edge::bottom, 40, 6, files.regions[0].radius, Profile::clearLiquid, AccentMode::alpha, 0.085F, 0.88F});
+    }
+    CHECK(run(L, R"(
+        local function says(rules, ...)
+            local ok, m = lg.set_window_rules(rules)
+            assert(ok == nil and type(m) == "string", "accepted")
+            for _, word in ipairs{ ... } do assert(m:find(word, 1, true), m .. "   lacks   " .. word) end
+        end
+        local function region(k, v) return { chrome, with(chrome, "regions", { with(chrome.regions[1], k, v) }) } end
+        says({ with(chrome, "match", "(") }, "rules[1]", "match")
+        says({ chrome, with(chrome, "match", "[z-a]") }, "rules[2]", "match")
+        for _, v in ipairs{ "", 5, ("a"):rep(600), {} } do says({ with(chrome, "match", v) }, "rules[1]", "match") end
+        for _, v in ipairs{ "middle", "", 1, "Top" } do says(region("edge", v), "rules[2]", "regions[1]", "edge") end
+        for _, v in ipairs{ 0, 15, -84, 1025, 0/0, 1/0, "84" } do says(region("size", v), "rules[2]", "size") end
+        for _, v in ipairs{ -1, 129, 0/0 } do says(region("inset", v), "inset") end
+        for _, v in ipairs{ -1, 257 } do says(region("radius", v), "radius") end
+        for _, v in ipairs{ "regular", 1, "" } do says(region("profile", v), "profile") end
+        for _, v in ipairs{ "chroma", true } do says(region("mode", v), "mode") end
+        for _, v in ipairs{ 0, .6, -1 } do says(region("tolerance", v), "tolerance") end
+        for _, v in ipairs{ -.1, 1.1 } do says(region("strength", v), "strength") end
+        says(region("sise", 84), "sise")
+        says({ with(chrome, "regoins", {}) }, "regoins")
+        says({ with(chrome, "regions", {}) }, "regions")
+        says({ with(chrome, "regions", { chrome.regions[1], 5 }) }, "regions[2]")
+        says({ with(chrome, "exclude_fullscreen", 1) }, "exclude_fullscreen")
+        says({ { regions = chrome.regions } }, "match") says({ { match = "a" } }, "regions")
+        says({ { match = "a", regions = { { edge = "top" } } } }, "size") says({ { match = "a", regions = { { size = 84 } } } }, "edge")
+        says({ chrome, [3] = chrome }, "rules") says({ first = chrome }, "rules") says(chrome, "rules") says("chrome", "rules")
+        local many = {} for i = 1, 65 do many[i] = chrome end says(many, "rules")
+        local five = {} for i = 1, 5 do five[i] = chrome.regions[1] end says({ with(chrome, "regions", five) }, "regions")
+        no(lg.set_window_rules()) no(lg.set_window_rules({}, {}))
+    )"));
+    CHECK(fake.ruled == 1 && fake.rules.size() == 2); // a refused list changes nothing
+    CHECK(run(L, R"(local function ran() error("metamethod ran") end assert(lg.set_window_rules(setmetatable({}, { __index = ran, __len = ran }))))"));
+    CHECK(run(L, "assert(lg.set_window_rules{ chrome }) assert(lg.set_window_rules{})"));
+    CHECK(fake.rules.empty()); // the empty one takes them all away
     fake.answer = Result::unavailable;
+    CHECK(run(L, "local ok, m = lg.set_window_rules{ chrome } assert(ok == nil and m:find('unavailable'))"));
     CHECK(run(L, "local ok, m = lg.configure{ enabled = true } assert(ok == nil and m:find('unavailable'))"));
     lua_close(L);
     return report("lua");

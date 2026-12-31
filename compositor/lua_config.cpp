@@ -122,6 +122,143 @@ bool palette(lua_State* L, int index, Palette& out, Error& error) {
     return true;
 }
 
+// ---- window rules --------------------------------------------------------
+
+template <class T>
+using Names = std::initializer_list<std::pair<const char*, T>>;
+
+template <class T>
+bool oneOf(lua_State* L, int index, Names<T> names, T& out) {
+    const auto word = string(L, index);
+    for (const auto& [name, value] : names)
+        if (word && *word == name) {
+            out = value;
+            return true;
+        }
+    return false;
+}
+
+// Every entry of a plain list 1..n, and nothing else in the table. `each` leaves the stack as it was.
+template <class Fn>
+bool list(lua_State* L, int index, std::size_t most, const char* what, Error& error, Fn&& each) {
+    const Pop pop(L);
+    const int t = lua_absindex(L, index);
+    if (lua_type(L, t) != LUA_TTABLE) {
+        error = std::string(what) + " must be a list";
+        return false;
+    }
+    const std::size_t count = lua_rawlen(L, t);
+    std::size_t entries = 0;
+    lua_pushnil(L);
+    while (lua_next(L, t)) {
+        ++entries;
+        lua_pop(L, 1);
+    }
+    if (entries != count) {
+        error = std::string(what) + " must be a list";
+        return false;
+    }
+    if (count > most) {
+        error = std::string(what) + " may have at most " + std::to_string(most) + " entries";
+        return false;
+    }
+    for (std::size_t i = 1; i <= count; ++i) {
+        lua_rawgeti(L, t, static_cast<lua_Integer>(i));
+        if (!each(lua_gettop(L), i)) {
+            error = std::string(what) + "[" + std::to_string(i) + "]: " + error;
+            return false;
+        }
+        lua_pop(L, 1);
+    }
+    return true;
+}
+
+bool region(lua_State* L, int t, WindowRegion& out, Error& error) {
+    const Pop pop(L);
+    if (lua_type(L, t) != LUA_TTABLE) {
+        error = "must be a table";
+        return false;
+    }
+    bool edge = false, size = false;
+    lua_pushnil(L);
+    while (lua_next(L, t)) {
+        const auto key = lua_type(L, -2) == LUA_TSTRING ? *string(L, -2) : std::string("(not a string)");
+        bool ok = true;
+        const char* want = "must be a number";
+        if (key == "edge") {
+            ok = edge = oneOf<Edge>(L, -1, {{"top", Edge::top}, {"left", Edge::left}, {"bottom", Edge::bottom}, {"right", Edge::right}}, out.edge);
+            want = "must be \"top\", \"left\", \"bottom\" or \"right\"";
+        } else if (key == "profile") {
+            ok = oneOf<Profile>(L, -1, {{"clear_liquid", Profile::clearLiquid}, {"balanced_optical", Profile::balancedOptical}, {"focused_sheet", Profile::focusedSheet}}, out.profile);
+            want = "must be \"clear_liquid\", \"balanced_optical\" or \"focused_sheet\"";
+        } else if (key == "mode") {
+            ok = oneOf<AccentMode>(L, -1, {{"chroma_key", AccentMode::chromaKey}, {"alpha", AccentMode::alpha}}, out.mode);
+            want = "must be \"chroma_key\" or \"alpha\"";
+        } else if (key == "size")
+            ok = size = number(L, -1, out.size);
+        else if (key == "inset")
+            ok = number(L, -1, out.inset);
+        else if (key == "radius")
+            ok = number(L, -1, out.radius);
+        else if (key == "tolerance")
+            ok = number(L, -1, out.tolerance);
+        else if (key == "strength")
+            ok = number(L, -1, out.strength);
+        else {
+            ok = false;
+            want = "is not a known key";
+        }
+        if (!ok) {
+            error = key + " " + want;
+            return false;
+        }
+        lua_pop(L, 1);
+    }
+    if (!edge || !size) {
+        error = edge ? "size is missing" : "edge is missing";
+        return false;
+    }
+    if (const char* reason = invalidReason(out)) {
+        error = reason;
+        return false;
+    }
+    return true;
+}
+
+bool rule(lua_State* L, int t, WindowRule& out, Error& error) {
+    const Pop pop(L);
+    if (lua_type(L, t) != LUA_TTABLE) {
+        error = "must be a table";
+        return false;
+    }
+    lua_pushnil(L);
+    while (lua_next(L, t)) {
+        const auto key = lua_type(L, -2) == LUA_TSTRING ? *string(L, -2) : std::string("(not a string)");
+        if (key == "match") {
+            const auto pattern = string(L, -1);
+            out.match = pattern.value_or("");
+            if (!pattern || !out.compile()) {
+                error = pattern ? "match is not a valid regular expression: " + *pattern : "match must be a string";
+                return false;
+            }
+        } else if (key == "regions") {
+            if (!list(L, -1, maxRegions, "regions", error, [&](int at, std::size_t) { return region(L, at, out.regions.emplace_back(), error); }))
+                return false;
+        } else if (key == "exclude_fullscreen" && lua_type(L, -1) == LUA_TBOOLEAN)
+            out.excludeFullscreen = lua_toboolean(L, -1);
+        else {
+            error = "unknown key or wrong type: " + key;
+            return false;
+        }
+        lua_pop(L, 1);
+    }
+    if (out.match.empty() || out.regions.empty()) {
+        error = out.match.empty() ? "match is missing" : "regions is missing or empty";
+        return false;
+    }
+    return true;
+}
+
 struct Request {
     OptionsV1 options;
     bool attribution{true};
@@ -195,6 +332,22 @@ int lua::set_palette(lua_State* L) {
         return refuse(L, "set_palette: plugin is not running");
     if (const auto result = luaHost.setPalette(luaHost.instance, std::move(p)); result != Result::ok)
         return refuse(L, std::string("set_palette: ") + text(result));
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+// All of the new list or nothing of it. An empty one takes every accent away.
+int lua::set_window_rules(lua_State* L) {
+    WindowRules rules;
+    Error error;
+    if (lua_gettop(L) != 1)
+        return refuse(L, "set_window_rules: expected one list");
+    if (!list(L, 1, maxRules, "rules", error, [&](int at, std::size_t) { return rule(L, at, rules.emplace_back(), error); }))
+        return refuse(L, "set_window_rules: " + error);
+    if (!luaHost.setWindowRules)
+        return refuse(L, "set_window_rules: plugin is not running");
+    if (const auto result = luaHost.setWindowRules(luaHost.instance, std::move(rules)); result != Result::ok)
+        return refuse(L, std::string("set_window_rules: ") + text(result));
     lua_pushboolean(L, 1);
     return 1;
 }

@@ -133,7 +133,7 @@ struct FinishBlock {
         frame, shape0, shape1, sourceMap, refraction, outerAndBlur, blurDistances, blurWidths, blurFill,
         faceMatrix, faceAndClamp = faceMatrix + 3, bleedMatrix, bleedParams = bleedMatrix + 3, bleedBand,
         dispersion, directions, rimGeometry, rimStyle, ringGeometry, keyLight, diffuseLight,
-        catchlight, contour, spot, dropShadow, slots
+        catchlight, contour, spot, dropShadow, windowBox, windowCut, slots
     };
     std::array<Row, slots> v{};
     u32 variant{};
@@ -144,6 +144,14 @@ struct FinishBlock {
 // around the part of the card that lies deeper than the light reaches.
 [[nodiscard]] std::array<Rect, 4> rimRegion(const FinishBlock&, Rect paint) noexcept;
 inline constexpr u32 variantCount = 3; // corner power 2, 4, any other
+// The window that glass belongs to, as Hyprland cuts it: nothing of the glass is seen past its corners.
+struct WindowShape {
+    Rect box{};      // target pixels
+    float radius{};  // px
+    float power{2.0F};
+    float light{1.0F}; // left by the dimming of the window
+};
+[[nodiscard]] FinishBlock cutTo(FinishBlock, Rect paint, const WindowShape&) noexcept;
 // Static glass: the committed ink decides, or the palette for a card without ink.
 [[nodiscard]] FinishBlock finishBlock(const Lens&, const Palette&, Rect paint, Rect tile, const View&) noexcept;
 // 0 is light glass and 1 is dark glass, bit for bit what the static ones are. Recipe and rim fade in between.
@@ -206,6 +214,50 @@ struct LumaPart {
 };
 [[nodiscard]] std::optional<float> surfaceLuma(std::span<const LumaPart>) noexcept; // area-weighted, none without area
 
+// ---- window accents ------------------------------------------------------
+
+// Glass on the tab bar or the sidebar of an application that knows nothing of it. The rest of its window
+// keeps every pixel. Lengths are points.
+enum class Edge : u32 { top, left, bottom, right };
+enum class AccentMode : u32 { chromaKey, alpha }; // an opaque application, or one whose bar is transparent already
+struct WindowRegion {
+    Edge edge{Edge::top};
+    float size{};      // how deep the strip reaches into the window
+    float inset{};     // from the window's edges: 0 lies flush, more floats
+    float radius{};
+    Profile profile{Profile::balancedOptical};
+    AccentMode mode{AccentMode::chromaKey};
+    float tolerance{0.085F}; // how far a color may be from the bar's own and still be its background, 0..1
+    float strength{0.88F};   // of the glass on such a pixel
+    bool operator==(const WindowRegion&) const = default;
+};
+inline constexpr std::size_t maxRegions = 4, maxRules = 64;
+struct WindowRule {
+    std::string match; // of the whole class, as in Hyprland's own rules
+    std::vector<WindowRegion> regions;
+    bool excludeFullscreen{true};
+    [[nodiscard]] bool compile() noexcept; // false: not an expression
+    [[nodiscard]] bool matches(std::string_view windowClass) const noexcept;
+    bool operator==(const WindowRule& o) const noexcept {
+        return match == o.match && regions == o.regions && excludeFullscreen == o.excludeFullscreen;
+    }
+
+  private:
+    struct Expression;
+    std::shared_ptr<const Expression> expression_;
+};
+using WindowRules = std::vector<WindowRule>;
+[[nodiscard]] const char* invalidReason(const WindowRegion&) noexcept; // nullptr when usable
+
+struct AccentRect {
+    Rect box{};                        // monitor pixels, whole ones: the glass ends exactly there
+    float width{}, height{}, radius{}; // the same in points
+    [[nodiscard]] bool empty() const noexcept { return box.empty(); }
+};
+// Nothing for a window that would hardly be more than its accent, such as a dialog or a tooltip.
+inline constexpr float accentRest = 64, accentAcross = 80; // points of window left beyond the strip, and along it
+[[nodiscard]] AccentRect windowAccentRect(Rect windowBox, const WindowRegion&, float scale) noexcept;
+
 // ---- ownership -----------------------------------------------------------
 
 class Registry final : public RegionRegistry {
@@ -242,6 +294,23 @@ class Registry final : public RegionRegistry {
 // ---- FBO ledger ----------------------------------------------------------
 
 inline constexpr u64 poolHardLimit = 32ULL << 20;
+
+// Who may have how much of the pool. The shell comes first, then applications that ask for glass, then window rules.
+// All in bytes: what everybody but the one who asks now holds or was promised.
+struct Holdings {
+    u64 limit{}, shell{}, windows{}, accents{};
+};
+struct Admission {
+    bool fits{};
+    bool dropAccents{}, dropWindows{}; // the memory they have to give back for it
+};
+[[nodiscard]] constexpr Admission admit(u64 need, bool shell, const Holdings& h) noexcept {
+    const u64 prior = need + h.shell + (shell ? 0 : h.windows); // nothing of this ever gives way
+    if (prior > h.limit)
+        return {};
+    const u64 windows = shell ? h.windows : 0;
+    return {true, h.accents && prior + windows + h.accents > h.limit, windows && prior + windows > h.limit};
+}
 inline constexpr u64 poolSteady = 16ULL << 20;
 // Rendered frames an unused slot survives. Long enough for a panel to close and open again: its
 // scale animation runs through the same few tile sizes, and finds them here.
@@ -279,6 +348,9 @@ class Pool {
     void pin(u64 lease) noexcept;        // protected until the next beginFrame()
     void beginFrame() noexcept;          // GL work: also ages out idle slots
     void setLimit(u64 bytes) noexcept;   // clamped to poolHardLimit
+    // Textures other than pyramids, under the same limit. They push out idle slots, never a leased one.
+    [[nodiscard]] bool charge(u64 bytes) noexcept;
+    void refund(u64 bytes) noexcept;
     void trim() noexcept;                // drops every idle slot
     void clear() noexcept;
     void forget() noexcept;              // the names died with their context
@@ -299,7 +371,7 @@ class Pool {
     void drop(std::size_t) noexcept;
     Backend& backend_;
     std::vector<Slot> slots_;
-    u64 limit_{poolHardLimit}, bytes_{}, peak_{}, evictions_{}, allocations_{};
+    u64 limit_{poolHardLimit}, bytes_{}, charged_{}, peak_{}, evictions_{}, allocations_{};
     u64 frame_{1}, clock_{}, nextLease_{1};
 };
 

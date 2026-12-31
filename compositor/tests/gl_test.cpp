@@ -10,6 +10,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl32.h>
+#include <GLES2/gl2ext.h>
 
 #include <bit>
 #include <chrono>
@@ -1226,6 +1227,347 @@ void scaleAnimation(GlesPipeline& gl) {
     CHECK(other.counters.errors == 0);
 }
 
+// ---- window accents
+
+struct Picture { // of any size, unlike Canvas
+    i32 width, height;
+    u32 texture{}, fbo{};
+    Picture(i32 w, i32 h, const std::function<Pixel(int, int)>& f) : width(w), height(h) {
+        std::vector<Pixel> pixels;
+        pixels.reserve(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                pixels.push_back(f(x, y));
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    }
+    Picture(const Picture&) = delete;
+    Picture& operator=(const Picture&) = delete;
+    ~Picture() { glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &texture); }
+    [[nodiscard]] std::vector<Pixel> read() const {
+        std::vector<Pixel> out(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+        return out;
+    }
+};
+
+struct Skin { Pixel tabs, bar, ink, page; };
+constexpr Skin daySkin{{222, 225, 230, 255}, {255, 255, 255, 255}, {32, 33, 36, 255}, {250, 250, 250, 255}};
+constexpr Skin nightSkin{{32, 33, 36, 255}, {53, 54, 58, 255}, {232, 234, 237, 255}, {24, 24, 27, 255}};
+constexpr int barHeight = 126, tabHeight = 60; // 84 points at 1.5
+// How much of a pixel is ink: rows of strokes two pixels wide with soft flanks, as antialiased text has them, and solid icons.
+double inked(int x, int y) {
+    const bool text = (y >= 24 && y < 38) || (y >= 86 && y < 100);
+    if (text && x % 640 >= 120 && x % 640 < 420) {
+        const int k = x % 9;
+        return k == 3 || k == 4 ? 1 : k == 2 ? 0.45 : k == 5 ? 0.3 : 0;
+    }
+    return x % 640 >= 60 && x % 640 < 78 && ((y >= 22 && y < 40) || (y >= 84 && y < 102)) ? 1 : 0;
+}
+Pixel browser(const Skin& s, int x, int y) {
+    if (y >= barHeight)
+        return (x * 7 + y * 13) % 11 < 3 ? s.ink : s.page;
+    const auto& under = y < tabHeight ? s.tabs : s.bar;
+    Pixel out = under;
+    for (std::size_t c = 0; c < 3; ++c)
+        out[c] = static_cast<unsigned char>(std::lround(under[c] + (s.ink[c] - under[c]) * inked(x, y)));
+    return out;
+}
+
+// One accent as the plugin does it: glass from what lies behind the window, then over the picture of the window.
+struct AccentScene {
+    GlesPipeline& gl;
+    WindowRegion region;
+    float scale;
+    i32 width, height;
+    AccentRect at;
+    Island island;
+    FinishBlock look;
+    AccentBlock block;
+    CacheEntry entry;
+    AccentGlass glass;
+
+    AccentScene(GlesPipeline& pipeline, const Picture& desktop, WindowRegion r, bool dark, float s = 1.5F)
+        : gl(pipeline), region(r), scale(s), width(desktop.width), height(desktop.height), at(windowAccentRect({0, 0, desktop.width, desktop.height}, r, s)) {
+        const auto fixed = [](float v) { return static_cast<i32>(std::lround(v * unit)); };
+        island.lens = makeLens({1, 0, 0, fixed(at.width), fixed(at.height), fixed(at.radius), 4 * unit, Style::neutral}, r.profile, 0, {double(at.box.x0), double(at.box.y0), s, s}, 1);
+        island.lens.shadowPx = island.lens.shadowDropPx = 0;
+        island.paint = at.box;
+        const auto f = lensFootprint(island.paint, width, height, island.lens);
+        island.key = {{1}, 1, 1, 1, 1, 1, f.tile, f.read};
+        gl.view = {s, restingLight, 1};
+        look = finishBlock(island.lens, island.paint, f.tile, gl.view, dark ? 1.0F : 0.0F);
+        const auto& l = island.lens;
+        const auto w = static_cast<float>(width), h = static_cast<float>(height);
+        block.v = {Row{l.x + l.w / 2, l.y + l.h / 2, l.w / 2, l.h / 2}, Row{l.radius, l.power, r.tolerance, r.strength}, Row{0, 0, w, h}, Row{0, 0, 1, 1}, Row{0, 0, w, h},
+                   Row{0, 2, 1, 1}, Row{r.edge == Edge::left ? 1.0F : r.edge == Edge::right ? 2.0F : 0.0F, 0, 0, s},
+                   Row{static_cast<float>(at.box.x0), static_cast<float>(at.box.y0), 1.5F, 0.12F}, Row{dark ? 1.0F : 0.0F, 1, 1, 0}};
+        const Rect all{0, 0, width, height};
+        StateGuard guard;
+        CHECK(fill(gl, entry, island.key, {desktop.fbo, desktop.texture, width, height, std::span{&all, 1}, std::span{&all, 1}}) == Result::ok);
+        finish();
+    }
+    ~AccentScene() {
+        gl.release(entry.levels);
+        gl.release(glass);
+        gl.view = {};
+    }
+    void finish() {
+        const Rect whole{0, 0, at.box.x1 - at.box.x0, at.box.y1 - at.box.y0};
+        CHECK(gl.renderAccent(glass, island, entry.levels, look, std::span{&whole, 1}) == Result::ok);
+    }
+    void over(const Picture& screen, const Picture& window) {
+        const Rect all{0, 0, width, height};
+        StateGuard guard;
+        CHECK(gl.drawAccent({screen.fbo, screen.texture, width, height, {}, std::span{&all, 1}}, std::span{&at.box, 1}, window.texture, glass, block) == Result::ok);
+    }
+};
+
+// Glass below a window, for one that asks for it and for a rule whose bar is transparent: it ends at the window's
+// corners, takes part in its dimming and is the same glass everywhere else.
+void belowWindow(GlesPipeline& gl) {
+    CHECK(gl.prepareCut(1) && gl.preparedCut(1) && !gl.preparedCut(0));
+    constexpr i32 w = 900, h = 600;
+    const auto desktop = [](int x, int y) { return noisy(x / 3, y / 3); };
+    const Picture behind(w, h, desktop);
+    const Rect all{0, 0, w, h};
+    const WindowShape shape{{60, 40, 840, 560}, 30, 2.8F, 1};
+    std::vector<Rect> tiles; // too small for the slim shader
+    for (i32 y = 0; y < h; y += 50)
+        for (i32 x = 0; x < w; x += 50)
+            tiles.push_back({x, y, x + 50, y + 50});
+    for (const auto& strip : {Rect{60, 40, 330, 560}, Rect{60, 40, 840, 109}, Rect{100, 80, 800, 520}})
+        for (const bool dark : {false, true}) {
+            const auto fixed = [](i32 v) { return static_cast<Fixed>(v / 1.5F * unit); };
+            Island island;
+            island.lens = makeLens({1, fixed(strip.x0), fixed(strip.y0), fixed(strip.x1 - strip.x0), fixed(strip.y1 - strip.y0), 0, 4 * unit, dark ? Style::lightInk : Style::darkInk},
+                                   Profile::balancedOptical, 0, {0, 0, 1.5, 1.5}, 1.0F);
+            island.lens.shadowPx = island.lens.shadowDropPx = 0;
+            island.paint = strip;
+            const auto f = lensFootprint(strip, w, h, island.lens);
+            island.key = {{1}, 1, 1, 1, 1, 1, f.tile, f.read};
+            gl.view = {1.5F, restingLight, 1};
+            const auto look = finishBlock(island.lens, strip, f.tile, gl.view, dark ? 1.0F : 0.0F);
+            CacheEntry entry;
+            StateGuard guard;
+            CHECK(fill(gl, entry, island.key, {behind.fbo, behind.texture, w, h, std::span{&all, 1}, std::span{&all, 1}}) == Result::ok);
+            const auto drawn = [&](const FinishBlock& block, Region parts, bool plate = false) {
+                const Picture screen(w, h, desktop);
+                CHECK(gl.finishWithBlock({screen.fbo, screen.texture, w, h, {}, parts}, island, plate ? Pyramid{} : entry.levels, block) == Result::ok);
+                return screen.read();
+            };
+            const Region whole{&all, 1};
+            const auto before = behind.read(), free = drawn(look, whole), cut = drawn(cutTo(look, strip, shape), whole), tiled = drawn(cutTo(look, strip, shape), tiles),
+                       plate = drawn(cutTo(look, strip, shape), whole, true);
+            auto half = shape;
+            half.light = 0.5F;
+            const auto dimmed = drawn(cutTo(look, strip, half), whole);
+            u64 leaked = 0, wrong = 0, edge = 0;
+            int apart = 0, dim = 0;
+            for (i32 y = 0; y < h; ++y)
+                for (i32 x = 0; x < w; ++x) {
+                    const auto n = static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x);
+                    const double cx = std::max({shape.box.x0 + 30 - (x + 0.5), (x + 0.5) - (shape.box.x1 - 30), 0.0}), cy = std::max({shape.box.y0 + 30 - (y + 0.5), (y + 0.5) - (shape.box.y1 - 30), 0.0});
+                    const double out = std::pow(std::pow(cx, 2.8) + std::pow(cy, 2.8), 1 / 2.8) - 30; // px beyond the corner
+                    const bool inside = x >= strip.x0 && y >= strip.y0 && x < strip.x1 && y < strip.y1;
+                    if (!inside || out > 1.5)
+                        leaked += (cut[n] != before[n]) + (tiled[n] != before[n]) + (plate[n] != before[n]) + (dimmed[n] != before[n]);
+                    else if (out < -1.5) {
+                        wrong += cut[n] != free[n];
+                        for (std::size_t c = 0; c < 3; ++c)
+                            dim = std::max(dim, std::abs(dimmed[n][c] - (free[n][c] + 1) / 2));
+                    } else
+                        ++edge;
+                    for (std::size_t c = 0; c < 4; ++c)
+                        apart = std::max(apart, std::abs(cut[n][c] - tiled[n][c]));
+                }
+            std::printf("  below a window, %d x %d px, %s: %llu px leaked, %llu px changed inside, slim shader within %d/255, dimmed within %d/255\n", strip.x1 - strip.x0, strip.y1 - strip.y0,
+                        dark ? "dark" : "light", static_cast<unsigned long long>(leaked), static_cast<unsigned long long>(wrong), apart, dim);
+            CHECK(leaked == 0 && wrong == 0 && apart <= 1 && dim <= 1);
+            CHECK(edge > 0 || strip.x0 == 100);
+            CHECK(free != before && plate != before);
+            gl.release(entry.levels);
+        }
+    gl.view = {};
+}
+
+void windowAccent(GlesPipeline& gl) {
+    CHECK(gl.prepareAccent());
+    if (!gl.error().empty())
+        std::printf("  %s\n", gl.error().c_str());
+    constexpr i32 w = 1920, h = 600;
+    const auto ratio = [](double a, double b) { return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05); };
+    const auto desktop = [](int x, int y) { return noisy(x / 3, y / 3); };
+    const Picture behind(w, h, desktop);
+    for (const bool dark : {false, true})
+        for (const float inset : {0.0F, 6.0F}) {
+            const auto& skin = dark ? nightSkin : daySkin;
+            const auto show = [&](int x, int y) { return browser(skin, x, y); };
+            const Picture window(w, h, show), screen(w, h, show);
+            WindowRegion r;
+            r.size = 84 - inset;
+            r.inset = inset;
+            r.radius = 12;
+            AccentScene scene(gl, behind, r, dark);
+            scene.over(screen, window);
+            const auto before = window.read(), after = screen.read();
+            const auto& b = scene.at.box;
+            u64 outside = 0, flat = 0, turned = 0, ink = 0, kept = 0;
+            double worst = 99, shift = 0;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const auto n = static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x);
+                    const int d = std::max({std::abs(after[n][0] - before[n][0]), std::abs(after[n][1] - before[n][1]), std::abs(after[n][2] - before[n][2])});
+                    CHECK(after[n][3] == 255 || y < b.y1);
+                    if (x < b.x0 || y < b.y0 || x >= b.x1 || y >= b.y1) {
+                        outside += d != 0;
+                        continue;
+                    }
+                    if (x < b.x0 + 30 || x >= b.x1 - 30 || y < b.y0 + 6 || y >= b.y1 - 6)
+                        continue;
+                    if (inked(x, y) == 1) {
+                        ++ink;
+                        kept += d <= 2;
+                        for (const int side : {-3, 3}) { // against the glass right beside the stroke
+                            const auto m = n + static_cast<std::size_t>(side);
+                            if (inked(x + side, y) == 0)
+                                worst = std::min(worst, ratio(luma(after[n]), luma(after[m])));
+                        }
+                    } else if (inked(x - 3, y) + inked(x - 2, y) + inked(x - 1, y) + inked(x, y) + inked(x + 1, y) + inked(x + 2, y) + inked(x + 3, y) == 0 &&
+                               std::abs(y - tabHeight) > 3 && inked(x, y - 3) + inked(x, y + 3) == 0) {
+                        ++flat;
+                        turned += d >= 3;
+                        shift += d;
+                    }
+                }
+            std::printf("  window accent, %s, inset %.0f: %.1f/255 mean change of the flat bar (%.1f%% of it), ink kept %.1f%%, worst contrast %.1f : 1, %llu px changed outside\n",
+                        dark ? "dark" : "light", double(inset), shift / static_cast<double>(flat), 100.0 * static_cast<double>(turned) / static_cast<double>(flat), 100.0 * static_cast<double>(kept) / static_cast<double>(ink), worst,
+                        static_cast<unsigned long long>(outside));
+            CHECK(outside == 0);
+            CHECK(shift / static_cast<double>(flat) > 6);
+            CHECK(kept == ink);
+            CHECK(worst >= 4.5);
+
+            // What the readback says decides how light or dark the glass is.
+            {
+                StateGuard guard;
+                CHECK(gl.sampleAccent(1, window.texture, scene.block) && gl.submitLuma(21, 0));
+            }
+            const auto read = awaitLuma(gl);
+            CHECK(read.size() == 1 && read[0].owner == 21 && read[0].cells.size() == 1);
+            const double expected = (skin.tabs[1] + skin.bar[1]) / 2.0 / 255;
+            CHECK(read.size() == 1 && std::abs(double(read[0].cells[0].luma) - expected) < 0.04);
+
+            // A turned light: only the rim is finished again, and it equals glass finished whole.
+            gl.view.light = pointerLight(400, 40, scene.at.width / 2, 42, scene.at.width, 84, restingLight);
+            scene.look = finishBlock(scene.island.lens, scene.island.paint, scene.island.key.tile, gl.view, dark ? 1.0F : 0.0F);
+            auto rims = rimRegion(scene.look, scene.island.paint);
+            for (auto& s : rims)
+                s = {s.x0 - b.x0, s.y0 - b.y0, s.x1 - b.x0, s.y1 - b.y0};
+            const Picture partly(w, h, show), whole(w, h, show);
+            { StateGuard guard; CHECK(gl.renderAccent(scene.glass, scene.island, scene.entry.levels, scene.look, rims) == Result::ok); }
+            scene.over(partly, window);
+            { StateGuard guard; scene.finish(); }
+            scene.over(whole, window);
+            CHECK(partly.read() == whole.read() && partly.read() != after);
+
+            // The corners of the window stay cut, and an invisible window gets nothing.
+            scene.block.v[AccentBlock::cut] = {40, 2, 1, 1};
+            const Picture cut(w, h, show);
+            scene.over(cut, window);
+            CHECK(cut.read()[0] == before[0] && cut.read()[4 * w + 4] == before[4 * w + 4]);
+            scene.block.v[AccentBlock::cut] = {0, 2, 0, 1};
+            const Picture none(w, h, show);
+            scene.over(none, window);
+            CHECK(none.read() == before);
+        }
+
+    { // a bar without any flat color, such as a photo, keeps every pixel but the light on the rim
+        const Picture window(w, h, desktop), screen(w, h, desktop);
+        WindowRegion r;
+        r.size = 84;
+        r.radius = 12;
+        AccentScene scene(gl, behind, r, false);
+        scene.over(screen, window);
+        const auto before = window.read(), after = screen.read();
+        u64 changed = 0;
+        for (std::size_t n = 0; n < before.size(); ++n)
+            changed += before[n] != after[n];
+        std::printf("  a bar without a background of its own: %.2f%% of it changed\n", 100.0 * static_cast<double>(changed) / static_cast<double>(scene.at.box.area()));
+        CHECK(static_cast<double>(changed) < 0.2 * static_cast<double>(scene.at.box.area()));
+    }
+    for (const bool right : {false, true}) { // a strip that is wider than the sidebar is: the content below it is none
+        const int real = 225, strip = 270; // px
+        const auto show = [&](int x, int y) {
+            const int in = right ? w - 1 - x : x;
+            return in >= real ? Pixel{255, 255, 255, 255} : in > 30 && in < 60 && y % 40 < 12 ? Pixel{35, 38, 41, 255} : Pixel{239, 240, 241, 255};
+        };
+        const Picture window(w, h, show), screen(w, h, show);
+        WindowRegion r;
+        r.edge = right ? Edge::right : Edge::left;
+        r.size = strip / 1.5F;
+        AccentScene scene(gl, behind, r, false);
+        scene.over(screen, window);
+        const auto before = window.read(), after = screen.read();
+        u64 content = 0, glass = 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const auto n = static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x);
+                (( right ? w - 1 - x : x) >= real ? content : glass) += before[n] != after[n];
+            }
+        CHECK(content == 0 && glass > real * h * 7 / 10);
+    }
+    // GPU time of a browser's bar on a 1920 px wide screen at 1.5x
+    const auto gen = reinterpret_cast<PFNGLGENQUERIESEXTPROC>(eglGetProcAddress("glGenQueriesEXT"));
+    const auto from = reinterpret_cast<PFNGLBEGINQUERYEXTPROC>(eglGetProcAddress("glBeginQueryEXT"));
+    const auto to = reinterpret_cast<PFNGLENDQUERYEXTPROC>(eglGetProcAddress("glEndQueryEXT"));
+    const auto get = reinterpret_cast<PFNGLGETQUERYOBJECTUI64VEXTPROC>(eglGetProcAddress("glGetQueryObjectui64vEXT"));
+    const auto* const extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (!extensions || !std::strstr(extensions, "GL_EXT_disjoint_timer_query") || !gen || !from || !to || !get) {
+        std::printf("  no GPU timer\n");
+        return;
+    }
+    const Picture window(w, h, [](int x, int y) { return browser(nightSkin, x, y); }), screen(w, h, [](int x, int y) { return browser(nightSkin, x, y); });
+    WindowRegion r;
+    r.size = 84;
+    r.radius = 12;
+    AccentScene scene(gl, behind, r, true);
+    auditErrors = false;
+    const auto time = [&](const char* name, const std::function<void()>& work) {
+        GLuint query{};
+        gen(1, &query);
+        double best = 1e9;
+        for (int k = 0; k < 12; ++k) { // the clock of an idle GPU has to come up first
+            constexpr int often = 40;
+            from(GL_TIME_ELAPSED_EXT, query);
+            for (int n = 0; n < often; ++n)
+                work();
+            to(GL_TIME_ELAPSED_EXT);
+            GLuint64 ns{};
+            get(query, GL_QUERY_RESULT, &ns);
+            best = std::min(best, static_cast<double>(ns) / often / 1000);
+        }
+        std::printf("  GPU, 1920 x 126 px accent, %-34s %6.1f us\n", name, best);
+        return best;
+    };
+    const Rect all{0, 0, w, h};
+    const Target source{behind.fbo, behind.texture, w, h, std::span{&all, 1}, std::span{&all, 1}};
+    auto rims = rimRegion(scene.look, scene.island.paint);
+    StateGuard guard;
+    const double shown = time("over the window (every repaint)", [&] { (void)gl.drawAccent({screen.fbo, screen.texture, w, h, {}, std::span{&all, 1}}, std::span{&scene.at.box, 1}, window.texture, scene.glass, scene.block); });
+    time("rim for a turned light", [&] { (void)gl.renderAccent(scene.glass, scene.island, scene.entry.levels, scene.look, rims); });
+    time("whole glass finished again", [&] { scene.finish(); });
+    time("D1 and D2 for a new backdrop", [&] { (void)fill(gl, scene.entry, scene.island.key, source); });
+    CHECK(shown < 4000); // no more than that it is no accident, whatever renders this
+    auditErrors = true;
+}
+
 } // namespace
 
 // Out of focus by what is asked for, evenly from nothing on, and nothing else changes.
@@ -1265,7 +1607,8 @@ void defocus(GlesPipeline& gl) {
         CHECK(std::abs(p[0] - 31) <= 1 && std::abs(p[1] - 32) <= 1 && std::abs(p[2] - 34) <= 1 && p[3] == 255);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool accentsOnly = argc > 1 && !std::strcmp(argv[1], "accents"); // for a quick look
     const auto getDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
     const EGLDisplay display = getDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
     eglInitialize(display, nullptr, nullptr);
@@ -1282,6 +1625,11 @@ int main() {
         PaletteBook book;
         GlesPipeline gl(book);
         auditErrors = true; // the plugin asks after setup only
+        if (accentsOnly) {
+            belowWindow(gl);
+            windowAccent(gl);
+            return report("gl");
+        }
         iprParity(gl);
         contrast(gl);
         edges(gl);
@@ -1297,6 +1645,8 @@ int main() {
         lightToDark(gl);
         backdropLuma(gl);
         defocus(gl);
+        belowWindow(gl);
+        windowAccent(gl);
         stateGuard(gl);
         CHECK(gl.counters.errors == 0);
     }

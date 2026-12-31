@@ -24,12 +24,18 @@
 #include <hyprland/src/desktop/view/window/WindowEffectsController.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/layout/LayoutManager.hpp>
+#include <hyprland/src/layout/supplementary/DragController.hpp>
+#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/protocols/LayerShell.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
+#include <hyprland/src/protocols/core/Subcompositor.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/render/ElementRenderer.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/gl/GLFramebuffer.hpp>
@@ -50,6 +56,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <ranges>
 #include <stdexcept>
 
 extern "C" {
@@ -71,6 +78,10 @@ constexpr u64 unknown = 0; // damage producer
 constexpr u64 lightOnly = ~u64{0};
 // Owner of a readback nobody is mapped for yet, see Host::lookAhead.
 constexpr u64 ahead = ~u64{0};
+// The shim counts its bindings from 1. A window accent has an id beyond all of them, and the content
+// of a surface is a producer by its address: where it stands in the pass tells what it can change.
+constexpr u64 accentBit = u64{1} << 62, contentBit = u64{1} << 63;
+u64 contentOf(const CWLSurfaceResource* surface) { return reinterpret_cast<std::uintptr_t>(surface) | contentBit; }
 
 // ---- conversions ---------------------------------------------------------
 
@@ -120,6 +131,7 @@ struct CardState {
     bool turning{};                 // its repaint for a new light is on the way
     std::optional<float> luma;      // of the backdrop its pyramid holds
     bool visible{};                 // in the last frame
+    bool refused{};                 // it had no room there: a plate stands for it
 };
 
 struct Binding {
@@ -147,6 +159,31 @@ struct Binding {
     std::map<std::pair<MONITORID, u32>, CardState> cards;
     AdaptiveTone tone; // active together with the scene, if it adapts at all
     std::optional<AdaptiveTone::Known> told; // without a scene: what the client believes of the next one
+    u64 claim{}; // bytes its cards were promised, see Host::budget. Only the shell gets a promise
+    // It showed glass in a window or a popup of one: a guest. Its application chooses light or dark by the ink of its
+    // cards, the shell comes before it, and no window rule touches the window again.
+    bool guest{};
+    CHyprSignalListener orphaned; // the window or popup is gone and the wl_surface is not
+    u64 elsewhere{}; // last frame that drew its window through a transformer, which plans nothing
+    [[nodiscard]] bool denied() const { return std::ranges::any_of(cards, [](const auto& kv) { return kv.second.refused; }); }
+};
+
+// Glass on parts of a window whose application knows nothing of it. Its glass is kept finished in textures
+// of their own, so whatever the window draws on it costs one pass and no optics.
+struct Accent {
+    enum class Stale : unsigned char { none, rim, all };
+    struct Glass {
+        AccentGlass texture;
+        Stale stale{Stale::all};
+        bool ready{};
+    };
+    Binding b; // with its cards, its tone and its damage, but no client behind it
+    PHLWINDOWREF window;
+    const WindowRule* rule{}; // one of Host::rules
+    std::map<std::pair<MONITORID, u32>, Glass> glass;
+    bool probe{true};  // the color of the bar has to be measured (again)
+    bool blind{};      // and cannot be
+    bool denied{};     // no room for it in the last frame
 };
 
 struct Output {
@@ -195,6 +232,22 @@ struct Plane {
     bool exposed{};  // a fill needs pixels that something above would cull
     std::optional<float> darkMix; // none: static glass, by the committed ink
     bool fading{};   // drawn between light and dark, or short of where it is going
+    // Of a window accent: what is queued below the glass, which lies over the surface that carries the bar.
+    std::size_t above{};
+    const Render::CRenderPass* pass{};
+    const CWLSurfaceResource* bar{};
+    std::optional<CSurfacePassElement::SRenderData> carrier; // as that surface was queued
+    std::vector<WindowRegion> regions;
+    // Of a window or a popup of one.
+    enum class Grant : unsigned char { unseen, granted, refused };
+    bool window{};
+    std::vector<Grant> grants;        // for each of its cards, see Host::grant
+    std::optional<WindowShape> shape; // glass below a window ends at its corners
+    CBox clip;                        // the host cuts the picture of the window here, empty: nowhere
+    CSurfacePassElement* muted{}; // had its native blur taken away. It lives until the pass has drawn
+
+    // Only a chroma-keyed accent lies on its window.
+    [[nodiscard]] bool below(std::size_t i) const { return regions.empty() || regions[i].mode == AccentMode::alpha; }
 };
 
 // Draws one window with its border, shadow and corners as a single picture,
@@ -289,7 +342,15 @@ class Host {
         std::vector<Rect> hiddenRects;
         std::vector<Rect> damageRects;
         std::vector<std::pair<std::size_t, CRegion>> changedGlass;
+        std::vector<Rect> coverRects;
     } scratch;
+
+    // Window accents. All of this is empty without rules.
+    WindowRules rules;
+    bool accenting{}; // there are rules, and the glass is on
+    std::unordered_map<const Desktop::View::CWindow*, std::unique_ptr<Accent>> accents;
+    std::unordered_map<const Desktop::View::CWindow*, std::pair<PHLWINDOWREF, const WindowRule*>> verdicts;
+    std::shared_ptr<Plane> laying; // waits for the surface that carries its bar
 
     // Damage recorded while one owner commits, see hkCommit.
     struct Scope {
@@ -312,7 +373,16 @@ class Host {
     };
     Scope* scope{};
 
-    [[nodiscard]] bool journaling() const { return !bySurface.empty(); }
+    [[nodiscard]] bool journaling() const { return !bySurface.empty() || accenting; }
+    Binding* find(u64 id) const;
+    Accent* accentOf(u64 id) const;
+    template <class Fn>
+    void each(Fn&& fn) { // everything that shows glass
+        for (const auto& [surface, b] : bySurface)
+            fn(*b);
+        for (const auto& [window, a] : accents)
+            fn(a->b);
+    }
     Output& output(const PHLMONITOR&);
     Output* find(const Monitor::CDamageRing*);
     void refresh(Output&);
@@ -330,8 +400,24 @@ class Host {
     void apply(Binding&, const Binding::Staged&);
     void clear(Binding&, std::optional<u32> revokeReason);
     PHLLS layerOf(const Binding&) const;
+    // Where a surface with glass stands. Neither layer nor window: it has no role that could show any.
+    struct Place {
+        PHLLS layer;
+        PHLWINDOW window; // its own, or the one its popup belongs to
+        SP<Desktop::View::CPopup> popup;
+        PHLMONITOR monitor;
+    };
+    Place placeOf(const Binding&) const;
     bool eligible(const Binding&) const;
-    Result budget(const Binding&, const std::vector<Card>&, const std::vector<ProfileBinding>&);
+    Result budget(Binding&, const std::vector<Card>&, const std::vector<ProfileBinding>&);
+
+    // glass of applications
+    Binding* guestOf(const CSurfacePassElement::SRenderData&) const;
+    bool speaks(const PHLWINDOW&) const; // the application places its glass itself
+    static bool concealed(const PHLWINDOW&);
+    void conceal(const PHLWINDOW&);
+    static u64 held(const Binding&);
+    void followContent();
 
     // damage and frames
     void damage(const PHLMONITOR&, u64 producer, const CRegion&);
@@ -356,6 +442,18 @@ class Host {
     void lastMoment(Render::CRenderContext&);
     std::shared_ptr<Plane> plane(Binding&, CSurfacePassElement&, bool live);
     void draw(Render::CRenderContext&, Plane&);
+
+    // window accents
+    Result setWindowRules(WindowRules&&);
+    bool followRules();
+    const WindowRule* ruleFor(const PHLWINDOW&);
+    std::shared_ptr<Plane> accentPlane(CSurfacePassElement& first, const Render::CRenderPass*, bool live);
+    void overlay(Render::CRenderContext&, Plane&);
+    u64 accentBytes() const;
+    void grant(MONITORID);
+    void release(Accent&, std::optional<MONITORID> only = {}); // the context is current
+    void drop(const Desktop::View::CWindow*);
+    void dropAccents();
 
     // windows after an unlock
     void locked();
@@ -383,6 +481,7 @@ std::unique_ptr<Host> host;
 // ---- pass element --------------------------------------------------------
 
 constexpr char underlayName[] = "LumenGlassUnderlay";
+constexpr char overlayName[] = "LumenGlassWindowAccent";
 
 // Fills and finishes one plane right before its foreground surface draws.
 class Underlay final : public IPassElement {
@@ -401,6 +500,31 @@ class Underlay final : public IPassElement {
 
   private:
     std::shared_ptr<Plane> plane_;
+};
+
+// Lays the glass of a window accent over the bar right after the window has drawn it, and nowhere else.
+class WindowAccentOverlay final : public IPassElement {
+  public:
+    WindowAccentOverlay(std::shared_ptr<Plane> plane, double scale) : plane_(std::move(plane)) {
+        CRegion all;
+        for (const auto& island : plane_->islands)
+            all.add(box(island.paint));
+        bounds_ = all.getExtents().scale(1.0 / scale);
+    }
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+        if (host)
+            host->overlay(ctx, *plane_);
+        return {};
+    }
+    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
+    const char* passName() override { return overlayName; }
+    ePassElementType type() override { return EK_CUSTOM; }
+    std::optional<CBox> boundingBox(Render::CRenderContext&) override { return bounds_; }
+
+  private:
+    std::shared_ptr<Plane> plane_;
+    CBox bounds_;
 };
 
 // Stands below and above all windows of a monitor. Below, it keeps the screen as
@@ -502,6 +626,7 @@ using AddFn = void (*)(Render::CRenderPass*, UP<IPassElement>&&);
 using CommitFn = void (*)(Desktop::View::CLayerSurface*);
 using DamageFn = bool (*)(Monitor::CDamageRing*, const CRegion&);
 using BeginFn = Monitor::CDamageRing::CTransaction (*)(Monitor::CDamageRing*);
+using ContentFn = void (*)(Render::IHyprRenderer*, SP<CWLSurfaceResource>, double, double, double);
 
 struct Hook {
     const char* symbol;
@@ -514,6 +639,7 @@ Hook add{"_ZN6Render11CRenderPass3addEON9Hyprutils6Memory14CUniquePointerI12IPas
 Hook commit{"_ZN7Desktop4View13CLayerSurface8onCommitEv"};
 Hook damage{"_ZN7Monitor11CDamageRing6damageERKN9Hyprutils4Math7CRegionE"};
 Hook transaction{"_ZN7Monitor11CDamageRing16beginTransactionEv"};
+Hook content{"_ZN6Render13IHyprRenderer13damageSurfaceEN9Hyprutils6Memory14CSharedPointerI18CWLSurfaceResourceEEddd"}; // only with glass on windows
 u64 selfTest = 0;
 
 void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
@@ -544,6 +670,14 @@ void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
     }
     auto& ctx = g_pHyprRenderer->context();
     const bool live = host->frame.open && pass == &ctx.m_pass;
+    if (element->type() == EK_RECT && !std::strcmp(element->passName(), "CRectPassElement")) { // blur for a window whose picture is too small, as while it grows
+        auto& rect = static_cast<CRectPassElement*>(element.get())->m_data;
+        const auto w = rect.blur ? rect.blurOwner.lock() : nullptr;
+        CSurfacePassElement::SRenderData owner;
+        owner.pWindow = w;
+        if (w && !Host::concealed(w) && host->guestOf(owner))
+            rect.blur = false;
+    }
     auto* surface = element->type() == EK_SURFACE && !std::strcmp(element->passName(), "CSurfacePassElement")
         ? static_cast<CSurfacePassElement*>(element.get())
         : nullptr;
@@ -566,6 +700,63 @@ void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
                 }
         }
     }
+    if (surface && !surface->m_data.pLS)
+        if (auto* const guest = host->guestOf(surface->m_data)) {
+            auto& data = surface->m_data;
+            const auto w = host->placeOf(*guest).window;
+            if (w && !Host::concealed(w)) {
+                host->counts.blurSuppressed += data.blur;
+                data.blur = false;
+                data.discardMode &= static_cast<uint8_t>(~DISCARD_ALPHA);
+                data.discardOpacity = 0.F;
+                std::shared_ptr<Plane> plane;
+                if (data.popup)
+                    plane = data.surface == guest->surface ? host->plane(*guest, *surface, live) : nullptr;
+                else if (data.surfaceCounter == 0) { // below whatever the window lays under its own surface
+                    auto root = data;
+                    root.surface = guest->surface.lock();
+                    root.texture = root.surface->m_current.texture;
+                    root.localPos = {};
+                    root.mainSurface = true;
+                    CSurfacePassElement main{root};
+                    plane = host->plane(*guest, main, live);
+                }
+                if (plane) {
+                    UP<IPassElement> underlay = makeUnique<Underlay>(plane);
+                    original(pass, std::move(underlay));
+                    if (live)
+                        host->frame.planes.push_back(std::move(plane));
+                }
+            }
+        }
+    std::shared_ptr<Plane> over; // the glass that belongs right on top of this element
+    if (surface && host->accenting && surface->m_data.pWindow && !surface->m_data.popup) {
+        auto& data = surface->m_data;
+        if (data.surfaceCounter == 0) {
+            host->laying = host->accentPlane(*surface, pass, live);
+            if (const auto& p = host->laying) {
+                const bool below = std::ranges::contains(p->regions, AccentMode::alpha, &WindowRegion::mode);
+                if (below && data.blur) { // it would cover the glass
+                    ++host->counts.blurSuppressed;
+                    data.blur = false;
+                    p->muted = live ? surface : nullptr;
+                }
+                if (live || below) {
+                    UP<IPassElement> underlay = makeUnique<Underlay>(p);
+                    original(pass, std::move(underlay));
+                }
+                if (live)
+                    host->frame.planes.push_back(p);
+                if (!p->bar)
+                    host->laying.reset();
+            }
+        }
+        if (host->laying && host->laying->pass == pass && host->laying->bar == data.surface.get()) {
+            over = std::exchange(host->laying, nullptr);
+            over->carrier = data;
+        }
+    }
+    const double pixels = over ? over->carrier->pMonitor->m_scale : 1.0;
     if (live) {
         Item item;
         if (surface) {
@@ -582,8 +773,14 @@ void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
                 item.opaque.add(CBox(r.x1, r.y1, r.x2 - r.x1, r.y2 - r.y1).scale(scale).round());
             });
         host->frame.items.push_back(std::move(item));
+        if (over)
+            over->above = host->frame.items.size();
     }
     original(pass, std::move(element));
+    if (over) {
+        UP<IPassElement> overlay = makeUnique<WindowAccentOverlay>(std::move(over), pixels);
+        original(pass, std::move(overlay));
+    }
 }
 
 // A layer commit damages its whole box. That is the owner's own text, not new
@@ -620,6 +817,21 @@ bool hkDamage(Monitor::CDamageRing* ring, const CRegion& region) {
                 output->record(unknown, region);
         }
     return damage.original<DamageFn>()(ring, region);
+}
+
+// What a window draws is no news for glass below it, and none for the glass on its own bar.
+void hkContent(Render::IHyprRenderer* renderer, SP<CWLSurfaceResource> surface, double x, double y, double scale) {
+    const auto original = content.original<ContentFn>();
+    if (!host || !host->journaling() || host->scope || !surface) {
+        original(renderer, surface, x, y, scale);
+        return;
+    }
+    const u64 producer = contentOf(surface.get());
+    Host::Scope scope;
+    host->scope = &scope;
+    original(renderer, surface, x, y, scale);
+    host->scope = nullptr;
+    scope.forEach([&](Output* output, const CRegion& region) { output->record(producer, region); });
 }
 
 Monitor::CDamageRing::CTransaction hkTransaction(Monitor::CDamageRing* ring) {
@@ -660,7 +872,7 @@ bool installAttribution() {
 }
 
 void removeAll() {
-    for (auto* h : {&add, &commit, &damage, &transaction})
+    for (auto* h : {&add, &commit, &damage, &transaction, &content})
         remove(*h);
 }
 
@@ -755,8 +967,8 @@ void Host::pointerMoved(const Vector2D& position) {
         if (!m || !m->logicalBox().containsPoint(position))
             continue;
         CRegion turnedCards;
-        for (const auto& [surface, b] : bySurface)
-            for (auto& [key, state] : b->cards) {
+        each([&](Binding& b) {
+            for (auto& [key, state] : b.cards) {
                 if (key.first != m->m_id || !state.light || state.entry.dirty || state.paint.empty() || state.lens.opacity <= 0)
                     continue;
                 const auto next = lightFor(m, state.lens, *state.light);
@@ -767,12 +979,13 @@ void Host::pointerMoved(const Vector2D& position) {
                 if (!std::exchange(state.turning, true))
                     turnedCards.add(rim(state.shown, state.paint));
             }
+        });
         damage(m, lightOnly, turnedCards);
     }
 }
 
 void Host::followPointer() {
-    if (bySurface.empty())
+    if (bySurface.empty() && accents.empty())
         pointer.reset();
     else if (!pointer)
         pointer = Event::bus()->m_events.input.mouse.move.listen([](const Vector2D& position, Event::SCallbackInfo&) {
@@ -784,9 +997,9 @@ void Host::followPointer() {
 // ---- backdrop tone -------------------------------------------------------
 
 // A client that cannot hear backdrop_tone keeps its ink, and so its glass: white text on glass that
-// turned light under it could not be read.
+// turned light under it could not be read. The ink of an application follows its own theme, so its glass does, too.
 void Host::adapt(Binding& b) {
-    if (!b.scene || !adaptive || b.version < 2) {
+    if (!b.scene || !adaptive || b.version < 2 || b.guest) {
         b.tone.reset();
         gl.forgetLuma(b.id);
         return;
@@ -801,10 +1014,12 @@ void Host::adapt(Binding& b) {
 void Host::changed(Binding& b, AdaptiveTone::Change change) {
     if (change == AdaptiveTone::Change::none)
         return;
-    if (change == AdaptiveTone::Change::flipped) {
-        ++counts.adaptiveFlips;
+    const bool accent = b.id & accentBit; // shows nothing before its first tone
+    counts.adaptiveFlips += change == AdaptiveTone::Change::flipped;
+    if (change == AdaptiveTone::Change::flipped || accent)
         damageCards(b); // the first frame of the fade, each one asks for the next
-    }
+    if (accent)
+        return;
     shim->backdrop_tone(b.id, b.tone.light() ? 0 : 1, b.tone.lumaFixed());
 }
 
@@ -817,10 +1032,10 @@ void Host::collect(u64 patience) {
     for (auto& read : reads) {
         if (read.owner == ahead)
             aheadCells = std::move(read.cells);
-        const auto it = bindings.find(read.owner);
-        if (it == bindings.end() || !it->second->tone.active())
+        auto* const owner = find(read.owner);
+        if (!owner || !owner->tone.active())
             continue;
-        auto& b = *it->second;
+        auto& b = *owner;
         for (const auto& cell : read.cells)
             if (const auto state = b.cards.find({read.output, cell.card}); state != b.cards.end())
                 state->second.luma = cell.luma;
@@ -902,9 +1117,10 @@ void Host::rearm() {
     std::optional<double> at;
     if (gl.lumaPending())
         at = now + readback;
-    for (const auto& [surface, b] : bySurface)
-        if (const auto due = b->tone.deadline())
+    each([&](Binding& b) {
+        if (const auto due = b.tone.deadline())
             at = std::min(at.value_or(*due), *due);
+    });
     if (!at) {
         if (timer && timer->armed())
             timer->updateTimeout(std::nullopt);
@@ -928,8 +1144,7 @@ void Host::wake() {
         collect();
     }
     const double now = milliseconds();
-    for (const auto& [surface, b] : bySurface)
-        changed(*b, b->tone.settle(now));
+    each([&](Binding& b) { changed(b, b.tone.settle(now)); });
     rearm();
 }
 
@@ -969,9 +1184,16 @@ void Host::destroyed(u64 id) {
     const auto it = bindings.find(id);
     if (it == bindings.end())
         return;
-    clear(*it->second, std::nullopt);
+    auto& b = *it->second;
+    const auto w = b.guest && accenting ? placeOf(b).window : nullptr;
+    clear(b, std::nullopt);
     registry.destroy({id});
+    const bool guest = b.guest;
     bindings.erase(it);
+    if (guest)
+        followContent();
+    if (w && w->mapped()) // a rule may take over
+        g_pHyprRenderer->damageWindow(w);
 }
 
 void Host::setProfile(u64 id, u32 card, u32 profile, const char* palette) {
@@ -1004,20 +1226,96 @@ PHLLS Host::layerOf(const Binding& b) const {
     return Desktop::View::CLayerSurface::fromView(view);
 }
 
+Host::Place Host::placeOf(const Binding& b) const {
+    const auto surface = b.surface.lock();
+    const auto view = surface && surface->m_hlSurface ? surface->m_hlSurface->view() : nullptr;
+    if (!view)
+        return {};
+    Place at;
+    at.popup = Desktop::View::CPopup::fromView(view);
+    at.layer = at.popup ? at.popup->layerOwner() : Desktop::View::CLayerSurface::fromView(view);
+    if (at.layer)
+        at.monitor = at.layer->m_monitor.lock();
+    else if ((at.window = at.popup ? at.popup->windowOwner() : Desktop::View::CWindow::fromView(view)))
+        at.monitor = at.window->m_monitor.lock(); // none before it is mapped
+    return at;
+}
+
+// ---- glass of applications -----------------------------------------------
+
+// The guest whose picture this is a part of, if it shows glass.
+Binding* Host::guestOf(const CSurfacePassElement::SRenderData& data) const {
+    auto root = data.popup || !data.pWindow ? data.surface : data.pWindow->wlSurface()->resource();
+    while (root && root->m_role && root->m_role->role() == SURFACE_ROLE_SUBSURFACE) { // of a popup
+        const auto sub = static_cast<CSubsurfaceRole*>(root->m_role.get())->m_subsurface.lock();
+        root = sub ? sub->m_parent.lock() : nullptr;
+    }
+    const auto it = root ? bySurface.find(root.get()) : bySurface.end();
+    return it != bySurface.end() && it->second->guest && it->second->scene ? it->second : nullptr;
+}
+
+bool Host::speaks(const PHLWINDOW& w) const {
+    const auto root = w->wlSurface()->resource();
+    return root && std::ranges::any_of(bindings, [&](const auto& kv) { return kv.second->guest && kv.second->surface == root; });
+}
+
+// There is nothing behind a fullscreen window that anybody could see, and a hidden one is not seen itself.
+bool Host::concealed(const PHLWINDOW& w) {
+    if (w->isHidden())
+        return true;
+    const auto modes = Fullscreen::controller()->getFullscreenModes(w);
+    return modes.internal == Fullscreen::FSMODE_FULLSCREEN || modes.client == Fullscreen::FSMODE_FULLSCREEN;
+}
+
+// Its glass keeps no memory meanwhile. A fullscreen window may go to the screen without a frame that would see to it.
+void Host::conceal(const PHLWINDOW& w) {
+    if (!w || !concealed(w))
+        return;
+    for (const auto& [surface, b] : bySurface)
+        if (b->guest && placeOf(*b).window == w) {
+            g_pHyprOpenGL->makeEGLCurrent();
+            for (auto& [key, state] : b->cards) {
+                gl.release(state.entry.levels);
+                state.entry.dirty = true;
+                state.visible = state.refused = false;
+            }
+        }
+}
+
+u64 Host::held(const Binding& b) {
+    u64 bytes = 0;
+    for (const auto& [key, state] : b.cards)
+        bytes += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+    return bytes;
+}
+
+// What a window draws has to be told from what changes behind it, or every letter would rebuild its glass.
+void Host::followContent() {
+    const bool wanted = strict && enabled && (accenting || std::ranges::any_of(bindings, [](const auto& kv) { return kv.second->guest; }));
+    if (wanted && !hooks::content.hook)
+        (void)hooks::install(hooks::content, reinterpret_cast<void*>(&hooks::hkContent)); // without it a window rebuilds its glass itself
+    else if (!wanted && hooks::content.hook)
+        hooks::remove(hooks::content);
+}
+
 // Top and overlay layers and their popups. The layers below feed the host's
 // precomputed blur, where glass would sample itself.
+// And windows with their popups. Not those of X11, whose surfaces belong to Xwayland.
 bool Host::eligible(const Binding& b) const {
     const auto layer = layerOf(b);
-    if (!layer)
-        return false;
+    if (!layer) {
+        const auto w = placeOf(b).window;
+        return w && !w->backend().isX11();
+    }
     const auto surface = b.surface.lock();
     const bool popup = layer->wlSurface()->resource() != surface;
     return popup || layer->m_layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP;
 }
 
-Result Host::budget(const Binding& b, const std::vector<Card>& cards, const std::vector<ProfileBinding>& profiles) {
-    const auto layer = layerOf(b);
-    const auto m = layer ? layer->m_monitor.lock() : nullptr;
+Result Host::budget(Binding& b, const std::vector<Card>& cards, const std::vector<ProfileBinding>& profiles) {
+    const auto at = placeOf(b);
+    const bool shell = at.layer != nullptr;
+    const auto m = at.monitor || shell ? at.monitor : Desktop::focusState()->monitor(); // where a new window will most likely open
     if (!m)
         return Result::unavailable;
     const Rect everywhere{-maxExtent, -maxExtent, maxExtent, maxExtent};
@@ -1026,10 +1324,11 @@ Result Host::budget(const Binding& b, const std::vector<Card>& cards, const std:
         const auto p = std::ranges::find(profiles, c.id, &ProfileBinding::id);
         const auto lens = makeLens(c, p == profiles.end() ? Profile::balancedOptical : p->profile, 0,
                                    {0, 0, m->m_scale, m->m_scale}, 1.0F);
-        if (!gl.prepared(variantFor(lens))) { // an animated card list arrives every frame
+        const bool cut = at.window && !at.popup;
+        if (!gl.prepared(variantFor(lens)) || (cut && !gl.preparedCut(variantFor(lens)))) { // an animated card list arrives every frame
             g_pHyprOpenGL->makeEGLCurrent();
             StateGuard guard;
-            if (!gl.prepare(variantFor(lens)))
+            if (!(cut ? gl.prepareCut(variantFor(lens)) : gl.prepare(variantFor(lens))))
                 return Result::unavailable;
         }
         const Rect paint = cardBox(lens, everywhere);
@@ -1041,11 +1340,30 @@ Result Host::budget(const Binding& b, const std::vector<Card>& cards, const std:
         bytes += cost;
         swap = std::max(swap, cost);
     }
+    const u64 claim = bytes + swap;
+    Holdings holdings{gl.pool.limit(), 0, 0, accentBytes()};
     for (const auto& [id, other] : bindings)
-        if (id != b.id)
-            for (const auto& [key, state] : other->cards)
-                bytes += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
-    return bytes + swap <= gl.pool.limit() ? Result::ok : Result::overBudget;
+        if (id != b.id) // a window respects what the shell was promised, the shell only what is in use
+            (other->guest ? holdings.windows : holdings.shell) += shell ? held(*other) : std::max(held(*other), other->claim);
+    const auto admission = admit(claim, shell, holdings);
+    if (!admission.fits)
+        return Result::overBudget;
+    b.claim = shell ? claim : 0;
+    if (admission.dropAccents || admission.dropWindows)
+        g_pHyprOpenGL->makeEGLCurrent();
+    if (admission.dropAccents)
+        for (auto& [window, a] : accents) {
+            damageCards(a->b);
+            release(*a);
+        }
+    if (admission.dropWindows) // the next frame shares out what is left, see grant()
+        for (auto& [surface, other] : bySurface)
+            if (other->guest) {
+                damageCards(*other);
+                for (auto& [key, state] : other->cards)
+                    gl.release(state.entry.levels);
+            }
+    return Result::ok;
 }
 
 void Host::replace(u64 id, u64 serial, u32 phase, i32 width, i32 height, const void* data, std::size_t bytes) {
@@ -1145,9 +1463,9 @@ void Host::apply(Binding& b, const Binding::Staged& staged) {
         b.told = known;
         return;
     }
-    const auto layer = layerOf(b);
-    const auto m = layer ? layer->m_monitor.lock() : nullptr;
-    if (result == Result::ok && (!enabled || !m || !eligible(b)))
+    const auto at = placeOf(b);
+    const auto& m = at.monitor;
+    if (result == Result::ok && (!enabled || !eligible(b) || (!m && !(at.window && !at.window->mapped()))))
         result = Result::unavailable;
     if (result != Result::ok)
         return reject(b, staged.serial, result);
@@ -1164,29 +1482,41 @@ void Host::apply(Binding& b, const Binding::Staged& staged) {
     next->width = active.surfaceWidth;
     next->height = active.surfaceHeight;
 
-    // Old and new bounds of every card that changed.
-    const auto popup = Desktop::View::CPopup::fromView(surface->m_hlSurface->view());
-    const Vector2D origin = (popup ? popup->coordsGlobal() : Vector2D{layer->m_geometry.x, layer->m_geometry.y}) - m->m_position;
-    CRegion changed;
+    // Old and new bounds of every card that changed. A window may stand on several monitors.
+    std::vector<std::pair<PHLMONITOR, CRegion>> changed;
+    if (at.layer)
+        changed.emplace_back(m, CRegion{});
+    else
+        for (const auto& each : State::monitorState()->monitors())
+            changed.emplace_back(each, CRegion{});
+    const auto place = at.layer ? (at.popup ? at.popup->coordsGlobal() : Vector2D{at.layer->m_geometry.x, at.layer->m_geometry.y})
+        : at.popup ? at.popup->coordsGlobal() - at.window->backend().geometry().box.pos()
+                   : at.window->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
     const auto unchanged = [&](std::size_t i, const Scene& in) {
         const auto j = static_cast<std::size_t>(std::ranges::find(in.cards, next->cards[i]) - in.cards.begin());
         return j < in.cards.size() && in.profiles[j] == next->profiles[i] && in.palette == next->palette;
     };
-    for (std::size_t i = 0; i < next->cards.size(); ++i) {
-        if (b.scene && unchanged(i, *b.scene))
-            continue;
-        const auto& c = next->cards[i];
-        const auto lens = makeLens(c, next->profiles[i], 0, {origin.x * m->m_scale, origin.y * m->m_scale, m->m_scale, m->m_scale}, 1.0F);
-        changed.add(box(paintBox(lens, {-maxExtent, -maxExtent, maxExtent, maxExtent})).expand(2));
-        if (const auto old = b.cards.find({m->m_id, c.id}); old != b.cards.end())
-            changed.add(box(old->second.paint));
+    for (auto& [on, region] : changed) {
+        const Vector2D origin = (place - on->m_position) * on->m_scale;
+        for (std::size_t i = 0; i < next->cards.size(); ++i) {
+            if (b.scene && unchanged(i, *b.scene))
+                continue;
+            const auto& c = next->cards[i];
+            const auto lens = makeLens(c, next->profiles[i], 0, {origin.x, origin.y, on->m_scale, on->m_scale}, 1.0F);
+            region.add(box(paintBox(lens, {-maxExtent, -maxExtent, maxExtent, maxExtent})).expand(2));
+            if (const auto old = b.cards.find({on->m_id, c.id}); old != b.cards.end())
+                region.add(box(old->second.paint));
+        }
+        for (const auto& [key, state] : b.cards)
+            if (key.first == on->m_id && std::ranges::find(next->cards, key.second, &Card::id) == next->cards.end())
+                region.add(box(state.paint));
+        if (!at.layer)
+            region.intersect(box(monitorRect(on)));
     }
     std::vector<CardState*> gone;
     for (auto& [key, state] : b.cards)
-        if (std::ranges::find(next->cards, key.second, &Card::id) == next->cards.end()) {
-            changed.add(box(state.paint));
+        if (std::ranges::find(next->cards, key.second, &Card::id) == next->cards.end())
             gone.push_back(&state);
-        }
     if (!gone.empty()) {
         g_pHyprOpenGL->makeEGLCurrent();
         for (auto* state : gone)
@@ -1196,10 +1526,22 @@ void Host::apply(Binding& b, const Binding::Staged& staged) {
 
     b.scene = std::move(next);
     bySurface[surface.get()] = &b;
+    if (at.window && !std::exchange(b.guest, true)) {
+        followContent();
+        b.orphaned = surface->m_hlSurface->m_events.destroy.listen([this, &b] {
+            clear(b, b.scene ? std::optional<u32>{6} : std::nullopt);
+            b.guest = false; // the surface may get another role
+            followContent();
+        });
+        if (!at.popup) // what a rule laid on it goes
+            drop(at.window.get());
+    }
     followPointer();
-    (void)output(m);
+    for (const auto& [on, region] : changed) {
+        (void)output(on);
+        damage(on, b.id, region);
+    }
     adapt(b);
-    damage(m, b.id, changed);
     ++counts.activated;
     shim->active(b.id, staged.serial);
 }
@@ -1209,6 +1551,14 @@ void Host::clear(Binding& b, std::optional<u32> revokeReason) {
     b.pending.reset();
     b.queue.clear();
     registry.unmap({b.id});
+    if (std::exchange(b.claim, 0) || (b.guest && b.scene)) { // now there may be room
+        for (auto& [window, a] : accents)
+            if (const auto w = a->denied ? a->window.lock() : nullptr)
+                g_pHyprRenderer->damageWindow(w);
+        for (const auto& [surface, other] : bySurface)
+            if (other != &b && other->denied())
+                damageCards(*other);
+    }
     if (b.scene) {
         damageCards(b);
         std::erase_if(bySurface, [&](const auto& kv) { return kv.second == &b; });
@@ -1222,10 +1572,10 @@ void Host::clear(Binding& b, std::optional<u32> revokeReason) {
         for (auto& [key, state] : b.cards)
             gl.release(state.entry.levels);
         b.cards.clear();
-        if (bySurface.empty()) // nothing left to swap with
+        if (!journaling()) // nothing left to swap with
             gl.pool.trim();
     }
-    if (bySurface.empty())
+    if (!journaling())
         outputs.clear();
     followPointer();
     if (revokeReason) {
@@ -1255,6 +1605,10 @@ void Host::stage(const Event::SRenderStageEvent& event) {
             if (auto* const reveal = revealOn(event.monitor))
                 advance(*reveal, event.monitor); // its damage belongs to this frame
             frame.open = false;
+            if (accenting && event.monitor)
+                if (const auto alone = event.monitor->m_solitaryClient.lock())
+                    if (const auto* const rule = ruleFor(alone); rule && !rule->excludeFullscreen && !speaks(alone))
+                        event.monitor->m_solitaryClient.reset(); // else its buffer goes to the screen as it is
             if (!strict && journaling() && event.monitor) {
                 auto& o = output(event.monitor);
                 const auto now = event.monitor->m_damage.getBufferDamage(1);
@@ -1286,10 +1640,11 @@ void Host::stage(const Event::SRenderStageEvent& event) {
             }
             for (const auto& p : frame.planes)
                 if (p->fading)
-                    if (const auto it = bindings.find(p->binding); it != bindings.end())
-                        damageCards(*it->second);
+                    if (auto* const b = find(p->binding))
+                        damageCards(*b);
             frame.items.clear();
             frame.planes.clear();
+            laying.reset();
             if (auto* const reveal = revealOn(event.monitor)) {
                 reveal->rehearsed = true;
                 if (reveal->moving()) {
@@ -1328,6 +1683,39 @@ void Host::begin(Render::CRenderContext& ctx, const PHLMONITOR& m) {
     }
 }
 
+std::array<float, 4> sourceBox(Render::CRenderContext&, CSurfacePassElement&, const CBox& target);
+
+// Where the surface of a window lies on the screen. While the window changes its size its picture is stretched, cut
+// or continued, not simply fitted into the box.
+Mapping mappingOf(CSurfacePassElement& element, const CBox& target) {
+    const auto& data = element.m_data;
+    const auto& now = data.surface->m_current;
+    const Mapping fitted{target.x, target.y, target.w / now.size.x, target.h / now.size.y};
+    if (!data.pWindow || !data.mainSurface || now.bufferSize.x < 1 || now.bufferSize.y < 1 || (now.viewport.hasSource && now.transform != WL_OUTPUT_TRANSFORM_NORMAL))
+        return fitted;
+    const auto uv = sourceBox(g_pHyprRenderer->context(), element, target);
+    CBox all{0, 0, 1, 1}; // of the buffer, what the surface is
+    if (now.viewport.hasSource)
+        all = now.viewport.source.copy().scale(now.scale).scale(Vector2D{1, 1} / now.bufferSize);
+    const Vector2D shown{double{uv[2]} - uv[0], double{uv[3]} - uv[1]};
+    if (shown.x < 1e-5 || shown.y < 1e-5 || all.w < 1e-5 || all.h < 1e-5)
+        return fitted;
+    return {target.x + (all.x - uv[0]) / shown.x * target.w, target.y + (all.y - uv[1]) / shown.y * target.h,
+            target.w / shown.x * all.w / now.size.x, target.h / shown.y * all.h / now.size.y};
+}
+
+// What drawSurface() leaves of a window.
+WindowShape shapeOf(const CSurfacePassElement::SRenderData& data, const CBox& target) {
+    const auto& look = data.pWindow->presentation();
+    const float dimmed = look.notRespondingTint() > 0 ? look.notRespondingTint() : look.dimPercent();
+    return {outward(target), data.dontRound ? 0.0F : static_cast<float>(std::max(data.rounding - 1, 0)), data.dontRound ? 2.0F : data.roundingPower, 1.0F - dimmed};
+}
+
+float opacityOf(const CSurfacePassElement::SRenderData& data) {
+    const auto view = Desktop::View::CWLSurface::fromResource(data.surface);
+    return data.alpha * data.fadeAlpha * (view ? view->m_alphaModifier * view->m_overallOpacity : 1.0F);
+}
+
 std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, bool live) {
     const auto& data = element.m_data;
     const auto m = data.pMonitor.lock();
@@ -1338,16 +1726,23 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
     const auto target = element.getTexBox().scale(m->m_scale).round();
     if (size.x < 1 || size.y < 1 || target.w <= 1 || target.h <= 1)
         return nullptr;
-    const Mapping map{target.x, target.y, target.w / size.x, target.h / size.y};
-    const auto view = Desktop::View::CWLSurface::fromResource(data.surface);
-    const float opacity = data.alpha * data.fadeAlpha * (view ? view->m_alphaModifier * view->m_overallOpacity : 1.0F);
+    const Mapping map = b.guest ? mappingOf(element, target) : Mapping{target.x, target.y, target.w / size.x, target.h / size.y};
+    const float opacity = opacityOf(data);
 
     auto& o = output(m);
     auto p = std::make_shared<Plane>();
     p->binding = b.id;
     p->frame = live ? frame.id : 0;
-    p->order = frame.items.size();
+    p->order = p->above = frame.items.size();
     p->scene = b.scene;
+    if (b.guest) {
+        p->window = true;
+        p->clip = data.clipBox;
+        if (data.pWindow && !data.popup)
+            p->shape = shapeOf(data, target);
+        if (!live && frame.open)
+            b.elsewhere = frame.id;
+    }
     p->monitor = m->m_id;
     const auto screen = monitorRect(m);
     const std::size_t cardCount = b.scene->cards.size();
@@ -1362,7 +1757,11 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
         const auto& card = b.scene->cards[i];
         Island island;
         island.lens = makeLens(card, b.scene->profiles[i], b.scene->palette, map, opacity);
+        if (p->shape) // the shadow would fall on the rest of the window
+            island.lens.shadowPx = island.lens.shadowDropPx = 0;
         island.paint = paintBox(island.lens, screen);
+        if (p->shape)
+            island.paint = island.paint.clip(p->shape->box);
         const auto f = lensFootprint(island.paint, screen.x1, screen.y1, island.lens);
         island.key = {{b.id}, card.id, o.epoch, 0, 0, 2, f.tile, f.read};
         View view{map.scale(), restingLight};
@@ -1374,6 +1773,8 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
         p->views.push_back(view);
         p->blocks.push_back(p->darkMix ? finishBlock(island.lens, island.paint, f.tile, view, *p->darkMix)
                                     : finishBlock(island.lens, palettes.get(island.lens.paletteRevision), island.paint, f.tile, view));
+        if (p->shape)
+            p->blocks.back() = cutTo(p->blocks.back(), island.paint, *p->shape);
         p->islands.push_back(island);
     }
     return p;
@@ -1386,6 +1787,15 @@ bool opticalFormat(const SP<Render::IFramebuffer>& fb, u64& epoch) {
     epoch = mix(description->id() + 1, fb->m_drmFormat);
     const auto tf = description->value().transferFunction;
     return tf == NColorManagement::CM_TRANSFER_FUNCTION_SRGB || tf == NColorManagement::CM_TRANSFER_FUNCTION_GAMMA22;
+}
+
+// How far the picture goes when it is drawn somewhere else at its own size, as a window is for a transformer. None: at another size.
+std::optional<Vector2D> shiftOf(Render::CRenderContext& ctx) {
+    CBox moved{0, 0, 1024, 1024};
+    ctx.m_data.renderModif.applyToBox(moved);
+    if (std::abs(moved.w - 1024) > 0.5 || std::abs(moved.h - 1024) > 0.5)
+        return std::nullopt;
+    return moved.pos().round();
 }
 
 // Every element is queued and none has drawn: the one place where a plane can
@@ -1405,18 +1815,33 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
     CRegion added;
     scratch.changedGlass.clear();
     counts.frames += !frame.planes.empty();
+    grant(m->m_id);
+    for (const auto& p : frame.planes) // no glass, then its window keeps the blur it had
+        if (p->muted && std::ranges::none_of(std::views::iota(std::size_t{0}, p->islands.size()),
+                                             [&](std::size_t i) { return p->below(i) && p->grants[i] == Plane::Grant::granted && optical; }))
+            p->muted->m_data.blur = frame.items[p->order].blur = true;
 
     for (std::size_t index = 0; index < frame.planes.size(); ++index) {
         auto& p = *frame.planes[index];
-        auto* const b = bindings.contains(p.binding) ? bindings.at(p.binding).get() : nullptr;
+        auto* const b = find(p.binding);
+        auto* const accent = accentOf(p.binding);
         if (!b)
             continue;
         p.plate = !optical;
 
-        CRegion below;
+        CRegion below, own; // own: what an accented window drew itself
         for (const auto& [producer, region] : o.sealed) {
             if (producer == lightOnly)
                 continue;
+            if (producer & contentBit) {
+                const auto item = std::ranges::find(frame.items, producer, [](const auto& i) { return contentOf(static_cast<const CWLSurfaceResource*>(i.id)); });
+                const auto at = static_cast<std::size_t>(item - frame.items.begin());
+                if (item == frame.items.end() || at < p.order)
+                    below.add(region); // or it is gone
+                else if (accent && at < p.above)
+                    own.add(region);
+                continue;
+            }
             const auto owner = std::ranges::find(frame.planes, producer, [](const auto& x) { return x->binding; });
             const auto at = static_cast<std::size_t>(owner - frame.planes.begin());
             if (producer == unknown || at < index || owner == frame.planes.end())
@@ -1455,7 +1880,9 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
             island.key.planeEpoch = scene;
             island.key.formatEpoch = format;
 
-            const bool visible = optical && !covers(scratch.hiddenRects, island.paint);
+            const bool visible = optical && (p.window ? p.grants[i] == Plane::Grant::granted : !covers(scratch.hiddenRects, island.paint));
+            const bool refused = p.window && p.grants[i] == Plane::Grant::refused, turnedAway = refused && !state.refused;
+            state.refused = refused;
             state.visible = visible && !island.paint.empty(); // also at opacity 0, where an opening panel starts
             const bool changed = p.blocks[i] != state.shown || island.paint != state.paint;
             const bool relit = changed && island.paint == state.paint && sameButLight(p.blocks[i], state.shown);
@@ -1479,6 +1906,28 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
                 if (!rimOnly)
                     scratch.changedGlass.emplace_back(index, CRegion{box(island.scheduled.invalidate)});
             }
+            if (!accent && refused && (turnedAway || changed)) { // a plate from now on, or another one
+                CRegion touched{box(island.paint)};
+                if (!state.paint.empty())
+                    touched.add(box(state.paint));
+                base.add(touched);
+                added.add(touched);
+                scratch.changedGlass.emplace_back(index, CRegion{box(island.paint)});
+            }
+            if (accent && visible && !p.below(i)) {
+                auto& glass = accent->glass[{p.monitor, island.key.card}];
+                if (island.scheduled.work == Work::rebuildAndFinish || (changed && !relit))
+                    glass.stale = Accent::Stale::all;
+                else if (changed)
+                    glass.stale = std::max(glass.stale, Accent::Stale::rim);
+                CRegion drawn = own.copy().intersect(box(island.paint));
+                accent->probe = accent->probe || !glass.ready || !drawn.empty();
+                if (!drawn.empty()) { // the flat color it is measured by may be another one, for all of the bar
+                    base.add(box(island.paint));
+                    added.add(box(island.paint));
+                    scratch.changedGlass.emplace_back(index, CRegion{box(island.paint)});
+                }
+            }
             state.shown = p.blocks[i];
             state.paint = island.paint;
             state.lens = island.lens;
@@ -1489,9 +1938,27 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
 
     // A card this frame did not show missed the damage we are about to forget.
     for (auto& [id, b] : bindings)
-        for (auto& [key, state] : b->cards)
+        for (auto& [key, state] : b->cards) {
+            if (key.first != m->m_id)
+                continue;
+            if (state.frame != frame.id) {
+                state.entry.dirty = true;
+                state.refused = false;
+            }
+            // Glass of a window nobody sees keeps no memory. It is back within the first frame that shows it. Behind a
+            // lock it stays: the windows come back through a transformer, which only shows what is there.
+            if (b->guest && b->elsewhere != frame.id && (state.frame != frame.id || !state.visible) && !g_pSessionLockManager->clientLocked()) {
+                gl.release(state.entry.levels);
+                state.visible = false;
+            }
+        }
+    for (auto& [window, a] : accents) {
+        for (auto& [key, state] : a->b.cards)
             if (key.first == m->m_id && state.frame != frame.id)
                 state.entry.dirty = true;
+        if (a->b.elsewhere != frame.id)
+            release(*a, m->m_id);
+    }
     for (const auto& [producer, region] : o.sealed)
         ++(producer == unknown ? counts.unknownDamage : counts.ownDamage);
     o.sealed.clear();
@@ -1506,17 +1973,19 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
 }
 
 void Host::draw(Render::CRenderContext& ctx, Plane& p) {
-    const auto it = bindings.find(p.binding);
+    auto* const owner = find(p.binding);
     auto* const fb = ctx.m_data.currentFB ? dynamic_cast<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get()) : nullptr;
     const auto texture = fb ? fb->getTexture() : nullptr;
-    if (it == bindings.end() || !texture || ctx.m_data.damage.empty())
+    if (!owner || !texture || ctx.m_data.damage.empty())
         return;
-    auto& b = *it->second;
+    auto& b = *owner;
+    const bool accent = b.id & accentBit;
     const bool still = ctx.m_data.renderModif.modifs.empty() || !ctx.m_data.renderModif.enabled;
     const bool live = p.frame && p.frame == frame.id && still;
     u64 format = 0;
-    if (!live)
-        p.plate = !still || !opticalFormat(ctx.m_data.currentFB, format);
+    const auto shift = p.window && !still ? shiftOf(ctx) : std::nullopt;
+    if (!live) // a window has glass there only where the optics could make it
+        p.plate = !p.window && (!still || !opticalFormat(ctx.m_data.currentFB, format));
 
     fillRects(ctx.m_data.damage, scratch.damageRects);
     counts.replays += !live;
@@ -1545,7 +2014,7 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             const auto result = fill(gl, *island.entry, island.key, target);
             if (result == Result::ok) {
                 gl.pool.pin(island.entry->levels.lease);
-                if (b.tone.active()) // here and nowhere else: no new pyramid, no measurement
+                if (b.tone.active() && !accent) // here and nowhere else: no new pyramid, no measurement
                     measured = gl.sampleLuma(island.key, cardBox(island.lens, {0, 0, target.width, target.height}), island.entry->levels.quarter) || measured;
             } else
                 ++(result == Result::unavailable ? counts.coverageFailures : counts.fillFailures);
@@ -1553,8 +2022,18 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
         if (measured && gl.submitLuma(b.id, p.monitor))
             rearm();
     }
+    auto to = target;
+    std::vector<Rect> clipped;
+    if (p.clip.w > 0 && p.clip.h > 0 && !ctx.m_data.renderingTransformedSource) {
+        fillRects(ctx.m_data.damage.copy().intersect(p.clip), clipped);
+        to.repaint = clipped;
+    }
     for (std::size_t i = 0; i < p.islands.size(); ++i) {
-        auto& island = p.islands[i];
+        if (!p.below(i)) // waits for the window, see overlay()
+            continue;
+        if (live && p.window && p.grants[i] == Plane::Grant::unseen)
+            continue;
+        auto island = p.islands[i];
         gl.view = p.views[i];
         Pyramid levels; // none: an opaque, readable plate
         if (!p.plate) {
@@ -1567,7 +2046,16 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             if (entry && gl.pool.valid(entry->levels.lease) && entry->key.tile == island.key.tile && (!live || !entry->dirty))
                 levels = entry->levels;
         }
-        if (!still) {
+        if (accent && !levels.lease) // it did not ask for glass, so it does not get a plate either
+            continue;
+        if (shift) {
+            const auto dx = static_cast<i32>(shift->x), dy = static_cast<i32>(shift->y);
+            island.paint = {island.paint.x0 + dx, island.paint.y0 + dy, island.paint.x1 + dx, island.paint.y1 + dy};
+            auto block = p.blocks[i];
+            block.v[FinishBlock::frame][0] += static_cast<float>(dx);
+            block.v[FinishBlock::frame][1] += static_cast<float>(dy);
+            (void)gl.finishWithBlock(to, island, levels, block);
+        } else if (!still) {
             CBox area{island.lens.x, island.lens.y, island.lens.w, island.lens.h};
             const float before = island.lens.w;
             ctx.m_data.renderModif.applyToBox(area);
@@ -1581,11 +2069,443 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
                 *px *= scale;
             island.paint = paintBox(island.lens, {0, 0, target.width, target.height});
             const auto& lens = island.lens;
-            (void)gl.finishWithBlock(target, island, levels, p.darkMix ? finishBlock(lens, island.paint, island.key.tile, gl.view, *p.darkMix)
-                                                                       : finishBlock(lens, palettes.get(lens.paletteRevision), island.paint, island.key.tile, gl.view));
+            auto shape = p.shape;
+            if (shape) {
+                CBox window = box(shape->box);
+                ctx.m_data.renderModif.applyToBox(window);
+                shape->box = outward(window.round());
+                shape->radius *= scale;
+                island.paint = island.paint.clip(shape->box);
+            }
+            const auto block = p.darkMix ? finishBlock(lens, island.paint, island.key.tile, gl.view, *p.darkMix)
+                                         : finishBlock(lens, palettes.get(lens.paletteRevision), island.paint, island.key.tile, gl.view);
+            (void)gl.finishWithBlock(to, island, levels, shape ? cutTo(block, island.paint, *shape) : block);
         } else {
-            (void)gl.finishWithBlock(target, island, levels, p.blocks[i]);
+            (void)gl.finishWithBlock(to, island, levels, p.blocks[i]);
         }
+    }
+}
+
+// ---- window accents ------------------------------------------------------
+
+Binding* Host::find(u64 id) const {
+    if (auto* const a = accentOf(id))
+        return &a->b;
+    const auto it = bindings.find(id);
+    return it == bindings.end() ? nullptr : it->second.get();
+}
+
+Accent* Host::accentOf(u64 id) const {
+    if (!(id & accentBit))
+        return nullptr;
+    const auto it = std::ranges::find_if(accents, [&](const auto& kv) { return kv.second->b.id == id; });
+    return it == accents.end() ? nullptr : it->second.get();
+}
+
+u64 Host::accentBytes() const {
+    u64 bytes = 0;
+    for (const auto& [window, a] : accents) {
+        for (const auto& [key, state] : a->b.cards)
+            bytes += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+        for (const auto& [key, glass] : a->glass)
+            bytes += glass.texture.bytes();
+    }
+    return bytes;
+}
+
+// Shares out the room for one frame, never what the shell was promised: first to the windows that ask for glass, then to
+// those a rule names, which get half of the pool at most. The topmost comes first. Decided by sizes alone and not by what
+// is allocated already, so the same windows get the same answer every frame.
+void Host::grant(MONITORID monitor) {
+    if (std::ranges::none_of(frame.planes, &Plane::window))
+        return;
+    u64 shell = 0, windows = 0, accented = 0, swap = 0;
+    for (const auto& [id, b] : bindings) {
+        shell += b->claim;
+        if (b->guest)
+            for (const auto& [key, state] : b->cards)
+                if (key.first != monitor) // on the other monitors
+                    windows += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+    }
+    for (const auto& [window, a] : accents) {
+        for (const auto& [key, state] : a->b.cards)
+            if (key.first != monitor)
+                accented += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+        for (const auto& [key, glass] : a->glass)
+            if (key.first != monitor)
+                accented += glass.texture.bytes();
+    }
+    const u64 limit = gl.pool.limit(), room = limit - std::min(limit, shell);
+    const auto share = [&](bool guests) {
+        CRegion cover;
+        std::size_t j = frame.items.size();
+        for (const auto& plane : std::views::reverse(frame.planes)) {
+            auto& p = *plane;
+            auto* const a = accentOf(p.binding);
+            if (!p.window || guests != !a)
+                continue;
+            p.grants.assign(p.islands.size(), Plane::Grant::unseen);
+            if (a)
+                a->denied = false;
+            const auto decide = [&](std::size_t from, bool below) { // what lies on a window is not covered by it
+                while (j > from)
+                    cover.add(frame.items[--j].opaque);
+                fillRects(cover, scratch.coverRects);
+                for (std::size_t i = 0; i < p.islands.size(); ++i) {
+                    const auto &t = p.islands[i].key.tile, &r = p.islands[i].paint;
+                    if (p.below(i) != below || r.empty() || covers(scratch.coverRects, r))
+                        continue;
+                    const u64 pyramid = Pool::cost(static_cast<u64>(t.x1 - t.x0), static_cast<u64>(t.y1 - t.y0)),
+                              cost = pyramid + (below ? 0 : AccentGlass::cost(r.x1 - r.x0 + 63, r.y1 - r.y0 + 63));
+                    // Glass that changes its size needs the new one before it lets go of the old one, as in budget().
+                    if (guests ? windows + cost + std::max(swap, pyramid) > room : accented + cost > limit / 2 || windows + accented + cost > room) {
+                        p.grants[i] = Plane::Grant::refused;
+                        if (a)
+                            a->denied = true;
+                        continue;
+                    }
+                    (guests ? windows : accented) += cost;
+                    if (guests)
+                        swap = std::max(swap, pyramid);
+                    p.grants[i] = Plane::Grant::granted;
+                }
+            };
+            if (a)
+                decide(p.above, false);
+            decide(p.order, true);
+        }
+    };
+    share(true);
+    share(false);
+}
+
+// Everything, or what the frame that is being planned does not show on one monitor.
+void Host::release(Accent& a, std::optional<MONITORID> only) {
+    std::erase_if(a.b.cards, [&](auto& kv) {
+        if (only && (kv.first.first != *only || (kv.second.frame == frame.id && kv.second.visible)))
+            return false;
+        gl.release(kv.second.entry.levels);
+        if (const auto it = a.glass.find(kv.first); it != a.glass.end()) {
+            gl.release(it->second.texture);
+            a.glass.erase(it);
+        }
+        return true;
+    });
+}
+
+void Host::drop(const Desktop::View::CWindow* window) {
+    const auto it = accents.find(window);
+    if (it == accents.end())
+        return;
+    damageCards(it->second->b);
+    if (g_pHyprOpenGL)
+        g_pHyprOpenGL->makeEGLCurrent();
+    release(*it->second);
+    gl.forgetLuma(it->second->b.id);
+    accents.erase(it);
+    followPointer();
+}
+
+void Host::dropAccents() {
+    while (!accents.empty())
+        drop(accents.begin()->first);
+    verdicts.clear();
+    laying.reset();
+}
+
+Result Host::setWindowRules(WindowRules&& next) {
+    if (next == rules) // a config reload says the same again
+        return Result::ok;
+    dropAccents();
+    rules = std::move(next);
+    return followRules() ? Result::ok : Result::unavailable;
+}
+
+// After the rules, the switch or the attribution changed.
+bool Host::followRules() {
+    bool on = enabled && !rules.empty();
+    if (on) {
+        g_pHyprOpenGL->makeEGLCurrent();
+        StateGuard guard;
+        const auto below = [](const auto& rule) { return std::ranges::contains(rule.regions, AccentMode::alpha, &WindowRegion::mode); };
+        if (!gl.prepareAccent() || (std::ranges::any_of(rules, below) && !gl.prepareCut(1))) {
+            Log::logger->log(Log::ERR, "[lumen-glass] window accent shader: {}", gl.error());
+            on = false;
+        }
+    }
+    const bool before = std::exchange(accenting, on);
+    if (!on)
+        dropAccents();
+    followContent();
+    if (!journaling()) {
+        outputs.clear();
+        g_pHyprOpenGL->makeEGLCurrent();
+        gl.pool.trim();
+    }
+    if (on || before)
+        for (const auto& m : State::monitorState()->monitors())
+            g_pHyprRenderer->damageMonitor(m);
+    return on || !enabled || rules.empty();
+}
+
+const WindowRule* Host::ruleFor(const PHLWINDOW& w) {
+    auto& [known, rule] = verdicts[w.get()];
+    if (known != w) {
+        known = w;
+        const auto it = std::ranges::find_if(rules, [&](const auto& r) { return r.matches(w->metadata().appID()); });
+        rule = it == rules.end() ? nullptr : &*it;
+    }
+    return rule;
+}
+
+// Hyprland's own way from a surface to its part of the buffer. It is private, and nothing else would stay the same as it.
+using SourceFn = void (Render::IElementRenderer::*)(Render::CRenderContext&, PHLWINDOW, SP<CWLSurfaceResource>, PHLMONITOR, bool, const Vector2D&, const Vector2D&, bool);
+SourceFn sourceFn();
+template <SourceFn F>
+struct Open {
+    friend SourceFn sourceFn() { return F; }
+};
+template struct Open<&Render::IElementRenderer::calculateUVForSurface>;
+
+// The corners of what the element shows, in its texture. As in IElementRenderer::drawSurface.
+std::array<float, 4> sourceBox(Render::CRenderContext& ctx, CSurfacePassElement& element, const CBox& target) {
+    const auto& data = element.m_data;
+    const auto m = data.pMonitor.lock();
+    const auto& now = data.surface->m_current;
+    const auto& drag = g_layoutManager->dragController();
+    const bool resizing = data.pWindow->sizeAnimation()->isBeingAnimated() || (drag->target() && drag->mode() == MBIND_RESIZE);
+    const auto near = [](double a, double b) { return std::abs(a - b) < 3; };
+    const bool misaligned = std::floor(m->m_scale) != m->m_scale && now.scale == 1 && target.size() != now.bufferSize && near(target.w, now.bufferSize.x) &&
+        near(target.h, now.bufferSize.y) && !resizing;
+    auto& topLeft = ctx.m_data.primarySurfaceUVTopLeft;
+    auto& bottomRight = ctx.m_data.primarySurfaceUVBottomRight;
+    const auto before = std::pair{topLeft, bottomRight};
+    topLeft = bottomRight = Vector2D(-1, -1);
+    (g_pHyprRenderer->elementRenderer().get()->*sourceFn())(ctx, data.pWindow, data.surface, m, data.mainSurface, target.size(), element.getTexBox().size(), misaligned);
+    std::array<float, 4> out{0, 0, 1, 1};
+    if (topLeft != Vector2D(-1, -1) || bottomRight != Vector2D(-1, -1))
+        out = {static_cast<float>(topLeft.x), static_cast<float>(topLeft.y), static_cast<float>(bottomRight.x), static_cast<float>(bottomRight.y)};
+    std::tie(topLeft, bottomRight) = before;
+    return out;
+}
+
+// Asked with the first surface of a window: is there a bar to turn into glass, and which of its surfaces shows it?
+std::shared_ptr<Plane> Host::accentPlane(CSurfacePassElement& first, const Render::CRenderPass* pass, bool live) {
+    const auto& data = first.m_data;
+    const auto& w = data.pWindow;
+    const auto m = data.pMonitor.lock();
+    const auto* const rule = m && w->mapped() && !w->isHidden() ? ruleFor(w) : nullptr;
+    if (!rule || speaks(w) || (rule->excludeFullscreen && concealed(w)))
+        return nullptr;
+    const auto screen = monitorRect(m);
+    const auto window = CBox{data.pos - m->m_position, {data.w, data.h}}.scale(m->m_scale).round();
+    const Rect whole{static_cast<i32>(window.x), static_cast<i32>(window.y), static_cast<i32>(window.x + window.w), static_cast<i32>(window.y + window.h)};
+    auto p = std::make_shared<Plane>();
+    std::vector<std::pair<u32, AccentRect>> cards;
+    for (std::size_t i = 0; i < rule->regions.size(); ++i)
+        if (const auto r = windowAccentRect(whole, rule->regions[i], m->m_scale); !r.box.clip(screen).empty()) {
+            cards.emplace_back(static_cast<u32>(i + 1), r);
+            p->regions.push_back(rule->regions[i]);
+        }
+    if (cards.empty())
+        return nullptr;
+    // Browsers draw into a subsurface over an empty window. The topmost surface with all of the opaque bars has them.
+    const auto keyed = [&] { return std::ranges::contains(p->regions, AccentMode::chromaKey, &WindowRegion::mode); };
+    if (keyed())
+        w->wlSurface()->resource()->breadthfirst(
+        [&](SP<CWLSurfaceResource> s, const Vector2D& offset, void*) {
+            const auto& texture = s->m_current.texture;
+            if (!texture || !texture->m_texID || s->m_current.size.x < 1 || s->m_current.size.y < 1)
+                return;
+            auto probe = data;
+            probe.localPos = offset;
+            probe.texture = texture;
+            probe.surface = s;
+            probe.mainSurface = s == w->wlSurface()->resource();
+            const auto shown = CSurfacePassElement{probe}.getTexBox().scale(m->m_scale).round().expand(2);
+            if (!std::ranges::all_of(cards, [&](const auto& c) {
+                    const auto& r = c.second.box;
+                    return p->below(static_cast<std::size_t>(&c - cards.data())) || (shown.x <= r.x0 && shown.y <= r.y0 && shown.x + shown.w >= r.x1 && shown.y + shown.h >= r.y1);
+                }))
+                return;
+            const bool readable = texture->m_type != Render::TEXTURE_EXTERNAL && texture->m_transform == HYPRUTILS_TRANSFORM_NORMAL;
+            p->bar = readable ? s.get() : nullptr;
+        },
+        nullptr);
+    if (!p->bar && keyed()) { // what is transparent can do without
+        for (std::size_t i = cards.size(); i-- > 0;)
+            if (!p->below(i)) {
+                cards.erase(cards.begin() + static_cast<std::ptrdiff_t>(i));
+                p->regions.erase(p->regions.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        if (cards.empty())
+            return nullptr;
+    }
+
+    auto& a = accents[w.get()];
+    if (!a || a->window != w || a->rule != rule) {
+        static u64 ids = 0;
+        if (a) { // another window at an old address
+            g_pHyprOpenGL->makeEGLCurrent();
+            release(*a);
+        }
+        a = std::make_unique<Accent>();
+        a->b.id = ++ids | accentBit;
+        a->window = w;
+        a->rule = rule;
+        // The application has chosen its ink for the bar it drew, so the glass has to be as light or as dark as that.
+        // Where nothing is keyed the system's theme is the best guess.
+        if (std::ranges::any_of(rule->regions, [](const auto& r) { return r.mode == AccentMode::chromaKey; }))
+            a->b.tone.activate(palettes.active().isLight);
+        followPointer();
+    }
+    if (!live && frame.open)
+        a->b.elsewhere = frame.id;
+
+    auto& o = output(m);
+    p->binding = a->b.id;
+    p->frame = live ? frame.id : 0;
+    p->order = p->above = frame.items.size();
+    p->monitor = m->m_id;
+    p->pass = pass;
+    p->window = true;
+    p->clip = data.clipBox;
+    p->shape = shapeOf(data, window);
+    const float opacity = opacityOf(data);
+    if (a->b.tone.active()) {
+        p->darkMix = a->b.tone.darkMix(milliseconds());
+        p->fading = live && *p->darkMix != a->b.tone.target();
+    }
+    for (std::size_t i = 0; i < cards.size(); ++i) {
+        const auto& [id, r] = cards[i];
+        const auto fixed = [](float v) { return static_cast<Fixed>(std::lround(double{v} * unit)); };
+        const Card card{id, 0, 0, fixed(r.width), fixed(r.height), fixed(r.radius), 4 * unit, Style::neutral};
+        Island island;
+        island.lens = makeLens(card, p->regions[i].profile, 0, {double(r.box.x0), double(r.box.y0), m->m_scale, m->m_scale}, p->below(i) ? opacity : 1.0F);
+        island.lens.w = static_cast<float>(r.box.x1 - r.box.x0);
+        island.lens.h = static_cast<float>(r.box.y1 - r.box.y0);
+        island.lens.shadowPx = island.lens.shadowDropPx = 0; // it would fall on the rest of the window
+        island.paint = r.box.clip(screen);
+        const auto f = lensFootprint(island.paint, screen.x1, screen.y1, island.lens);
+        island.key = {{a->b.id}, id, o.epoch, 0, 0, 2, f.tile, f.read};
+        View view{m->m_scale, restingLight};
+        const auto state = a->b.cards.find({p->monitor, id});
+        if (state != a->b.cards.end() && state->second.light)
+            view.light = *state->second.light;
+        else if (strict)
+            view.light = lightFor(m, island.lens, restingLight);
+        p->views.push_back(view);
+        p->blocks.push_back(p->darkMix ? finishBlock(island.lens, island.paint, f.tile, view, *p->darkMix)
+                                       : finishBlock(island.lens, palettes.active(), island.paint, f.tile, view));
+        if (p->below(i))
+            p->blocks.back() = cutTo(p->blocks.back(), island.paint, *p->shape);
+        p->islands.push_back(island);
+    }
+    return p;
+}
+
+void Host::overlay(Render::CRenderContext& ctx, Plane& p) {
+    auto* const a = accentOf(p.binding);
+    auto* const fb = ctx.m_data.currentFB ? dynamic_cast<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get()) : nullptr;
+    const auto texture = fb ? fb->getTexture() : nullptr;
+    if (!a || !p.carrier || !texture || ctx.m_data.damage.empty())
+        return;
+    const auto m = p.carrier->pMonitor.lock();
+    const auto w = a->window.lock();
+    const auto& picture = p.carrier->texture;
+    if (!m || !w || !picture || !picture->m_texID)
+        return;
+    // A transformer has the window drawn somewhere else, at its own size. Anything else has no glass to show.
+    Vector2D shift;
+    const bool still = ctx.m_data.renderModif.modifs.empty() || !ctx.m_data.renderModif.enabled;
+    if (!still) {
+        const auto moved = shiftOf(ctx);
+        if (!moved)
+            return;
+        shift = *moved;
+    }
+    const bool live = p.frame && p.frame == frame.id && still && !p.plate;
+
+    CSurfacePassElement element{*p.carrier};
+    const auto& data = element.m_data;
+    const auto shown = element.getTexBox().scale(m->m_scale).round();
+    if (shown.w <= 1 || shown.h <= 1)
+        return;
+    const auto uv = sourceBox(ctx, element, shown);
+    const float opacity = opacityOf(data);
+    const auto shape = shapeOf(data, shown);
+    const auto f = [](double v) { return static_cast<float>(v); };
+
+    const Target target{fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y), {}, {}};
+    CRegion open = ctx.m_data.damage.copy();
+    if (!ctx.m_data.renderingTransformedSource && data.clipBox.w > 0 && data.clipBox.h > 0)
+        open.intersect(data.clipBox);
+    StateGuard guard;
+    bool measured = false, keyed = false;
+    for (std::size_t i = 0; i < p.islands.size(); ++i) {
+        if (p.below(i))
+            continue;
+        const auto& island = p.islands[i];
+        const auto& region = p.regions[i];
+        const std::pair key{p.monitor, island.key.card};
+        const auto it = a->glass.find(key);
+        if (it == a->glass.end())
+            continue;
+        auto& glass = it->second;
+        if (live && glass.stale != Accent::Stale::none && island.entry && !island.entry->dirty && gl.pool.valid(island.entry->levels.lease)) {
+            const Rect whole{0, 0, island.paint.x1 - island.paint.x0, island.paint.y1 - island.paint.y0};
+            auto turned = rimRegion(p.blocks[i], island.paint);
+            for (auto& r : turned)
+                r = {r.x0 - island.paint.x0, r.y0 - island.paint.y0, r.x1 - island.paint.x0, r.y1 - island.paint.y0};
+            gl.view = p.views[i];
+            const bool rimOnly = glass.stale == Accent::Stale::rim && glass.ready;
+            if (gl.renderAccent(glass.texture, island, island.entry->levels, p.blocks[i], rimOnly ? Region{turned} : Region{&whole, 1}) == Result::ok) {
+                glass.stale = Accent::Stale::none;
+                glass.ready = true;
+            } else {
+                glass.ready = glass.ready && glass.texture.texture;
+                ++counts.fillFailures;
+            }
+        }
+        const auto state = a->b.cards.find(key);
+        if (state == a->b.cards.end())
+            continue;
+        const auto x = [&](double v) { return f(v + shift.x); };
+        const auto y = [&](double v) { return f(v + shift.y); };
+        const auto& l = island.lens;
+        AccentBlock block;
+        block.v[AccentBlock::card] = {x(l.x + 0.5 * l.w), y(l.y + 0.5 * l.h), 0.5F * l.w, 0.5F * l.h};
+        block.v[AccentBlock::shape] = {l.radius, l.power, region.tolerance, region.strength};
+        block.v[AccentBlock::content] = {x(shown.x), y(shown.y), f(shown.w), f(shown.h)};
+        block.v[AccentBlock::uvBox] = uv;
+        block.v[AccentBlock::windowBox] = block.v[AccentBlock::content];
+        block.v[AccentBlock::cut] = {shape.radius, shape.power, opacity, shape.light};
+        block.v[AccentBlock::style] = {region.edge == Edge::left ? 1.0F : region.edge == Edge::right ? 2.0F : 0.0F,
+                                       picture->m_type == Render::TEXTURE_RGBX || picture->m_opaque ? 1.0F : 0.0F, 0, m->m_scale};
+        block.v[AccentBlock::glassAt] = {x(island.paint.x0), y(island.paint.y0), 1.5F, 0.12F};
+        block.v[AccentBlock::ink] = {p.darkMix ? *p.darkMix : palettes.active().isLight ? 0.0F : 1.0F, data.fadeAlpha > 0 ? opacity / data.fadeAlpha : 0.0F, data.fadeAlpha, 0};
+        if (live && a->probe) {
+            keyed = true;
+            measured = gl.sampleAccent(island.key.card, picture->m_texID, block) || measured;
+        }
+        // Finished for this very place and size, and in the right tone
+        if (!glass.ready || state->second.paint != island.paint || (a->b.tone.active() && !a->b.tone.resolved() && !a->blind))
+            continue;
+        const Rect at{island.paint.x0 + static_cast<i32>(shift.x), island.paint.y0 + static_cast<i32>(shift.y),
+                      island.paint.x1 + static_cast<i32>(shift.x), island.paint.y1 + static_cast<i32>(shift.y)};
+        CRegion part = open.copy().intersect(box(at));
+        open.subtract(box(at)); // where two of them meet the first one stays
+        fillRects(part, scratch.damageRects);
+        auto to = target;
+        to.repaint = scratch.damageRects;
+        if (gl.drawAccent(to, std::span{&at, 1}, picture->m_texID, glass.texture, block) != Result::ok)
+            ++counts.fillFailures;
+    }
+    if (keyed) {
+        a->probe = false;
+        a->blind = !(measured && gl.submitLuma(a->b.id, p.monitor));
+        if (!a->blind)
+            rearm();
     }
 }
 
@@ -1824,6 +2744,7 @@ Result Host::configure(const OptionsV1& o) {
         enabled = false;
         for (auto& [id, b] : bindings)
             clear(*b, b->scene ? std::optional<u32>{5} : std::nullopt);
+        (void)followRules();
         return Result::ok;
     }
     if (!enabled) {
@@ -1835,6 +2756,7 @@ Result Host::configure(const OptionsV1& o) {
         if (shim->publish(g_pCompositor->m_wlDisplay))
             return Result::unavailable;
         enabled = true;
+        (void)followRules(); // the shell has its glass even when the windows get none
     }
     return Result::ok;
 }
@@ -1849,6 +2771,12 @@ Result Host::setPalette(Palette&& p) {
                 adapt(*b);
                 damageCards(*b);
             }
+    if (palettes.activeToken() != before)
+        for (auto& [window, a] : accents) {
+            if (a->b.tone.active())
+                changed(a->b, a->b.tone.follow(palettes.active().isLight, milliseconds()));
+            damageCards(a->b);
+        }
     return Result::ok;
 }
 
@@ -1871,10 +2799,15 @@ void Host::stats(Stats& out) {
     n("evictions", gl.pool.evictions());
     n("bindings", bindings.size());
     n("active_surfaces", bySurface.size());
-    u64 cards = 0;
-    for (const auto& [surface, b] : bySurface)
+    u64 cards = 0, guests = 0, denied = 0;
+    for (const auto& [surface, b] : bySurface) {
         cards += b->scene->cards.size();
+        guests += b->guest;
+        denied += b->denied();
+    }
     n("active_cards", cards);
+    n("window_surfaces", guests); // of them, those of windows and their popups
+    n("window_denied", denied);   // without room for all of their glass
     n("frames", counts.frames);
     n("frames_requested", counts.framesRequested);
     n("timers", timer && timer->armed()); // right now, 0 at rest
@@ -1882,6 +2815,13 @@ void Host::stats(Stats& out) {
     n("luma_reads", gl.counters.lumaReads);
     n("adaptive_flips", counts.adaptiveFlips);
     n("looked_ahead", counts.lookedAhead);
+    u64 islands = 0;
+    for (const auto& [window, a] : accents)
+        islands += static_cast<u64>(std::ranges::count_if(a->b.cards, [](const auto& kv) { return kv.second.visible; }));
+    n("window_rules", rules.size());
+    n("window_accent_islands", islands);             // on a screen right now
+    n("window_accent_draws", gl.counters.accents);   // laid over their windows
+    n("window_accent_glasses", gl.counters.glasses); // finished, whole or only their rims
     n("damage_unknown", counts.unknownDamage);
     n("damage_own", counts.ownDamage);
     n("coverage_failures", counts.coverageFailures);
@@ -1904,6 +2844,9 @@ void Host::stats(Stats& out) {
 }
 
 void Host::shutdown() {
+    rules.clear();
+    accenting = false;
+    dropAccents();
     // Clients first: the shim revokes, goes inert and forgets this library.
     for (auto& [id, b] : bindings)
         clear(*b, std::nullopt);
@@ -1915,8 +2858,10 @@ void Host::shutdown() {
     listeners.clear();
     settleAll(); // Hyprland must not keep a transformer whose code goes away
     bindings.clear();
-    if (g_pHyprRenderer)
+    if (g_pHyprRenderer) {
         g_pHyprRenderer->context().m_pass.removeAllOfType(underlayName);
+        g_pHyprRenderer->context().m_pass.removeAllOfType(overlayName);
+    }
     frame.planes.clear();
     if (g_pHyprOpenGL)
         g_pHyprOpenGL->makeEGLCurrent();
@@ -2007,6 +2952,9 @@ void setAttribution(void* h, bool on) noexcept {
     for (auto& [id, b] : self.bindings)
         for (auto& [key, state] : b->cards)
             state.entry.dirty = true;
+    for (auto& [window, a] : self.accents)
+        for (auto& [key, state] : a->b.cards)
+            state.entry.dirty = true;
     if (on)
         self.strict = hooks::installAttribution();
     else {
@@ -2014,6 +2962,9 @@ void setAttribution(void* h, bool on) noexcept {
             hooks::remove(*hook);
         self.strict = false;
     }
+    self.followContent();
+    if (self.accenting)
+        (void)self.followRules();
 }
 
 void start() {
@@ -2059,10 +3010,39 @@ void start() {
                 host->gl.release(kv.second.entry.levels);
                 return true;
             });
+        for (auto& [window, a] : host->accents) {
+            for (auto& [key, state] : a->b.cards)
+                state.visible = state.visible && key.first != m->m_id;
+            host->release(*a, m->m_id);
+        }
         std::erase_if(host->outputs, [&](const auto& o) { return o->ring == &m->m_damage; });
     };
     host->listeners.push_back(bus.monitor.removed.listen(forget));
     host->listeners.push_back(bus.monitor.destroyMon.listen(forget));
+
+    // A window that closes is still drawn once, for the picture that fades out. The frame after that lets go of its glass.
+    host->listeners.push_back(bus.window.destroy.listen([](const PHLWINDOWREF&) {
+        if (!host)
+            return;
+        std::vector<const Desktop::View::CWindow*> gone;
+        for (const auto& [window, a] : host->accents)
+            if (!a->window.lock())
+                gone.push_back(window);
+        for (const auto* const window : gone)
+            host->drop(window);
+        std::erase_if(host->verdicts, [](const auto& kv) { return !kv.second.first.lock(); });
+    }));
+    host->listeners.push_back(bus.window.fullscreen.listen([](const PHLWINDOW& w) {
+        if (host)
+            host->conceal(w);
+    }));
+    host->listeners.push_back(bus.window.class_.listen([](const PHLWINDOW& w) {
+        if (!host || !host->accenting)
+            return;
+        host->verdicts.erase(w.get());
+        host->drop(w.get());
+        g_pHyprRenderer->damageWindow(w);
+    }));
 
     luaHost.instance = host.get();
     luaHost.configure = [](void* h, const OptionsV1* o) noexcept -> u32 {
@@ -2076,10 +3056,15 @@ void start() {
             return static_cast<Host*>(h)->setPalette(std::move(p));
         } catch (...) { return Result::unavailable; }
     };
+    luaHost.setWindowRules = [](void* h, WindowRules&& rules) noexcept {
+        try {
+            return static_cast<Host*>(h)->setWindowRules(std::move(rules));
+        } catch (...) { return Result::unavailable; }
+    };
     luaHost.setAttribution = setAttribution;
     luaHost.setAdaptive = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setAdaptive(on); };
     luaHost.stats = [](void* h, Stats& out) { static_cast<Host*>(h)->stats(out); };
-    for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette},
+    for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette}, {"set_window_rules", &lua::set_window_rules},
                                    {"ready", &lua::ready}, {"stats", &lua::stats}})
         if (!HyprlandAPI::addLuaFunction(pluginHandle, lua::nameSpace, name, fn))
             throw std::runtime_error("[lumen-glass] could not register the Lua functions");

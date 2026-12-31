@@ -1,0 +1,30 @@
+pkg_check_modules(ADW REQUIRED IMPORTED_TARGET libadwaita-1)
+pkg_check_modules(SERVER REQUIRED IMPORTED_TARGET wayland-server)
+pkg_get_variable(PROTOCOLS wayland-protocols pkgdatadir)
+
+add_executable(layout_test layout_test.cpp)
+target_include_directories(layout_test PRIVATE ../src ../../../qt-bridge/src ../../../compositor)
+add_test(NAME layout COMMAND layout_test)
+
+protocol(xdg-shell ${PROTOCOLS}/stable/xdg-shell/xdg-shell.xml)
+add_executable(bridge_test bridge_test.cpp)
+target_link_libraries(bridge_test PRIVATE xdg-shell lumen-glass-v1 PkgConfig::ADW PkgConfig::SERVER)
+target_compile_options(bridge_test PRIVATE -Wno-missing-field-initializers)
+foreach(scene window adwaita missing reject-prepare reject-activate silent)
+  add_test(NAME ${scene} COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/private.sh $<TARGET_FILE:bridge_test> ${scene})
+  set_tests_properties(${scene} PROPERTIES TIMEOUT 40 ENVIRONMENT "GIO_EXTRA_MODULES=$<TARGET_FILE_DIR:core>")
+endforeach()
+
+add_executable(load_test load_test.c)
+target_link_libraries(load_test PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME load-cost COMMAND load_test $<TARGET_FILE:lumen-gtk4-glass>)
+set_tests_properties(load-cost PROPERTIES RUN_SERIAL TRUE)
+add_test(NAME modules COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/modules_test.sh $<TARGET_FILE_DIR:core>)
+
+# For hyprland/run.sh, which ctest does not run: it needs the compositor's build and a GPU.
+pkg_check_modules(XKB REQUIRED IMPORTED_TARGET xkbcommon)
+protocol(virtual-keyboard-unstable-v1 ${CMAKE_CURRENT_SOURCE_DIR}/hyprland/virtual-keyboard-unstable-v1.xml)
+add_executable(keys hyprland/keys.c)
+target_link_libraries(keys PRIVATE virtual-keyboard-unstable-v1 PkgConfig::WAYLAND PkgConfig::XKB)
+add_executable(sidebar_demo sidebar_demo.cpp)
+target_link_libraries(sidebar_demo PRIVATE PkgConfig::ADW)

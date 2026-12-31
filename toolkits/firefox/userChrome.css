@@ -1,0 +1,115 @@
+/* Liquid Glass for Firefox: the bar at the top is truly transparent, everything below it stays opaque.
+ *
+ * Works with the lumenglass rule in README.md (edge = "top", size = 84, mode = "alpha"). Install or remove both
+ * together: without the rule the bar shows the bare desktop.
+ * Written for Firefox 162. Names of elements and tokens can change with an update: run the checks in README.md then.
+ *
+ * Left as Firefox draws it: fullscreen, themes from addons.mozilla.org, high contrast, reduced transparency and the
+ * native title bar.
+ */
+
+/* Entering fullscreen must not fade in from transparent: there is no glass behind it. */
+#main-window body {
+  transition: none !important;
+}
+
+@media not ((forced-colors) or (prefers-contrast) or (prefers-reduced-transparency)) {
+  #main-window[customtitlebar]:not([inFullscreen], [inDOMFullscreen], [mini-window], [lwtheme]:not([theme-in-app])) {
+    /* light-dark() follows the theme of the window, so this covers the system theme and Firefox's own Light and Dark. */
+    --glass-ink: light-dark(#000000, #ffffff);
+    /* Dense enough for 7 : 1 with this ink even on bare black or white, without any glass. */
+    --glass-pill: light-dark(rgb(255 255 255 / 0.72), rgb(46 46 50 / 0.83));
+    /* Denser: Firefox draws the path of an address with only 58% of the ink, and that has to stay above 5 : 1. */
+    --glass-field: light-dark(rgb(255 255 255 / 0.88), rgb(46 46 50 / 0.91));
+    /* Under everything else that has ink. The bar between stays clear, and even white glass in dark mode leaves 5 : 1. */
+    --glass-capsule: light-dark(rgb(255 255 255 / 0.26), rgb(20 20 23 / 0.46));
+    --glass-pill-hover: light-dark(rgb(255 255 255 / 0.42), rgb(72 72 78 / 0.6));
+    --glass-pill-edge:
+      inset 0 0 0 0.67px light-dark(rgb(255 255 255 / 0.65), rgb(255 255 255 / 0.16)),
+      0 0 0 0.67px light-dark(rgb(0 0 0 / 0.07), rgb(0 0 0 / 0.3)),
+      0 1px 3px light-dark(rgb(0 0 0 / 0.1), rgb(0 0 0 / 0.22));
+    --glass-solid: light-dark(#fbfbfc, #2b2b2f);
+
+    /* Firefox's own tokens, so every state it knows (selected, multiselected, dragged, muted) follows. */
+    --tab-background-color-selected: var(--glass-pill) !important;
+    --tab-background-color-hover: var(--glass-pill-hover) !important;
+    --tab-box-shadow-selected: var(--glass-pill-edge) !important;
+    --tab-text-color: var(--glass-ink) !important;
+    --tab-text-color-hover: var(--glass-ink) !important;
+    --tab-text-color-selected: var(--glass-ink) !important;
+    --toolbarbutton-icon-fill: var(--glass-ink) !important;
+    --urlbar-background-color: var(--glass-field) !important;
+    /* While you type, the field joins its list of results over the page: both opaque. */
+    --urlbar-background-color-focus: light-dark(#ffffff, #2b2b30) !important;
+    --toolbar-field-text-color: var(--glass-ink) !important;
+    --toolbar-field-text-color-focus: var(--glass-ink) !important;
+    /* An inactive window keeps its glass, its pills and its ink. Only the window buttons step back, see below. */
+    --inactive-titlebar-opacity: 1 !important;
+
+    /* The bar. Firefox 162 paints its color on <body>, not on the toolbox. */
+    & body,
+    & #titlebar,
+    & #TabsToolbar,
+    & #nav-bar {
+      background: transparent !important;
+    }
+    & #navigator-toolbox {
+      background: var(--glass-veil, transparent) !important;
+    }
+    & :is(#toolbar-menubar, #TabsToolbar, #nav-bar) {
+      color: var(--glass-ink) !important;
+      --tab-background-color: var(--glass-capsule) !important;
+      --toolbarbutton-background-color: var(--glass-capsule) !important;
+      --toolbarbutton-background-color-hover: var(--glass-pill-hover) !important;
+      --toolbarbutton-background-color-active: var(--glass-pill) !important;
+    }
+    & .titlebar-button:not(:hover) > .toolbarbutton-icon {
+      background-color: var(--glass-capsule) !important;
+    }
+    & #main-menubar > menu:not([_moz-menuactive]) {
+      background-color: var(--glass-capsule) !important;
+      border-radius: 999px;
+    }
+
+    & .urlbar:not([focused], [open]) > .urlbar-background {
+      border-color: transparent !important;
+      box-shadow: var(--glass-pill-edge) !important;
+    }
+
+    &:-moz-window-inactive .titlebar-buttonbox {
+      opacity: 0.6;
+    }
+
+    /* Everything that is not the bar. The solid color lies below the theme's own, which may be translucent. */
+    & #browser,
+    & #PersonalToolbar,
+    & #notifications-toolbar,
+    /* An open menu bar pushes the address bar out of the 84 pt that have glass. */
+    & #toolbar-menubar:not([inactive]) ~ #nav-bar {
+      background: image(var(--toolbar-background-color)) var(--glass-solid) !important;
+    }
+  }
+  /* Private windows are dark on every desktop. Firefox infers that for each toolbar from its ink, which here would
+   * follow from the answer. So it is told. */
+  #main-window[theme-effective-id="firefox-privatewindow@mozilla.org"] {
+    &,
+    & #navigator-toolbox > toolbar {
+      color-scheme: dark !important;
+    }
+  }
+
+  /* The glass is as light or dark as the desktop. A window that is not gets a veil, or its ink would drown in the glass. */
+  @media not (-moz-system-dark-theme) {
+    #main-window[theme-effective-id="firefox-compact-dark@mozilla.org"] {
+      --glass-veil: rgb(28 28 31 / 0.83);
+    }
+    #main-window[theme-effective-id="firefox-privatewindow@mozilla.org"] {
+      --glass-veil: rgb(40 29 68 / 0.83);
+    }
+  }
+  @media (-moz-system-dark-theme) {
+    #main-window[theme-effective-id="firefox-compact-light@mozilla.org"] {
+      --glass-veil: rgb(232 232 236 / 0.74);
+    }
+  }
+}

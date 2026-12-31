@@ -18,11 +18,13 @@ struct LuaHost : ControlV1 {
     void (*setAttribution)(void*, bool) noexcept{};
     void (*setAdaptive)(void*, bool) noexcept{};
     void (*stats)(void*, Stats&){};
+    Result (*setWindowRules)(void*, WindowRules&&) noexcept{};
 };
 extern LuaHost luaHost; // all null while the plugin is not running
 
 namespace lua {
 int set_palette(lua_State*);
+int set_window_rules(lua_State*);
 }
 
 } // namespace lumen::glass

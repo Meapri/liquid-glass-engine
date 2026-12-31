@@ -12,6 +12,8 @@ namespace lumen::glass {
 namespace {
 constexpr std::array<GLenum, 5> caps{GL_SCISSOR_TEST, GL_BLEND, GL_STENCIL_TEST, GL_DEPTH_TEST, GL_CULL_FACE};
 
+std::string powerOf(u32 variant) { return "#define LG_POWER " + std::to_string(variant == 2 ? 0 : 2 * (variant + 1)) + "\n"; }
+
 void drainErrors() noexcept { // bounded: a lost context reports forever
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
 }
@@ -156,10 +158,11 @@ GlesPipeline::~GlesPipeline() {
     }
     if (atlas_)
         glDeleteTextures(1, &atlas_);
-    for (auto& p : finish_)
-        if (p.id)
-            glDeleteProgram(p.id);
-    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id, luma_.id, defocus_.id})
+    for (const auto& programs : {finish_, cut_})
+        for (const auto& p : programs)
+            if (p.id)
+                glDeleteProgram(p.id);
+    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id, luma_.id, defocus_.id, accent_.id, accentTone_.id})
         if (id)
             glDeleteProgram(id);
     for (const u32 id : {linear_, trilinear_})
@@ -171,8 +174,8 @@ GlesPipeline::~GlesPipeline() {
 
 void GlesPipeline::loseContext() noexcept {
     pool.forget();
-    finish_ = {};
-    interior_ = interiorQuarter_ = interiorPlain_ = capture_ = binomial_ = luma_ = {};
+    finish_ = cut_ = {};
+    interior_ = interiorQuarter_ = interiorPlain_ = capture_ = binomial_ = luma_ = accent_ = accentTone_ = {};
     vao_ = linear_ = trilinear_ = atlas_ = atlasFbo_ = 0;
     cells_.clear();
     readbacks_.clear();
@@ -187,7 +190,7 @@ Result GlesPipeline::check() noexcept {
     return Result::unavailable;
 }
 
-bool GlesPipeline::build(Program& out, const char* fragment, const std::string& defines) noexcept try {
+bool GlesPipeline::build(Program& out, const char* fragment, const std::string& defines, const char* vertex) noexcept try {
     const auto compile = [&](GLenum type, const std::string& text) -> GLuint {
         const GLuint shader = glCreateShader(type);
         const char* source = text.c_str();
@@ -203,7 +206,7 @@ bool GlesPipeline::build(Program& out, const char* fragment, const std::string& 
         glDeleteShader(shader);
         return 0;
     };
-    const GLuint vs = compile(GL_VERTEX_SHADER, shaders::vertex);
+    const GLuint vs = compile(GL_VERTEX_SHADER, vertex ? vertex : shaders::vertex);
     const GLuint fs = vs ? compile(GL_FRAGMENT_SHADER, "#version 320 es\n" + defines + fragment) : 0;
     Program p;
     if (fs) {
@@ -232,10 +235,12 @@ bool GlesPipeline::build(Program& out, const char* fragment, const std::string& 
     p.block = glGetUniformLocation(p.id, "u");
     p.aux = glGetUniformLocation(p.id, "aux");
     p.lod = glGetUniformLocation(p.id, "lod");
+    p.accent = glGetUniformLocation(p.id, "a");
     glUseProgram(p.id);
     glUniform1i(glGetUniformLocation(p.id, "source"), 0);
     glUniform1i(glGetUniformLocation(p.id, "halfLevel"), 0);
     glUniform1i(glGetUniformLocation(p.id, "quarterLevel"), 1);
+    glUniform1i(glGetUniformLocation(p.id, "glassTexture"), 1);
     out = p;
     return true;
 } catch (...) {
@@ -289,8 +294,16 @@ bool GlesPipeline::prepare(u32 variant) noexcept {
     drainErrors();
     if (!defocus_.id)
         (void)build(defocus_, shaders::defocus, ""); // the glass does without
-    const std::string defines = "#define LG_POWER " + std::to_string(variant == 2 ? 0 : 2 * (variant + 1)) + "\n";
-    return build(finish_[variant], shaders::finish, defines) && check() == Result::ok;
+    return build(finish_[variant], shaders::finish, "#define LG_CUT 0\n" + powerOf(variant)) && check() == Result::ok;
+}
+
+bool GlesPipeline::prepareCut(u32 variant) noexcept {
+    if (!prepare(variant))
+        return false;
+    if (cut_[variant].id)
+        return true;
+    drainErrors();
+    return build(cut_[variant], shaders::finish, "#define LG_CUT 1\n" + powerOf(variant)) && check() == Result::ok;
 }
 
 bool GlesPipeline::create(u32 width, u32 height, Pyramid& out) noexcept {
@@ -462,17 +475,24 @@ Result GlesPipeline::defocus(const Target& target, float sigma) noexcept {
 
 // ---- backdrop luminance --------------------------------------------------
 
+std::optional<std::array<i32, 2>> GlesPipeline::lumaSlot(u32 card) noexcept try {
+    if (!atlasFbo_ || cells_.size() >= maxCards)
+        return std::nullopt;
+    const i32 slot = static_cast<i32>(cells_.size());
+    cells_.push_back({card, 0});
+    return std::array{slot % lumaColumns * lumaCell, slot / lumaColumns * lumaCell};
+} catch (...) {
+    return std::nullopt;
+}
+
 bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& quarter) noexcept {
     const Rect under = paint.clip(key.read);
-    if (!luma_.id || !atlasFbo_ || !quarter.texture || under.empty() || key.tile.empty() || cells_.size() >= maxCards)
+    if (!luma_.id || !quarter.texture || under.empty() || key.tile.empty())
         return false;
-    const i32 slot = static_cast<i32>(cells_.size());
-    try {
-        cells_.push_back({key.card, 0});
-    } catch (...) {
+    const auto cell = lumaSlot(key.card);
+    if (!cell)
         return false;
-    }
-    const auto x = static_cast<float>(slot % lumaColumns * lumaCell), y = static_cast<float>(slot / lumaColumns * lumaCell);
+    const auto x = static_cast<float>((*cell)[0]), y = static_cast<float>((*cell)[1]);
     const auto w = static_cast<float>(key.tile.x1 - key.tile.x0), h = static_cast<float>(key.tile.y1 - key.tile.y0);
     const float across = static_cast<float>(std::min(under.x1 - under.x0, under.y1 - under.y0)), along = static_cast<float>(std::max(under.x1 - under.x0, under.y1 - under.y0));
     // What lies beside a thin bar must not count for it. The quarter level already spreads ten pixels, so
@@ -609,7 +629,10 @@ Result GlesPipeline::finish(const Target& target, const Island& island, const Py
 }
 
 Result GlesPipeline::finishWithBlock(const Target& target, const Island& island, const Pyramid& levels, FinishBlock block) noexcept {
-    const auto& p = finish_[block.variant];
+    const auto& shape = block.v[FinishBlock::windowBox];
+    const auto& cut = block.v[FinishBlock::windowCut];
+    const bool ofWindow = cut[3] > 0;
+    const auto& p = (ofWindow ? cut_ : finish_)[block.variant];
     if (!p.id || !target.fbo || target.width <= 0 || target.height <= 0)
         return Result::unavailable;
     bool any = false;
@@ -637,9 +660,18 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
     }
     glBindVertexArray(vao_);
 
-    const Rect inner = interior_.id && (!plate ? (levels.half.width > 0 && levels.half.height > 0) : true)
+    Rect inner = interior_.id && (!plate ? (levels.half.width > 0 && levels.half.height > 0) : true)
         ? interiorRect(block, island.paint)
         : Rect{};
+    if (ofWindow) { // the slim shader knows no corners and no dimming
+        const auto px = [](float v) { return static_cast<i32>(std::lround(v)); };
+        const Rect window{island.paint.x0 + px(shape[0] - shape[2]), island.paint.y0 + px(shape[1] - shape[3]),
+                          island.paint.x0 + px(shape[0] + shape[2]), island.paint.y0 + px(shape[1] + shape[3])};
+        const i32 corner = cut[0] > 0 ? static_cast<i32>(std::ceil(cut[0])) + 2 : 0;
+        const Rect across = inner.clip({window.x0, window.y0 + corner, window.x1, window.y1 - corner}),
+                   along = inner.clip({window.x0 + corner, window.y0, window.x1 - corner, window.y1});
+        inner = cut[2] < 1 ? Rect{} : across.area() >= along.area() ? across : along;
+    }
     bool useInterior = false;
     if (!inner.empty()) {
         for (const auto& r : target.repaint)
@@ -734,6 +766,134 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
     counters.finish += drawn;
     counters.plates += drawn && plate;
     return passed();
+}
+
+// ---- window accents ------------------------------------------------------
+
+bool GlesPipeline::prepareAccent() noexcept {
+    if (accent_.id && accentTone_.id)
+        return true;
+    if (!prepare(1))
+        return false;
+    drainErrors();
+    return build(accent_, shaders::windowAccent, "", shaders::accentVertex) && build(accentTone_, shaders::accentTone, "", shaders::accentVertex) &&
+        check() == Result::ok;
+}
+
+void GlesPipeline::release(AccentGlass& glass) noexcept {
+    if (glass.fbo) {
+        glDeleteFramebuffers(1, &glass.fbo);
+        if (deleted_)
+            deleted_(glass.fbo);
+    }
+    if (glass.texture) {
+        glDeleteTextures(1, &glass.texture);
+        pool.refund(glass.bytes());
+    }
+    glass = {};
+}
+
+Result GlesPipeline::renderAccent(AccentGlass& glass, const Island& island, const Pyramid& levels, const FinishBlock& block, Region parts) noexcept {
+    const auto at = island.paint;
+    if (at.empty() || !levels.lease || !finish_[block.variant].id)
+        return Result::unavailable;
+    const i32 w = at.x1 - at.x0, h = at.y1 - at.y0;
+    constexpr i32 grid = 64; // a window that is being resized does not need a new one every frame
+    const i32 width = (w + grid - 1) / grid * grid, height = (h + grid - 1) / grid * grid;
+    const Rect whole{0, 0, w, h};
+    const bool fresh = glass.width != width || glass.height != height;
+    if (fresh) {
+        release(glass);
+        if (!pool.charge(AccentGlass::cost(width, height)))
+            return Result::overBudget;
+        drainErrors();
+        glass.width = width;
+        glass.height = height;
+        glGenTextures(1, &glass.texture);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, glass.texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+        glGenFramebuffers(1, &glass.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, glass.fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, glass.texture, 0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || check() != Result::ok) {
+            release(glass);
+            return Result::unavailable;
+        }
+        parts = std::span{&whole, 1};
+    }
+    // The corners are thinner than one: they must not lie over what was there.
+    std::array<i32, 4> scissor{};
+    glGetIntegerv(GL_SCISSOR_BOX, scissor.data());
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, glass.fbo);
+    glEnable(GL_SCISSOR_TEST);
+    constexpr std::array<float, 4> nothing{};
+    for (const auto& part : parts)
+        if (const auto r = part.clip(whole); !r.empty()) {
+            glScissor(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+            glClearBufferfv(GL_COLOR, 0, nothing.data());
+        }
+    glDisable(GL_SCISSOR_TEST);
+    glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+
+    auto here = block;
+    here.v[FinishBlock::frame][0] -= static_cast<float>(at.x0);
+    here.v[FinishBlock::frame][1] -= static_cast<float>(at.y0);
+    Island moved = island;
+    moved.paint = whole;
+    ++counters.glasses;
+    return finishWithBlock({glass.fbo, glass.texture, width, height, {}, parts}, moved, levels, here);
+}
+
+Result GlesPipeline::drawAccent(const Target& target, Region parts, u32 window, const AccentGlass& glass, const AccentBlock& block) noexcept {
+    if (!accent_.id || !target.fbo || !window || !glass.texture || target.width <= 0 || target.height <= 0)
+        return Result::unavailable;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+    glViewport(0, 0, target.width, target.height);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    for (u32 i = 0; i < 2; ++i) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, i ? glass.texture : window);
+        glBindSampler(i, linear_);
+    }
+    glBindVertexArray(vao_);
+    glUseProgram(accent_.id);
+    glUniform2f(accent_.extent, static_cast<float>(target.width), static_cast<float>(target.height));
+    glUniform4fv(accent_.accent, static_cast<GLsizei>(block.v.size()), block.v[0].data());
+    bool drawn = false;
+    for (const auto& part : parts)
+        for (const auto& r : target.repaint)
+            if (const auto b = r.clip(part); !b.empty()) {
+                glUniform4f(accent_.rect, static_cast<float>(b.x0), static_cast<float>(b.y0), static_cast<float>(b.x1), static_cast<float>(b.y1));
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                drawn = true;
+            }
+    counters.accents += drawn;
+    return passed();
+}
+
+bool GlesPipeline::sampleAccent(u32 card, u32 window, const AccentBlock& block) noexcept {
+    if (!accentTone_.id || !window)
+        return false;
+    const auto cell = lumaSlot(card);
+    if (!cell)
+        return false;
+    const auto x = static_cast<float>((*cell)[0]), y = static_cast<float>((*cell)[1]);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, atlasFbo_);
+    glViewport(0, 0, atlasWidth, atlasHeight);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, window);
+    glBindSampler(0, linear_);
+    glBindVertexArray(vao_);
+    glUseProgram(accentTone_.id);
+    glUniform4f(accentTone_.rect, x, y, x + lumaCell, y + lumaCell);
+    glUniform2f(accentTone_.extent, atlasWidth, atlasHeight);
+    glUniform4fv(accentTone_.accent, static_cast<GLsizei>(block.v.size()), block.v[0].data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    return passed() == Result::ok;
 }
 
 } // namespace lumen::glass

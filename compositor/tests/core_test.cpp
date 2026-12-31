@@ -743,6 +743,115 @@ void toneFades() {
             }
 }
 
+void windowAccents() {
+    const Rect window{30, 60, 1530, 960}; // 1000 x 600 points at 1.5
+    const auto region = [](Edge edge, float size, float inset = 0, float radius = 12) {
+        WindowRegion r;
+        r.edge = edge;
+        r.size = size;
+        r.inset = inset;
+        r.radius = radius;
+        return r;
+    };
+    // The four edges, flush: exactly the strip, and not a pixel of the rest.
+    CHECK(windowAccentRect(window, region(Edge::top, 84), 1.5F).box == Rect{30, 60, 1530, 186});
+    CHECK(windowAccentRect(window, region(Edge::bottom, 84), 1.5F).box == Rect{30, 834, 1530, 960});
+    CHECK(windowAccentRect(window, region(Edge::left, 220), 1.5F).box == Rect{30, 60, 360, 960});
+    CHECK(windowAccentRect(window, region(Edge::right, 220), 1.5F).box == Rect{1200, 60, 1530, 960});
+    // An inset moves it in from every edge it touches and keeps its depth.
+    CHECK(windowAccentRect(window, region(Edge::top, 84, 8), 1.5F).box == Rect{42, 72, 1518, 198});
+    CHECK(windowAccentRect(window, region(Edge::bottom, 84, 8), 1.5F).box == Rect{42, 822, 1518, 948});
+    CHECK(windowAccentRect(window, region(Edge::left, 220, 8), 1.5F).box == Rect{42, 72, 372, 948});
+    CHECK(windowAccentRect(window, region(Edge::right, 220, 8), 1.5F).box == Rect{1188, 72, 1518, 948});
+    const auto a = windowAccentRect(window, region(Edge::top, 84, 8), 1.5F);
+    CHECK(a.width == 984 && a.height == 84 && a.radius == 12);
+    CHECK(windowAccentRect(window, region(Edge::top, 20, 0, 40), 1.5F).radius == 10); // half of the shorter side
+    // The same window in points at every scale, and on a monitor to the left of or above the first one.
+    for (const float scale : {1.0F, 1.25F, 1.5F, 2.0F, 3.0F})
+        for (const auto edge : {Edge::top, Edge::left, Edge::bottom, Edge::right})
+            for (const i32 at : {-2560, 0, 777}) {
+                const auto px = [&](float v) { return static_cast<i32>(std::lround(v * scale)); };
+                const Rect w{at, at, at + px(1000), at + px(600)};
+                const auto r = windowAccentRect(w, region(edge, 100, 10), scale);
+                CHECK(r.box.clip(w) == r.box && !r.empty());
+                const bool bar = edge == Edge::top || edge == Edge::bottom;
+                CHECK((bar ? r.box.y1 - r.box.y0 : r.box.x1 - r.box.x0) == px(100));
+                CHECK(std::abs((bar ? r.width : r.height) - (bar ? 980.0F : 580.0F)) <= 1.01F / scale);
+            }
+    // Not on a window that is hardly more than its bar. The limits belong to it.
+    const auto points = [&](float w, float h, const WindowRegion& r) { return !windowAccentRect({0, 0, static_cast<i32>(w * 1.5F), static_cast<i32>(h * 1.5F)}, r, 1.5F).empty(); };
+    CHECK(points(400, 84 + 64, region(Edge::top, 84)) && !points(400, 84 + 62, region(Edge::top, 84)));
+    CHECK(points(400, 84 + 16 + 64, region(Edge::top, 84, 8)) && !points(400, 84 + 16 + 62, region(Edge::top, 84, 8)));
+    CHECK(points(80, 400, region(Edge::bottom, 84)) && !points(78, 400, region(Edge::bottom, 84)));
+    CHECK(points(220 + 64, 400, region(Edge::left, 220)) && !points(220 + 62, 400, region(Edge::left, 220)));
+    CHECK(points(400, 96, region(Edge::right, 220, 8)) && !points(400, 94, region(Edge::right, 220, 8)));
+    CHECK(windowAccentRect({}, region(Edge::top, 84), 1.5F).empty() && windowAccentRect(window, region(Edge::top, 84), 0).empty());
+    CHECK(windowAccentRect(window, region(Edge::top, 84), std::nanf("")).empty() && windowAccentRect(window, region(Edge::top, std::nanf("")), 1).empty());
+
+    CHECK(!invalidReason(region(Edge::top, 84)));
+    for (const float bad : {0.0F, 15.0F, 1025.0F, -84.0F, std::nanf("")})
+        CHECK(invalidReason(region(Edge::top, bad)));
+    CHECK(invalidReason(region(static_cast<Edge>(4), 84)) && invalidReason(region(Edge::top, 84, -1)) && invalidReason(region(Edge::top, 84, 0, 257)));
+
+    WindowRule rule;
+    CHECK(!rule.compile() && !rule.matches("firefox")); // no expression at all
+    rule.match = "^(google-chrome|chromium|brave-browser|vivaldi-stable)$";
+    CHECK(!rule.matches("chromium") && rule.compile());
+    CHECK(rule.matches("chromium") && rule.matches("google-chrome") && !rule.matches("chromium-dev") && !rule.matches("Chromium") && !rule.matches(""));
+    rule.match = "firefox"; // of all of the class
+    CHECK(rule.compile() && rule.matches("firefox") && !rule.matches("firefox-nightly"));
+    CHECK(!rule.matches(std::string(100'000, 'a')));
+    for (const char* bad : {"(", "[a", "*", "a{2,1}"}) {
+        rule.match = bad;
+        CHECK(!rule.compile() && !rule.matches("a"));
+    }
+
+    { // window glass counts against the same limit, and pushes out only what is idle
+        struct Backend : Pool::Backend {
+            bool create(u32 w, u32 h, Pyramid& out) noexcept override { out.half = {1, 1, w / 2, h / 2, {}}; return true; }
+            void destroy(Pyramid&) noexcept override { ++destroyed; }
+            int destroyed = 0;
+        } backend;
+        Pool pool(backend);
+        const u64 one = Pool::cost(512, 512);
+        pool.setLimit(3 * one);
+        Pyramid used, idle;
+        CHECK(pool.reserve(512, 512, used) == Result::ok && pool.reserve(512, 512, idle) == Result::ok);
+        pool.release(idle);
+        CHECK(pool.bytes() == 2 * one && pool.charge(one) && pool.bytes() == 3 * one && !backend.destroyed);
+        CHECK(pool.charge(one) && backend.destroyed == 1 && pool.valid(used.lease) && pool.bytes() == 3 * one);
+        pool.refund(one);
+        pool.refund(one);
+        CHECK(pool.bytes() == one && pool.peak() <= pool.limit());
+        CHECK(!pool.charge(4 * one));
+    }
+}
+
+void guests() {
+    constexpr u64 mib = u64{1} << 20;
+    const auto is = [](Admission a, bool fits, bool accents, bool windows) { return a.fits == fits && a.dropAccents == accents && a.dropWindows == windows; };
+    // The shell: whatever windows hold gives way, only the shell itself is in its way.
+    CHECK(is(admit(8 * mib, true, {32 * mib, 0, 0, 0}), true, false, false));
+    CHECK(is(admit(8 * mib, true, {32 * mib, 8 * mib, 8 * mib, 8 * mib}), true, false, false)); // to the last byte
+    CHECK(is(admit(9 * mib, true, {32 * mib, 8 * mib, 8 * mib, 8 * mib}), true, true, false));  // rules first
+    CHECK(is(admit(20 * mib, true, {32 * mib, 8 * mib, 8 * mib, 8 * mib}), true, true, true));
+    CHECK(is(admit(24 * mib, true, {32 * mib, 8 * mib, 24 * mib, 0}), true, false, true));
+    CHECK(is(admit(25 * mib, true, {32 * mib, 8 * mib, 0, 0}), false, false, false));
+    // A window: never at the cost of the shell or of another window, but before any rule.
+    CHECK(is(admit(8 * mib, false, {32 * mib, 16 * mib, 8 * mib, 0}), true, false, false));
+    CHECK(is(admit(8 * mib, false, {32 * mib, 16 * mib, 8 * mib, 1}), true, true, false));
+    CHECK(is(admit(8 * mib + 1, false, {32 * mib, 16 * mib, 8 * mib, 4 * mib}), false, false, false));
+    CHECK(is(admit(1, false, {32 * mib, 32 * mib, 0, 0}), false, false, false));
+
+    const FinishBlock plain{};
+    CHECK(plain.v[FinishBlock::windowCut][3] == 0);
+    const auto cut = cutTo(plain, {30, 60, 300, 200}, {{30, 60, 1530, 960}, 20, 2.8F, 0.75F});
+    CHECK((cut.v[FinishBlock::windowBox] == Row{750, 450, 750, 450}) && (cut.v[FinishBlock::windowCut] == Row{20, 2.8F, 0.75F, 1}));
+    CHECK(cut != plain);
+    CHECK((cutTo(plain, {100, 100, 300, 200}, {{30, 60, 1530, 960}, 20}).v[FinishBlock::windowBox] == Row{680, 410, 750, 450})); // relative to what is painted
+    CHECK(cutTo(plain, {}, {{0, 0, 40, 20}, 99, 0, 3}).v[FinishBlock::windowCut] == (Row{10, 1, 1, 1}));                          // never more than there is
+}
+
 } // namespace
 
 int main() {
@@ -763,5 +872,7 @@ int main() {
     blocks();
     adaptiveTone();
     toneFades();
+    windowAccents();
+    guests();
     return report("core");
 }

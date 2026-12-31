@@ -3,7 +3,7 @@
 here=$(dirname "$(realpath "$0")"); out=$1; shift
 if [ $# = 0 ]; then # in two waves: the scenes wait for fixed times and must not starve
     bash "$0" "$out" cache handshake unload degraded visual-light visual-dark coherence-plain coherence-veil fade orbit; a=$?
-    bash "$0" "$out" rim-light rim-dark scale adaptive adaptive-theme adaptive-open; exit $((a | $?))
+    bash "$0" "$out" rim-light rim-dark scale adaptive adaptive-theme adaptive-open window-accent window-accent-more xdg-protocol xdg-protocol-more; exit $((a | $?))
 fi
 for s in "$@"; do mkdir -p "$out/$s"; bash "$here/run.sh" "$out/$s" "$s.sh" > "$out/$s/result.txt" 2>&1 & p[${#p[@]}]=$!; done
 bad=0; i=0; for s in "$@"; do wait "${p[i++]}" || bad=1; echo "== $s"; cat "$out/$s/result.txt"; done

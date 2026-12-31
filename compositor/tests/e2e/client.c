@@ -1,9 +1,14 @@
 #define _GNU_SOURCE
 // E2E client. Reads commands from stdin, prints every glass event.
 //   client window  PATTERN          xdg_toplevel: stripes | white | black | gray | red | orange | blue | text | split (black above 540)
+//                                   and applications: aurora | browser-light | browser-dark | sidebar-light | sidebar-dark, those without any alpha
+//                                   alphabar | clearbar: a page below a bar that is 40 % opaque, or not at all
+//   client window  app CLASS        xdg_toplevel that asks for glass itself, as a toolkit does: a header bar and a sidebar are its cards,
+//                                   transparent there and opaque everywhere else. Commands: side, style, sweep, menu-open, menu-close, menu-drop
 //   client glass   light|dark [popup]   layer surface with three analytic cards
 // GLASS_LATE=1 asks before it maps and draws nothing before the answer, as a shell's panel does: `unmap` and
 // `remap` close and open it. Its ink is what it was told.
+// APP_SUB=1 draws a window in a subsurface over an empty one, as Chromium does.
 // GLASS_V1=1 binds version 1 of the glass protocol, as clients from before backdrop_tone do.
 #include "lumen-glass-v1-client.h"
 #include "viewporter-client.h"
@@ -37,6 +42,9 @@ static const char* pattern = "";
 static uint64_t serial;
 static char revision[80] = "";
 static int counter, blank, late;
+static struct wl_subcompositor* subcompositor;
+static struct wl_surface* root; // with APP_SUB
+static struct wp_viewport* root_viewport;
 
 struct card { uint32_t id; double x, y, w, h, r; int power; uint32_t profile; int ink; uint32_t inv_alpha; };
 static struct card cards[] = {
@@ -45,6 +53,12 @@ static struct card cards[] = {
     {3, 680, 140, 220, 64, 32, 2, 0, 0, 0},  // Clear Liquid capsule, no ink
 };
 #define CARDS (sizeof cards / sizeof *cards)
+
+// The application with glass of its own. `side` points of sidebar below a header bar, without a sidebar it has no glass at all.
+#define HEADER 46
+static double side = 180;
+static int app, style, fullscreen, sweeping, step;
+static struct xdg_surface* top_xdg;
 
 static cairo_surface_t* image; // what the surface shows, in buffer pixels
 
@@ -57,7 +71,7 @@ static void attach(const cairo_rectangle_int_t* damage) {
     memcpy(data, cairo_image_surface_get_data(image), (size_t)stride * h);
     munmap(data, (size_t)stride * h);
     struct wl_shm_pool* pool = wl_shm_create_pool(shm, fd, stride * h);
-    struct wl_buffer* buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+    struct wl_buffer* buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, strchr(pattern, '-') ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
     wl_surface_attach(surface, buffer, 0, 0);
@@ -77,10 +91,108 @@ static void label(cairo_t* c, double x, double y, double size, unsigned rgb, con
     cairo_show_text(c, text);
 }
 
+static void blob(cairo_t* c, double x, double y, double r, unsigned rgb) {
+    cairo_pattern_t* p = cairo_pattern_create_radial(x, y, 0, x, y, r);
+    cairo_pattern_add_color_stop_rgba(p, 0, (rgb >> 16) / 255.0, (rgb >> 8 & 255) / 255.0, (rgb & 255) / 255.0, 1);
+    cairo_pattern_add_color_stop_rgba(p, 1, (rgb >> 16) / 255.0, (rgb >> 8 & 255) / 255.0, (rgb & 255) / 255.0, 0);
+    cairo_set_source(c, p); cairo_paint(c); cairo_pattern_destroy(p);
+}
+static void rounded(cairo_t* c, double x, double y, double w, double h, double r, unsigned rgb) {
+    cairo_new_sub_path(c);
+    cairo_arc(c, x + w - r, y + r, r, -1.5707963, 0); cairo_arc(c, x + w - r, y + h - r, r, 0, 1.5707963);
+    cairo_arc(c, x + r, y + h - r, r, 1.5707963, 3.1415927); cairo_arc(c, x + r, y + r, r, 3.1415927, 4.712389);
+    cairo_close_path(c); hex(c, rgb, 1); cairo_fill(c);
+}
+static void aurora(cairo_t* c) { // a vivid wallpaper: broad colors, and fine bright lines that show what is refracted
+    hex(c, 0x1b1464, 1); cairo_paint(c);
+    blob(c, 150, 60, 420, 0xff2d78); blob(c, 560, 40, 380, 0xff9f0a); blob(c, 980, 90, 420, 0x00c7be);
+    blob(c, 1240, 420, 420, 0x5e5ce6); blob(c, 80, 520, 420, 0x0a84ff); blob(c, 520, 720, 460, 0xbf5af2); blob(c, 1000, 760, 380, 0x30d158);
+    cairo_set_line_width(c, 5);
+    for (int i = -20; i < 30; ++i) { hex(c, i % 2 ? 0xffffff : 0x0b0b2b, .55); cairo_move_to(c, i * 64, 0); cairo_line_to(c, i * 64 + 420, 800); cairo_stroke(c); }
+}
+static void browser(cairo_t* c, int night) {
+    const unsigned strip = night ? 0x1f2020 : 0xdee1e6, bar = night ? 0x3c3c3c : 0xffffff, field = night ? 0x282828 : 0xeef1f6, ink = night ? 0xe8eaed : 0x202124,
+                   soft = night ? 0xc4c7cc : 0x46494e, page = night ? 0x18181b : 0xffffff;
+    static const unsigned icons[] = {0x4285f4, 0xea4335, 0x34a853, 0xfbbc04};
+    static const char* titles[] = {"LumenGlass engine", "Hyprland Wiki", "Inbox (3)", "Liquid Glass, design notes"};
+    hex(c, page, 1); cairo_paint(c);
+    hex(c, strip, 1); cairo_rectangle(c, 0, 0, width, 41); cairo_fill(c);
+    rounded(c, 12, 7, 220, 44, 10, bar);
+    hex(c, bar, 1); cairo_rectangle(c, 0, 41, width, 43); cairo_fill(c);
+    for (int i = 0; i < 4; ++i) {
+        rounded(c, 24 + i * 226, 17, 14, 14, 3, icons[i]);
+        label(c, 46 + i * 226, 29, 12.5, i ? soft : ink, titles[i]);
+        label(c, 214 + i * 226, 29, 13, soft, "\303\227");
+        if (i) { hex(c, soft, .5); cairo_rectangle(c, 12 + i * 226, 17, 1, 14); cairo_fill(c); }
+    }
+    label(c, 924, 30, 18, soft, "+");
+    label(c, 18, 69, 17, ink, "\342\206\220"); label(c, 52, 69, 17, soft, "\342\206\222"); label(c, 86, 69, 17, ink, "\342\206\273");
+    rounded(c, 122, 46, width - 262, 33, 16.5, field);
+    rounded(c, 137, 57, 11, 11, 3, soft);
+    label(c, 158, 67.5, 13.5, ink, "github.com/lumen/liquid-glass-engine/compositor");
+    for (int i = 0; i < 3; ++i) rounded(c, width - 122 + i * 36, 54, 17, 17, i == 2 ? 8.5 : 4, i == 2 ? 0x8ab4f8 : soft);
+    label(c, 60, 150, 30, ink, "The page stays exactly as it was");
+    for (int i = 0; i < 17; ++i)
+        label(c, 60, 190 + i * 28, 14, i % 3 ? soft : ink, "Everything below the bar belongs to the document: every letter, picture and line of it keeps its own pixels. 0123456789");
+    rounded(c, width - 270, 190, 210, 150, 12, 0xff9f0a); rounded(c, width - 270, 360, 210, 150, 12, 0x0a84ff);
+}
+static void sidebar(cairo_t* c, int night) {
+    const unsigned side = night ? 0x202326 : 0xeff0f1, view = night ? 0x141618 : 0xffffff, ink = night ? 0xfcfcfc : 0x232629, soft = night ? 0xc3c7ca : 0x474b4f, chosen = night ? 0x3b6f94 : 0x93cee9;
+    static const char* places[] = {"Home", "Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos", "Trash"};
+    static const unsigned icons[] = {0x3daee9, 0xf67400, 0x27ae60, 0x9b59b6, 0xe74c3c, 0x1abc9c, 0xfdbc4b, 0x7f8c8d};
+    hex(c, view, 1); cairo_paint(c);
+    hex(c, side, 1); cairo_rectangle(c, 0, 0, 220, height); cairo_fill(c);
+    label(c, 18, 32, 11.5, soft, "Places");
+    rounded(c, 10, 74, 200, 28, 6, chosen);
+    for (int i = 0; i < 8; ++i) {
+        rounded(c, 20, 50 + i * 32, 16, 16, 4, icons[i]);
+        label(c, 46, 63 + i * 32, 13.5, ink, places[i]);
+    }
+    label(c, 18, 338, 11.5, soft, "Threads");
+    for (int i = 0; i < 9; ++i) label(c, 20, 366 + i * 28, 13, i % 2 ? soft : ink, i % 2 ? "Window accents, review" : "Glass on tab bars");
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 6; ++x) {
+            rounded(c, 260 + x * 140, 60 + y * 150, 64, 52, 8, icons[(x + y) % 8]);
+            label(c, 254 + x * 140, 134 + y * 150, 12.5, ink, (x + y) % 2 ? "shaders.hpp" : "host.cpp");
+        }
+}
+
+static void paint_app(cairo_t* c) {
+    const int glassy = side > 0 && !fullscreen; // behind a fullscreen window there is nothing
+    hex(c, 0x2b5c8a, 1); cairo_paint(c);
+    rounded(c, side + 60, 100, 300, 120, 12, 0xffd60a);
+    label(c, side + 60, 280, 15, 0xffffff, "The document is opaque and keeps every pixel.");
+    if (glassy) cairo_set_operator(c, CAIRO_OPERATOR_CLEAR); else hex(c, 0x6e6e73, 1);
+    cairo_rectangle(c, 0, 0, width, HEADER); cairo_rectangle(c, 0, 0, side, height); cairo_fill(c);
+    cairo_set_operator(c, CAIRO_OPERATOR_OVER);
+    if (blank) return;
+    label(c, 20, 29, 14, 0x101014, "Header");
+    for (int i = 0; side > 0 && i < 9; ++i) label(c, 20, 90 + i * 30, 13, 0x101014, "Mailbox");
+}
+static void bar(cairo_t* c, int solid) { // the toolbar of a browser whose stylesheet made it transparent
+    hex(c, 0xffffff, 1); cairo_paint(c);
+    for (int i = 0; i < 17; ++i) label(c, 60, 130 + i * 28, 14, 0x202124, "Everything below the bar belongs to the document. 0123456789");
+    cairo_set_operator(c, CAIRO_OPERATOR_SOURCE);
+    hex(c, 0x3c3c3c, solid ? .4 : 0); cairo_rectangle(c, 0, 0, width, 84); cairo_fill(c);
+    cairo_set_operator(c, CAIRO_OPERATOR_OVER);
+    if (solid) for (int i = 0; i < 6; ++i) { label(c, 60 + i * 170, 30, 13, 0xffffff, "Tab, crisp ink"); rounded(c, 60 + i * 170, 48, 120, 24, 12, 0x8ab4f8); }
+}
+
 static void paint_window(void) {
     static const unsigned colors[] = {0xff2d55, 0xffcc00, 0x34c759, 0x007aff, 0xaf52de, 0xffffff, 0x101014, 0xff9500};
     cairo_t* c = cairo_create(image);
     cairo_scale(c, SCALE, SCALE);
+    const int night = !!strstr(pattern, "-dark"), browsing = !strncmp(pattern, "browser", 7);
+    if (app || strstr(pattern, "bar") == pattern + 5) {
+        app ? paint_app(c) : bar(c, *pattern == 'a');
+        cairo_destroy(c);
+        return;
+    }
+    if (browsing || !strncmp(pattern, "sidebar", 7) || !strcmp(pattern, "aurora")) {
+        browsing ? browser(c, night) : *pattern == 's' ? sidebar(c, night) : aurora(c);
+        cairo_destroy(c);
+        return;
+    }
     const int stripes = !strcmp(pattern, "stripes");
     hex(c, !strcmp(pattern, "black") ? 0x000000 : !strcmp(pattern, "gray") ? 0x808080 : !strcmp(pattern, "red") ? 0xff0000 : !strcmp(pattern, "orange") ? 0xff8c00
          : !strcmp(pattern, "blue") ? 0x0000ff : 0xffffff, 1);
@@ -119,6 +231,17 @@ static void paint_glass(void) {
     cairo_destroy(c);
 }
 
+static void app_replace(void) {
+    const int32_t w[2][8] = {{1, 0, HEADER * 256, (int32_t)(side * 256), (height - HEADER) * 256, 0, 4 * 256, style}, {2, 0, 0, width * 256, HEADER * 256, 0, 4 * 256, style}};
+    if (!glass) return;
+    struct wl_array a;
+    wl_array_init(&a);
+    if (side > 0) memcpy(wl_array_add(&a, sizeof w), w, sizeof w);
+    ++serial;
+    lumen_glass_surface_v1_replace(glass, (uint32_t)(serial >> 32), (uint32_t)serial, side > 0 ? 1 : 2, width, height, &a);
+    wl_array_release(&a);
+}
+
 // The lens is requested with the exact frame that no longer paints a fallback.
 static void replace(uint32_t phase) {
     if (!glass) { printf("no glass object\n"); return; }
@@ -150,7 +273,7 @@ static void backdrop_tone(void* d, struct lumen_glass_surface_v1* g, uint32_t to
 static const struct lumen_glass_surface_v1_listener glass_listener = {prepared, active, rejected, revoked, backdrop_tone};
 
 static void bind_glass(void) {
-    if (!manager || !surface || strcmp(pattern, "")) return;
+    if (!manager || !surface || (*pattern && !app)) return;
     glass = lumen_glass_manager_v1_get_surface(manager, surface);
     lumen_glass_surface_v1_add_listener(glass, &glass_listener, NULL);
 }
@@ -161,10 +284,20 @@ static void resize(int w, int h) {
     if (image) cairo_surface_destroy(image);
     image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)(width * SCALE + .5), (int)(height * SCALE + .5));
 }
+static void frame_done(void* d, struct wl_callback* c, uint32_t t);
+static const struct wl_callback_listener frame_listener = {frame_done};
 static void show(void) {
+    if (app) app_replace();
+    if (sweeping) wl_callback_add_listener(wl_surface_frame(surface), &frame_listener, NULL);
     *pattern ? paint_window() : paint_glass();
     attach(NULL);
     wl_surface_commit(surface);
+}
+static void frame_done(void* d, struct wl_callback* c, uint32_t t) { // a sidebar that is dragged, a step with every frame
+    (void)d; (void)t;
+    wl_callback_destroy(c);
+    side = 260 - abs(++step % 160 - 80);
+    show();
 }
 static void layer_configure(void* d, struct zwlr_layer_surface_v1* l, uint32_t s, uint32_t w, uint32_t h) {
     (void)d;
@@ -175,9 +308,28 @@ static void layer_configure(void* d, struct zwlr_layer_surface_v1* l, uint32_t s
 }
 static void layer_closed(void* d, struct zwlr_layer_surface_v1* l) { (void)d; (void)l; printf("closed\n"); }
 static const struct zwlr_layer_surface_v1_listener layer_listener = {layer_configure, layer_closed};
-static void xdg_configure(void* d, struct xdg_surface* x, uint32_t s) { (void)d; xdg_surface_ack_configure(x, s); resize(0, 0); show(); }
+static struct wl_buffer* clear_buffer(int w, int h);
+static void xdg_configure(void* d, struct xdg_surface* x, uint32_t s) {
+    (void)d;
+    xdg_surface_ack_configure(x, s);
+    resize(0, 0);
+    if (root) {
+        wl_surface_attach(root, clear_buffer(8, 8), 0, 0);
+        wp_viewport_set_destination(root_viewport, width, height);
+        wl_surface_damage(root, 0, 0, width, height);
+    }
+    show();
+    if (root) wl_surface_commit(root);
+}
 static const struct xdg_surface_listener xdg_listener = {xdg_configure};
-static void top_configure(void* d, struct xdg_toplevel* t, int32_t w, int32_t h, struct wl_array* a) { (void)d; (void)t; (void)a; if (w > 0) width = w; if (h > 0) height = h; }
+static void top_configure(void* d, struct xdg_toplevel* t, int32_t w, int32_t h, struct wl_array* a) {
+    (void)d; (void)t;
+    uint32_t* state;
+    fullscreen = 0;
+    wl_array_for_each(state, a) fullscreen |= *state == XDG_TOPLEVEL_STATE_FULLSCREEN;
+    if (w > 0) width = w;
+    if (h > 0) height = h;
+}
 static void top_close(void* d, struct xdg_toplevel* t) { (void)d; (void)t; exit(0); }
 static void top_bounds(void* d, struct xdg_toplevel* t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
 static void top_caps(void* d, struct xdg_toplevel* t, struct wl_array* a) { (void)d; (void)t; (void)a; }
@@ -188,6 +340,7 @@ static const struct xdg_wm_base_listener wm_listener = {ping};
 static void global(void* d, struct wl_registry* r, uint32_t name, const char* i, uint32_t v) {
     (void)d;
     if (!strcmp(i, "wl_compositor")) compositor = wl_registry_bind(r, name, &wl_compositor_interface, 4);
+    else if (!strcmp(i, "wl_subcompositor")) subcompositor = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
     else if (!strcmp(i, "wl_shm")) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (!strcmp(i, "wp_viewporter")) viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
     else if (!strcmp(i, "xdg_wm_base")) { wm = wl_registry_bind(r, name, &xdg_wm_base_interface, v < 5 ? v : 5); xdg_wm_base_add_listener(wm, &wm_listener, NULL); }
@@ -205,7 +358,7 @@ static void global_gone(void* d, struct wl_registry* r, uint32_t name) {
 }
 static const struct wl_registry_listener registry_listener = {global, global_gone};
 
-// A layer popup with one card of its own. Prepares on configure, activates on prepared.
+// A popup, of the layer or of the window, with one card of its own. Prepares on configure, activates on prepared.
 static struct wl_surface* pop_surface;
 static struct xdg_surface* pop_xdg;
 static struct xdg_popup* pop;
@@ -254,9 +407,9 @@ static void open_popup(void) {
     xdg_positioner_set_size(q, 260, 200);
     xdg_positioner_set_anchor_rect(q, 540, 480, 1, 1);
     xdg_positioner_set_gravity(q, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
-    pop = xdg_surface_get_popup(pop_xdg, NULL, q);
+    pop = xdg_surface_get_popup(pop_xdg, top_xdg, q);
     xdg_positioner_destroy(q);
-    zwlr_layer_surface_v1_get_popup(layer, pop);
+    if (!top_xdg) zwlr_layer_surface_v1_get_popup(layer, pop);
     xdg_surface_add_listener(pop_xdg, &pop_xdg_listener, NULL);
     xdg_popup_add_listener(pop, &pop_popup_listener, NULL);
     wl_surface_commit(pop_surface);
@@ -265,6 +418,9 @@ static void close_popup(void) {
     lumen_glass_surface_v1_destroy(pop_glass); pop_glass = NULL;
     xdg_popup_destroy(pop); xdg_surface_destroy(pop_xdg); wl_surface_destroy(pop_surface);
 }
+
+// Its role goes and the wl_surface with its glass object stays, as with toolkits that keep a surface for the next menu.
+static void drop_popup(void) { xdg_popup_destroy(pop); xdg_surface_destroy(pop_xdg); }
 
 static void command(char* line) {
     double a, b, w, h, r; unsigned color; int id; char word[80];
@@ -276,9 +432,14 @@ static void command(char* line) {
     else if (!strcmp(line, "clear")) { replace(2); wl_surface_commit(surface); }
     else if (!strcmp(line, "unmap")) { wl_surface_attach(surface, NULL, 0, 0); wl_surface_commit(surface); }
     else if (!strcmp(line, "remap")) { configured = 0; wl_surface_commit(surface); }
-    else if (!strcmp(line, "popup-open")) open_popup();
-    else if (!strcmp(line, "popup-close")) close_popup();
-    else if (!strcmp(line, "blank")) { blank = !blank; paint_glass(); attach(NULL); wl_surface_commit(surface); } // no labels, to measure the glass
+    else if (!strcmp(line, "popup-open") || !strcmp(line, "menu-open")) open_popup();
+    else if (!strcmp(line, "popup-close") || !strcmp(line, "menu-close")) close_popup();
+    else if (!strcmp(line, "menu-drop")) drop_popup();
+    else if (sscanf(line, "side %lf", &a) == 1) { side = a; show(); }
+    else if (sscanf(line, "style %d", &style) == 1) show();
+    else if (!strcmp(line, "sweep")) { sweeping = 1; show(); }
+    else if (!strcmp(line, "stop")) sweeping = 0;
+    else if (!strcmp(line, "blank")) { blank = !blank; if (app) paint_window(); else paint_glass(); attach(NULL); wl_surface_commit(surface); } // no labels, to measure the glass
     else if (!strcmp(line, "rebind")) bind_glass();
     else if (!strcmp(line, "destroy-glass")) { lumen_glass_surface_v1_destroy(glass); glass = NULL; }
     else if (!strcmp(line, "destroy-surface")) wl_surface_destroy(surface);
@@ -325,17 +486,23 @@ int main(int argc, char** argv) {
     struct wl_registry* registry = wl_display_get_registry(display);
     const int window = !strcmp(argv[1], "window");
     late = !!getenv("GLASS_LATE");
-    if (window) pattern = argv[2]; else dark = !strcmp(argv[2], "dark");
+    if (window) { pattern = argv[2]; app = !strcmp(pattern, "app"); } else dark = !strcmp(argv[2], "dark");
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
     surface = wl_compositor_create_surface(compositor);
     viewport = wp_viewporter_get_viewport(viewporter, surface);
     if (window) {
-        struct xdg_surface* x = xdg_wm_base_get_xdg_surface(wm, surface);
+        if (getenv("APP_SUB")) {
+            root = wl_compositor_create_surface(compositor);
+            root_viewport = wp_viewporter_get_viewport(viewporter, root);
+            wl_subsurface_set_desync(wl_subcompositor_get_subsurface(subcompositor, surface, root));
+        }
+        struct xdg_surface* x = top_xdg = xdg_wm_base_get_xdg_surface(wm, root ? root : surface);
         struct xdg_toplevel* t = xdg_surface_get_toplevel(x);
         xdg_surface_add_listener(x, &xdg_listener, NULL);
         xdg_toplevel_add_listener(t, &top_listener, NULL);
         xdg_toplevel_set_app_id(t, argc > 3 ? argv[3] : "backdrop");
+        bind_glass(); // only an application with glass of its own
     } else {
         struct zwlr_layer_surface_v1* l = layer = zwlr_layer_shell_v1_get_layer_surface(layers, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "lumen-e2e");
         zwlr_layer_surface_v1_set_anchor(l, 15);
@@ -343,7 +510,7 @@ int main(int argc, char** argv) {
         zwlr_layer_surface_v1_add_listener(l, &layer_listener, NULL);
         bind_glass();
     }
-    wl_surface_commit(surface);
+    wl_surface_commit(root ? root : surface);
 
     struct pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {0, POLLIN, 0}};
     char buffer[1024]; size_t used = 0;

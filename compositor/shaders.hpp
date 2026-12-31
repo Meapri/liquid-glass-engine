@@ -104,13 +104,13 @@ void main() {
 }
 )";
 
-// LG_POWER 2, 4 or 0 (any): the corner norm of the card.
+// LG_POWER 2, 4 or 0 (any): the corner norm of the card. LG_CUT 1: glass of a window, which ends where the window does.
 inline constexpr char finish[] = R"(
 precision highp float;
 uniform sampler2D halfLevel;
 uniform sampler2D quarterLevel; // with mips
 uniform highp vec2 extent;      // the monitor, also read by the vertex stage
-uniform vec4 u[29];
+uniform vec4 u[31];
 // Lengths are points unless a name says px. Distances are negative inside.
 #define frame         u[0]  // paint origin px, backdrop (-1 = opaque plate), px per point
 #define shape0        u[1]  // center and half extents px, relative to the paint origin
@@ -141,6 +141,8 @@ uniform vec4 u[29];
 #define contour       u[26] // unused, unused, tint around the light, shade behind the gleam
 #define spot          u[27] // light from the center, its height, its distance to the outline
 #define dropShadow    u[28] // offset down, radius, opacity
+#define windowBox     u[29] // center and half extents px of the window, relative to the paint origin
+#define windowCut     u[30] // its corner radius px and power, light left by its dimming
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 mirrorColor; // discarded without an attachment
 
@@ -472,8 +474,31 @@ vec4 applyBevelCatchlight(vec4 color, float dist, float coverage, float lit, flo
     return mix(color, vec4(mix(vec3(1.0), hue, 0.4), 1.0), gleam * coverage);
 }
 
+#if LG_CUT
+// What Hyprland leaves of a pixel at the edge of a window, by its own rounding.glsl: the same for the glass and for
+// the picture that is drawn over it.
+float windowCoverage(vec2 p) {
+    vec2 q = abs(p - windowBox.xy) - windowBox.zw;
+    if (max(q.x, q.y) >= 0.0)
+        return 0.0;
+    q += windowCut.x + 0.5 / windowBox.zw;
+    if (q.x + q.y <= windowCut.x)
+        return 1.0;
+    const float soft = 3.1415926535897932 / 5.34665792551;
+    vec2 n = max(q, vec2(0.0)) / max(max(q.x, q.y), kEps);
+    float dist = max(q.x, q.y) * pow(pow(n.x, windowCut.y) + pow(n.y, windowCut.y), 1.0 / windowCut.y);
+    return 1.0 - smoothstep(0.0, 1.0, (dist - windowCut.x + soft) / (2.0 * soft));
+}
+vec4 cutToWindow(vec4 color, float left) { return vec4(color.rgb * windowCut.z, color.a) * left; }
+#endif
+
 void main() {
     vec2 p = gl_FragCoord.xy - frame.xy;
+#if LG_CUT
+    float left = windowCoverage(p);
+    if (left <= 0.0)
+        discard;
+#endif
     vec2 v = p - shape0.xy;
     vec2 halfSize = shape0.zw;
     float r = min(shape1.x, min(halfSize.x, halfSize.y));
@@ -580,6 +605,9 @@ void main() {
 
         if (flatInterior) {
             vec4 outColor = shape1.z * clamp(vec4(face, 1.0), 0.0, 1.0);
+#if LG_CUT
+            outColor = cutToWindow(outColor, left);
+#endif
             fragColor = outColor;
             mirrorColor = outColor;
             return;
@@ -611,6 +639,9 @@ void main() {
     }
     color = applyBevelCatchlight(color, dist, coverage, lit, along);
     fragColor = shape1.z * clamp(color, 0.0, 1.0);
+#if LG_CUT
+    fragColor = cutToWindow(fragColor, left);
+#endif
     mirrorColor = fragColor;
 }
 )";
@@ -624,7 +655,7 @@ precision highp float;
 uniform sampler2D halfLevel;
 uniform sampler2D quarterLevel;
 uniform highp vec2 extent;
-uniform vec4 u[29];
+uniform vec4 u[31];
 uniform vec4 aux; // fillLod, bleedLod, invHalfTex.x, invHalfTex.y
 #define frame         u[0]
 #define shape0        u[1]
@@ -767,6 +798,256 @@ void main() {
     vec4 outColor = shape1.z * clamp(vec4(face, 1.0), 0.0, 1.0);
     fragColor = outColor;
     mirrorColor = outColor;
+}
+)";
+
+// ---- window accents ------------------------------------------------------
+
+// What the bar of an opaque application is made of: two flat colors, looked up in its own picture once for each
+// corner of a quad. Seven places along each of two bands, and at each of them the calmest of three. The color most
+// of them agree on is the band's. A tab, a label or an icon under some of them does not change that.
+// Shared by both programs below. The quads differ, the uniforms are the same.
+inline constexpr char accentVertex[] = R"(#version 320 es
+precision highp float;
+precision highp int;
+uniform highp vec4 rect;   // pixels in the target
+uniform highp vec2 extent; // target size
+uniform highp vec4 a[9];
+uniform highp sampler2D source; // the picture of the window
+#define card      a[0] // center and half extents px
+#define shape     a[1] // corner radius px, corner power, tolerance, strength
+#define content   a[2] // the box px that the picture fills
+#define uvBox     a[3] // and its corners in the picture
+#define style     a[6] // 1 or 2: the strip runs down the left or right side, 1: no alpha in the picture, unused, points in px
+flat out vec4 band0; // a: 1 when it is a background at all
+flat out vec4 band1;
+flat out vec4 band2;
+
+const vec3 kRec709Luma = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 at(vec2 px) {
+    vec4 c = textureLod(source, uvBox.xy + (uvBox.zw - uvBox.xy) * (px - content.xy) / content.zw, 0.0);
+    return style.y > 0.5 ? c.rgb : c.rgb / max(c.a, 1.0 / 255.0);
+}
+float apart(vec3 p, vec3 q) {
+    vec3 d = p - q;
+    return sqrt(dot(kRec709Luma, d * d));
+}
+
+vec4 band(float across) {
+    bool side = style.x > 0.5;
+    vec2 lo = card.xy - card.zw, size = 2.0 * card.zw;
+    const float places[7] = float[7](0.03, 0.17, 0.34, 0.5, 0.67, 0.84, 0.97);
+    vec3 color[7];
+    float calm[7];
+    for (int i = 0; i < 7; ++i) {
+        calm[i] = 9.0;
+        for (int k = -1; k <= 1; ++k) {
+            float along = places[i];
+            vec2 p = floor(lo + size * (side ? vec2(across, along) : vec2(along, across))) + 0.5;
+            p += (side ? vec2(0.0, 1.0) : vec2(1.0, 0.0)) * float(k) * floor(5.0 * style.w);
+            p = clamp(p, lo + 3.0, lo + size - 3.0);
+            vec3 c = at(p);
+            float g = max(max(apart(c, at(p + vec2(2.0, 0.0))), apart(c, at(p - vec2(2.0, 0.0)))),
+                          max(apart(c, at(p + vec2(0.0, 2.0))), apart(c, at(p - vec2(0.0, 2.0)))));
+            if (g < calm[i] - 0.004) {
+                calm[i] = g;
+                color[i] = c;
+            }
+        }
+    }
+    float best = 1e9;
+    int winner = 0;
+    for (int i = 0; i < 7; ++i) {
+        float cost = 6.0 * calm[i];
+        for (int j = 0; j < 7; ++j)
+            cost += min(apart(color[i], color[j]), 0.25);
+        if (cost < best - 1e-4) {
+            best = cost;
+            winner = i;
+        }
+    }
+    int agree = 0;
+    for (int j = 0; j < 7; ++j)
+        agree += apart(color[winner], color[j]) < 0.7 * shape.z ? 1 : 0;
+    return vec4(color[winner], agree >= 4 && calm[winner] < 0.03 ? 1.0 : 0.0);
+}
+
+void main() {
+    highp vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    gl_Position = vec4(mix(rect.xy, rect.zw, corner) / extent * 2.0 - 1.0, 0.0, 1.0);
+    bool side = style.x > 0.5;
+    // A browser's bar has its tabs on top, the toolbar as a thin seam below the address, and the address field in it.
+    if (!side) {
+        band0 = band(0.15);
+        band1 = band(0.965);
+        band2 = band(0.78);
+        return;
+    }
+    // A sidebar has its color along the edge of the window. Where the inner margin has another one the strip is wider than
+    // the sidebar is right now, and that is the content: it is told apart, not turned into glass.
+    band0 = band(style.x > 1.5 ? 0.95 : 0.04);
+    band1 = vec4(0.0);
+    band2 = band(style.x > 1.5 ? 0.04 : 0.95);
+    if (apart(band0.rgb, band2.rgb) < 0.012)
+        band2 = vec4(0.0);
+}
+)";
+
+// The color of the bar itself, for the readback. The application chose its ink for it, so its glass must be as light or dark.
+inline constexpr char accentTone[] = R"(
+precision highp float;
+flat in vec4 band0;
+flat in vec4 band1;
+layout(location = 0) out vec4 fragColor;
+void main() {
+    float sum = band0.a + band1.a;
+    fragColor = vec4(sum > 0.0 ? (band0.rgb * band0.a + band1.rgb * band1.a) / sum : band0.rgb, 1.0);
+}
+)";
+
+// Lies over the window it belongs to, inside one card and nowhere else. Where the window shows the flat color of its bar
+// it becomes glass. Everything drawn on the bar stays the window's own: a color of its own keeps it, and so does an edge.
+inline constexpr char windowAccent[] = R"(
+precision highp float;
+precision highp int;
+uniform highp vec4 a[9];
+uniform highp sampler2D source;       // the picture of the window
+uniform highp sampler2D glassTexture; // the finished glass of this card, premultiplied
+#define card      a[0]
+#define shape     a[1]
+#define content   a[2]
+#define uvBox     a[3]
+#define windowBox a[4] // the corners the window is cut to: corner px and size
+#define cut       a[5] // their radius px and power, opacity of the window, light left by its dimming
+#define style     a[6]
+#define glassAt   a[7] // px where the glass begins, width of the rim px, its extra light
+#define ink       a[8] // the ink on this bar is for a light one at 0 and for a dark one at 1
+flat in vec4 band0;
+flat in vec4 band1;
+flat in vec4 band2;
+layout(location = 0) out vec4 fragColor;
+
+const vec3 kRec709Luma = vec3(0.2126, 0.7152, 0.0722);
+
+vec4 at(vec2 uv) {
+    vec4 c = textureLod(source, uv, 0.0);
+    return style.y > 0.5 ? vec4(c.rgb, 1.0) : c;
+}
+float apart(vec3 p, vec3 q) {
+    vec3 d = p - q;
+    return sqrt(dot(kRec709Luma, d * d));
+}
+// Between two flat colors of the bar, both ends included: the edge of a tab is a mixture of what it separates.
+// The nearest of them, and how much of a background `c` is with it.
+void between(vec3 c, vec4 p, float pLayer, vec4 q, float qLayer, inout vec4 best, inout float layer) {
+    vec3 v = q.rgb - p.rgb;
+    float t = p.a < 0.5 ? 1.0 : q.a < 0.5 ? 0.0 : clamp(dot(c - p.rgb, v) / max(dot(v, v), 1e-5), 0.0, 1.0);
+    vec3 on = p.rgb + v * t;
+    float flatness = max(p.a, q.a) * (1.0 - smoothstep(0.55 * shape.z, 1.45 * shape.z, apart(c, on)));
+    if (flatness > best.a) {
+        best = vec4(on, flatness);
+        layer = mix(pLayer, qLayer, t);
+    }
+}
+// Layers keep their order: the bar is the clearest, the toolbar and the open tab lie on it, and a field in it is denser still.
+vec4 background(vec3 c, out float layer) {
+    vec4 best = vec4(c, 0.0);
+    layer = 0.0;
+    if (style.x > 0.5) {
+        between(c, band0, 1.0, band1, 1.0, best, layer);
+        if (band2.a > 0.5) // a gradient on the bar may come near the color of the content, but not to it
+            best.a *= smoothstep(0.12, 0.4, apart(c, band2.rgb) / apart(band0.rgb, band2.rgb));
+        return best;
+    }
+    between(c, band0, 1.0, band1, 0.82, best, layer);
+    if (best.a < 0.99 && band2.a > 0.5)
+        between(c, band1, 0.82, band2, 0.55, best, layer);
+    return best;
+}
+// To the outline of a box with corners of the norm `power`, negative inside.
+float outline(vec2 v, vec2 halfSize, float radius, float power) {
+    vec2 q = abs(v) - halfSize + radius;
+    if (min(q.x, q.y) <= 0.0)
+        return max(q.x, q.y) - radius;
+    float big = max(q.x, q.y);
+    vec2 n = q / big;
+    return big * pow(pow(n.x, power) + pow(n.y, power), 1.0 / power) - radius;
+}
+
+// The ink on the bar is the application's and stays as it is, whatever lies behind the window. So dark glass keeps below
+// a luminance and light glass above one, in a soft bend that leaves the hue. Primary ink has 5.5 : 1 on either.
+vec3 readable(vec3 c) {
+    const float darkest = 0.40, brightest = 0.095;
+    vec3 linear = pow(max(c, vec3(0.0)), vec3(2.2));
+    float light = max(dot(kRec709Luma, linear), 1e-4);
+    float below = light / pow(1.0 + pow(light / brightest, 4.0), 0.25);
+    float above = pow(pow(light, 4.0) + pow(darkest, 4.0), 0.25);
+    vec3 onDark = pow(linear * (below / light), vec3(1.0 / 2.2));
+    vec3 onLight = pow(mix(linear, vec3(1.0), clamp((min(above, 1.0) - light) / max(1.0 - light, 1e-3), 0.0, 1.0)), vec3(1.0 / 2.2));
+    return mix(onLight, onDark, ink.x);
+}
+
+void main() {
+    vec2 px = gl_FragCoord.xy;
+    float dist = outline(px - card.xy, card.zw, shape.x, shape.y);
+    if (dist >= 0.5)
+        discard;
+    vec4 glass = texelFetch(glassTexture, ivec2(px - glassAt.xy), 0); // its alpha is the coverage of the card
+    vec2 perPx = (uvBox.zw - uvBox.xy) / content.zw, uv = uvBox.xy + perPx * (px - content.xy);
+    vec4 window = at(uv);
+
+    // Never past the rounded corners of the window: Hyprland fades them over a good pixel.
+    float inside = clamp(0.5 - outline(px - windowBox.xy - 0.5 * windowBox.zw, 0.5 * windowBox.zw, cut.x, cut.y), 0.0, 1.0);
+    float rim = 1.0 - smoothstep(glassAt.z, glassAt.z + 1.0, -dist);
+    // Not the light on the rim: there is no ink.
+    glass.rgb = mix(glass.rgb, readable(glass.rgb / max(glass.a, 1.0 / 255.0)) * glass.a, smoothstep(glassAt.z, glassAt.z + 3.0, -dist));
+    vec3 lit = min(glass.rgb + rim * glassAt.w * (vec3(glass.a) - glass.rgb), vec3(glass.a)) * cut.w;
+
+    // own = bar + detail. The glass takes the place of the bar and the detail stays, so not even a faint line is lost.
+    vec3 own = window.rgb / max(window.a, 1.0 / 255.0);
+    float layer;
+    vec4 bar = background(own, layer);
+    float mask = bar.a * layer;
+    vec3 detail = own - bar.rgb;
+
+    // At an edge the pixel is part ink and part bar, as antialiasing left it. Only its part of the bar turns into glass:
+    // without this every letter would keep an outline of the old color.
+    if (bar.a < 0.99) {
+        vec2 texel = 1.0 / vec2(textureSize(source, 0));
+        const vec2 around[8] = vec2[8](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0),
+                                       vec2(2.0, 0.0), vec2(-2.0, 0.0), vec2(0.0, 2.0), vec2(0.0, -2.0));
+        vec3 seen[8];
+        vec4 beside = vec4(0.0);
+        float besideLayer = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            vec4 c = at(uv + around[i] * texel);
+            seen[i] = c.rgb / max(c.a, 1.0 / 255.0);
+            float l;
+            vec4 b = background(seen[i], l);
+            if (b.a > beside.a) {
+                beside = b;
+                besideLayer = l;
+            }
+        }
+        vec3 v = own - beside.rgb;
+        float far = dot(v, v);
+        for (int i = 0; i < 4; ++i) {
+            vec3 w = seen[i] - beside.rgb;
+            if (dot(w, w) > far) {
+                v = w;
+                far = dot(w, w);
+            }
+        }
+        float inked = clamp(dot(own - beside.rgb, v) / max(far, 1e-5), 0.0, 1.0);
+        float part = (1.0 - inked) * beside.a * besideLayer * (1.0 - smoothstep(0.04, 0.12, apart(own - beside.rgb, inked * v)));
+        if (part > mask) {
+            mask = part;
+            detail = own - beside.rgb;
+        }
+    }
+    mask *= mix(shape.w, 1.0, rim) * window.a * inside * cut.z;
+    fragColor = vec4(max(lit + detail * glass.a * cut.w, vec3(0.0)), glass.a) * mask;
 }
 )";
 

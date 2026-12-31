@@ -221,6 +221,46 @@ When dedicating a layer namespace to this engine, scope a future `hl.layer_rule(
 
 **Qt fallback.** Keep the proposed Qt 6 `LiquidGlassSurface` available from startup. Set the shell’s ownership flag from the applied protocol handshake alone. A configuration failure withdraws readiness and revokes outstanding ownership. A missing global, rejected request, disabled configuration, reload, version mismatch or revoked generation selects the Qt overlay with a readable plate. A local Qt lens may refract a real sibling texture. Qt cannot infer other clients' pixels from a transparent window. Use a solid material for reduced transparency, failed shader creation or an unverified contrast path. Disable the Qt glass effect when the matching compositor-owned buffer is submitted. Keep foreground items, input regions and focus unchanged. Registry add/remove and explicit responses drive switching. No polling, shell restarts or permanent capture loop.
 
+### Glass on the bars of other apps
+
+`set_window_rules` puts glass on strips of windows that know nothing of this engine: tab bars and sidebars, never whole windows. A call replaces all rules, an empty table removes them and their hook, and a bad rule returns `false, reason` and changes nothing.
+
+```lua
+hl.plugin.lumen_glass.set_window_rules({
+    { match = "^(google-chrome|chromium|brave-browser|vivaldi-stable)$", exclude_fullscreen = true,
+      regions = { { edge = "top", size = 84, inset = 0, radius = 12, profile = "balanced_optical",
+                    mode = "chroma_key", tolerance = 0.085, strength = 0.88 } } },
+})
+```
+
+`chroma_key` finds the color of the bar in the app's own pixels and exchanges it for glass over the finished window. Text keeps its color, so the glass keeps to a luminance at which that text is readable. `alpha` is for apps that leave their bar transparent themselves, such as Firefox with a `userChrome.css`. Its glass lies below the window: the compositor draws the glass, then the whole window over it, once and untouched, with its native blur off. `tolerance` and `strength` mean nothing there. What the app paints opaque in that strip hides the glass. Sizes are logical pixels and must fit the app: a strip wider than a sidebar also covers the start of the toolbar next to it. Strips on windows too small for them, on surfaces with transformed or external buffers and beyond the budget of the texture pool are left as the app drew them.
+
+### Glass that an application asks for
+
+`lumen_glass_v1` works on the `wl_surface` of an `xdg_toplevel` and of an `xdg_popup` that belongs to one, in either version and with the same requests as on a layer surface. The application leaves its cards transparent and paints everything else opaque. The glass lies below all of the window's surfaces.
+
+```
+glass = manager.get_surface(wl_surface)          # the toplevel's or the popup's own, never a subsurface
+glass.set_profile(card_id, profile, "")          # optional, for each card, before every replace
+glass.replace(serial_hi, serial_lo, phase=1, width, height, cards)
+wl_surface.attach / damage / commit              # the buffer that is transparent in those cards
+```
+
+| | Behavior on windows and their popups |
+|---|---|
+| Coordinates | Surface-local, 24.8 fixed point, eight 32-bit words for a card: `id, x, y, w, h, radius, power, style`. `width` and `height` are the size of the surface as committed. Shadow margins that the client draws itself count as surface. |
+| When | On the frame that shows the commit. `prepare` is optional. `replace(activate)` before the first buffer is fine, so a window can open with its glass. |
+| No glass | `phase=2` with an empty array, for a collapsed sidebar. `activate` without cards is `invalid`. |
+| Tone | Bits 0..7 of `style`: `0` follows the palette of the system, `1` (light ink) is dark glass, `2` (dark ink) is light glass. It never flips with the backdrop and `backdrop_tone` is never sent. |
+| Edges | A window's glass ends at its rounded corners and has no shadow. Cards may lie flush with radius 0. Popups are not cut and keep the shadow of their cards. |
+| Fullscreen or hidden | No glass and no memory, for the window and its popups. The binding stays active and nothing is sent, so **the client has to paint opaque while its toplevel is fullscreen**. Maximized windows keep their glass. |
+| Memory | The shell comes first, then applications, then window rules. A request beyond what the shell leaves is `rejected(over_budget)` and has to be sent again by the client, for example with its next resize. The cards it had before stay. On `rejected` and `revoked` the client repaints its cards opaque. If the shell needs the room later, the cards become opaque plates in their tone until there is room again. No event is sent for that. |
+| End | Unmapping, destroying the role or the surface releases everything at once, with `revoked(revoked_surface)` if the object still exists. Then `replace` works again after the next map. |
+| Window rules | A window whose toplevel has shown glass this way gets none from `set_window_rules`, not even while its sidebar is collapsed, until it destroys its glass object. |
+| Not eligible | X11 windows and subsurfaces: `rejected(unavailable)`. |
+
+`stats()` counts them as `window_surfaces`, and those with plates for want of memory as `window_denied`.
+
 ### Rebuild budget
 
 Run this **current header check** from the project root. It needs no generated files.
@@ -263,6 +303,7 @@ Expose per-output counters for native blur conflicts, incoming rectangles, sourc
 | Three-pixel alternating edge stripes on each monitor, odd output sizes, mixed 1×/1.25×/1.5×/2× scaling, rotated and flipped outputs | No foreign edge color, black fringe, clipped corner, integer drift or stale texels. Inspect corners and 1–3 px from every boundary against a clamp-to-edge reference. |
 | Delayed fence, merged states, null attach, recreated surface ID, invalid packet, lost shader, out-of-budget allocation, plugin unload and ABI mismatch | No premature ownership, use-after-free or partial publication. The Qt fallback retains legibility, focus and input. |
 | Fullscreen suppression, session lock, direct scanout, captures, monitor removal and context loss | Zero draws for excluded routes. No cached protected pixels reused. One clean refill on eligible reveal. |
+| A native window and its popup with cards, a rule in `alpha` mode (`tests/e2e/xdg-protocol.sh`, `xdg-protocol-more.sh`) | No pixel differs outside the cards or beyond the corners. A dragged sidebar and its glass agree in every frame. Nothing is left after fullscreen, collapse, dismissal or a killed client. The shell always gets its memory. |
 | Moving background versus native blur and plugin-off baselines | Compare the same scene, brightness, refresh rate, thermal state and AC/battery conditions. Report median and p95 render/GPU time, idle wakeups and power separately. [The passive sampler](/home/naen/Projects/liquid-glass-engine/bench/measure_power.sh) accepts offline `present_ns,glass_gpu_ns,render_ns` data. |
 
 The standalone contract passed GCC and Clang C++20 syntax checks. A C++23 probe checked the four hook types and Lua callbacks against the installed headers. A Lua 5.5 mock exercised 15 guard scenarios. The C++ tests covered fake GPU leases, sparse regions, failed fills and 25,480 size, edge and displacement cases under AddressSanitizer and UBSan. A separate CPU check compared the padded tile against an infinitely edge-extended one-dimensional reference at 76,950 sample positions across both levels. The compositor, Qt handoff, optical output and power tests above require an implementation and a separate test session. No plugin was loaded and no live configuration was changed.
