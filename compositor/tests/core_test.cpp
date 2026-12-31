@@ -553,6 +553,25 @@ void windowReveal() {
     CHECK(apart > 0.25 && apart < 0.6 && total < bar + end); // and the windows rest first
 }
 
+void windowLeave() {
+    using namespace reveal;
+    using leaving::gone;
+    CHECK(leaving::pose(0).scale == 1 && leaving::pose(0).alpha == 1 && leaving::pose(0).blur == 1); // begins as it was
+    CHECK(leaving::pose(gone).alpha == 0 && leaving::pose(gone + 9).alpha == 0 && leaving::pose(gone).blur == 0); // and leaves nothing
+    CHECK(leaving::wait >= 0.06 && gone < 0.3); // behind the bar, and nobody waits long for a lock
+    auto before = leaving::pose(0);
+    for (double t = 0; t <= 1; t += 0.001) {
+        const auto now = leaving::pose(t);
+        CHECK(now.scale <= before.scale && now.alpha <= before.alpha && now.blur <= before.blur && now.scale >= smallest && now.alpha >= 0);
+        CHECK(now.alpha == 1 || now.scale < 1); // nothing fades before it moves
+        before = now;
+        for (std::size_t n = 0; n < 5; ++n) // the one in front stays longest
+            CHECK(leaving::scale(t, n + 1) >= leaving::scale(t, n) && leaving::scale(t, n) - leaving::scale(t, 0) < 0.06);
+        CHECK(std::abs(leaving::scale(t, 0) + scale(t - leaving::wait + wait, 0) - 1 - smallest) < 1e-12); // the way out on the curve of the way in
+    }
+    CHECK(leaving::pose(gone).scale < 0.86); // well on its way when it is last seen
+}
+
 void blocks() {
     const auto palette = defaultPalette();
     auto l = makeLens(card(1, 100, 100, 300, 200, 22), Profile::balancedOptical, 0, {}, 1);
@@ -738,6 +757,7 @@ int main() {
     shadows();
     rims();
     windowReveal();
+    windowLeave();
     blocks();
     adaptiveTone();
     toneFades();

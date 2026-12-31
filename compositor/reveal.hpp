@@ -65,4 +65,27 @@ struct Pose {
             std::clamp((seconds - blurred) / blurring, 0.0, 1.0)};
 }
 
+// The same way back, when the session locks: the bar leaves first and the windows
+// follow it, now the ones behind before the one in front. Time counts from the
+// moment os-lock hangs its curtain, which closes over all of this. The lock's own
+// picture comes after `gone`, so nothing of the desktop may be left by then.
+namespace leaving {
+inline constexpr double wait = lead;    // how far the bar is ahead: it leaves at once
+inline constexpr double linger = 0.02;  // the windows are seen to move before they fade
+inline constexpr double fade = 0.16;
+inline constexpr double unblurring = 0.08;
+inline constexpr double gone = wait + linger + fade;
+static_assert(unblurring < gone);
+
+// The size of a window with so many others behind it.
+[[nodiscard]] inline double scale(double seconds, std::size_t behind) {
+    return smallest + (1.0 - smallest) * remaining(seconds - wait - std::min(trail * static_cast<double>(behind), longest));
+}
+
+[[nodiscard]] inline Pose pose(double seconds) {
+    const double left = std::clamp((seconds - wait - linger) / fade, 0.0, 1.0);
+    return {scale(seconds, 0), 1.0 - left * left * (3.0 - 2.0 * left), 1.0 - std::clamp(seconds / unblurring, 0.0, 1.0)};
+}
+} // namespace leaving
+
 } // namespace lumen::glass::reveal

@@ -26,6 +26,7 @@
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
+#include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/protocols/LayerShell.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
@@ -204,7 +205,7 @@ class Growing final : public Render::IWindowTransformer {
   public:
     double scale{reveal::smallest};
     Vector2D towards; // from its center to the middle of the screen
-    std::size_t before{}; // windows in front of it
+    std::size_t before{}; // windows that move before it: those in front, or on the way into the lock those behind
     bool done{};
 
     // Boxes come relative to a monitor or to the layout, so only their own center counts.
@@ -218,14 +219,16 @@ class Growing final : public Render::IWindowTransformer {
                                              const Render::SWindowTransformContext&) override;
 };
 
-// One monitor on its way out of the lock. Its windows fade as one picture, never
-// one by one: a window that is half there would show the window behind it.
+// One monitor on its way out of the lock, or into it. Its windows fade as one
+// picture, never one by one: a window that is half there would show the window
+// behind it.
 struct Reveal {
     struct Backdrop {
         SP<Render::IFramebuffer> picture; // the screen before its first window, for the time of one frame
         double over{};                    // how much of it still lies over the windows
     };
     PHLMONITORREF monitor;
+    bool leaving{};                // into the lock
     PHLLSREF curtain;              // os-lock's picture above everything, if it left one
     CHyprSignalListener lifting;   // until its first commit after the lock, which begins to clear it
     bool lifted{};
@@ -238,6 +241,7 @@ struct Reveal {
     std::shared_ptr<Backdrop> backdrop;
     // The first frame is still behind the curtain. All of it is drawn, so that its buffers are there when it counts.
     [[nodiscard]] bool drawn() const { return pose.alpha > 0.0 || !rehearsed; }
+    [[nodiscard]] bool moving() const { return began && (!leaving || pose.alpha > 0.0); }
 };
 constexpr char curtainName[] = "os-lock-curtain";
 
@@ -261,7 +265,8 @@ class Host {
     std::vector<CHyprSignalListener> listeners;
     CHyprSignalListener pointer;     // connected while a card is active
     std::optional<Vector2D> cursor;  // global, since it first moved over glass
-    std::vector<std::unique_ptr<Reveal>> reveals; // empty but for the moment after an unlock
+    std::vector<std::unique_ptr<Reveal>> reveals; // empty but for the moment around a lock
+    bool locking{}; // somebody locks an open session, and the lock does not cover it yet
     Counts counts;
     bool enabled{}, strict{}, attribution{true}, adaptive{true};
     SP<CEventLoopTimer> timer; // made with the first readback
@@ -350,7 +355,10 @@ class Host {
     void draw(Render::CRenderContext&, Plane&);
 
     // windows after an unlock
+    void locked();
     void unlocked();
+    void leave(const PHLMONITOR&);
+    void gather(const PHLMONITOR&, bool leaving);
     Reveal* revealOn(const PHLMONITOR&) const;
     void advance(Reveal&, const PHLMONITOR&);
     void settle(Reveal&);
@@ -1191,6 +1199,8 @@ bool isFurnished(const PHLMONITOR& m) {
 void Host::stage(const Event::SRenderStageEvent& event) {
     switch (event.stage) {
         case RENDER_PRE: {
+            if (locking && event.monitor)
+                leave(event.monitor);
             if (auto* const reveal = revealOn(event.monitor))
                 advance(*reveal, event.monitor); // its damage belongs to this frame
             frame.open = false;
@@ -1231,7 +1241,7 @@ void Host::stage(const Event::SRenderStageEvent& event) {
             frame.planes.clear();
             if (auto* const reveal = revealOn(event.monitor)) {
                 reveal->rehearsed = true;
-                if (reveal->began) {
+                if (reveal->moving()) {
                     ++counts.framesRequested;
                     event.monitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_ANIMATION);
                 }
@@ -1545,26 +1555,63 @@ Render::SWindowTransformBuffer Growing::transform(Render::CRenderContext&, const
     return {in.framebuffer, {to.middle() + (in.box.pos() - from.middle()) * scale, in.box.size() * scale}, true};
 }
 
+PHLLS curtainOn(const PHLMONITOR& m) {
+    for (const auto& layer : m->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY])
+        if (layer && layer->mapped() && layer->m_namespace == curtainName && layer->m_layerSurface)
+            return layer.lock();
+    return {};
+}
+
+// Keys and clicks are locked away from now on, but until the lock has a picture
+// Hyprland still draws the desktop, and only then says that it is locked. That is
+// the time to leave in. Not for a lock that takes over from another one: whoever
+// comes back to a locked screen shall see nothing of the session.
+void Host::locked() {
+    locking = !g_pSessionLockManager->isSessionLocked(); // it says so after this
+}
+
+// Once os-lock has hung its curtain. Without one the lock simply covers the desktop.
+void Host::leave(const PHLMONITOR& m) {
+    if (g_pSessionLockManager->clientLocked() || g_pSessionLockManager->shallConsiderLockMissing()) {
+        locking = false; // Hyprland draws no windows any more
+        settleAll();
+        return;
+    }
+    auto* const reveal = revealOn(m);
+    if ((reveal && reveal->leaving) || !curtainOn(m))
+        return;
+    if (reveal) // the last unlock was just now
+        settle(*reveal);
+    gather(m, true);
+}
+
 // The lock is about to open. Until the curtain clears the windows wait, unseen.
 void Host::unlocked() {
+    locking = false;
     settleAll();
     if (!g_pSessionLockManager->clientLocked()) // it never covered them
         return;
-    for (const auto& w : Desktop::windowState()->windows()) {
-        const auto m = w ? w->m_monitor.lock() : nullptr;
-        if (!m || !w->mapped() || w->isHidden() || !g_pHyprRenderer->shouldRenderWindow(w, m))
+    for (const auto& m : State::monitorState()->monitors())
+        gather(m, false);
+}
+
+void Host::gather(const PHLMONITOR& m, bool leaving) {
+    Reveal* reveal{};
+    for (const auto& w : Desktop::windowState()->windows()) { // from the back to the front
+        if (!w || w->m_monitor != m || !w->mapped() || w->isHidden() || !g_pHyprRenderer->shouldRenderWindow(w, m))
             continue;
-        auto* reveal = revealOn(m);
         if (!reveal) {
             reveal = reveals.emplace_back(std::make_unique<Reveal>()).get();
             reveal->monitor = m;
-            for (const auto& layer : m->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY])
-                if (const auto shell = layer ? layer->m_layerSurface.lock() : nullptr;
-                    shell && layer->mapped() && layer->m_namespace == curtainName)
-                    if (const auto surface = shell->m_surface.lock()) {
-                        reveal->curtain = layer;
-                        reveal->lifting = surface->m_events.commit.listen([reveal] { reveal->lifted = true; });
-                    }
+            reveal->leaving = leaving;
+            if (leaving) {
+                reveal->rehearsed = true;
+                reveal->pose = {};
+            } else if (const auto curtain = curtainOn(m))
+                if (const auto surface = curtain->m_layerSurface->m_surface.lock()) {
+                    reveal->curtain = curtain;
+                    reveal->lifting = surface->m_events.commit.listen([reveal] { reveal->lifted = true; });
+                }
         }
         const auto box = w->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
         const Vector2D middle = m->m_position + m->m_size / 2.0;
@@ -1573,11 +1620,12 @@ void Host::unlocked() {
         reveal->windows.emplace_back(w);
         w->effects().transformers()->emplace<Growing>();
     }
-    for (const auto& reveal : reveals) // the list goes from the back to the front
-        for (std::size_t i = 0; i < reveal->windows.size(); ++i)
-            if (const auto w = reveal->windows[i].lock())
-                if (auto* const picture = growing(w))
-                    picture->before = reveal->windows.size() - 1 - i;
+    for (std::size_t i = 0; reveal && i < reveal->windows.size(); ++i)
+        if (const auto w = reveal->windows[i].lock())
+            if (auto* const picture = growing(w)) {
+                picture->before = leaving ? i : reveal->windows.size() - 1 - i;
+                picture->scale = reveal->pose.scale;
+            }
 }
 
 Reveal* Host::revealOn(const PHLMONITOR& m) const {
@@ -1594,11 +1642,14 @@ void Host::advance(Reveal& r, const PHLMONITOR& m) {
     if (!r.began)
         r.began = now;
     const double seconds = std::chrono::duration<double>(now - *r.began).count();
-    if (seconds >= reveal::total)
+    if (!r.leaving && seconds >= reveal::total)
         return settle(r); // and that is the end of `r`
-    if (r.pose.alpha < 1.0) // the fade covers whatever comes with the windows, up to a dimmed screen
+    if (r.leaving && !r.drawn()) // gone, and so it stays until the lock covers everything
+        return;
+    const double before = r.pose.alpha;
+    r.pose = r.leaving ? reveal::leaving::pose(seconds) : reveal::pose(seconds, r.out);
+    if (std::min(before, r.pose.alpha) < 1.0) // the fade covers whatever comes with the windows, up to a dimmed screen
         g_pHyprRenderer->damageMonitor(m);
-    r.pose = reveal::pose(seconds, r.out);
     for (const auto& ref : r.windows) {
         const auto w = ref.lock();
         auto* const picture = w ? growing(w) : nullptr;
@@ -1606,7 +1657,7 @@ void Host::advance(Reveal& r, const PHLMONITOR& m) {
             continue;
         g_pHyprRenderer->damageWindow(w);
         picture->towards = m->m_position + m->m_size / 2.0 - w->getFullWindowBoundingBox().middle();
-        picture->scale = reveal::scale(seconds, picture->before);
+        picture->scale = r.leaving ? reveal::leaving::scale(seconds, picture->before) : reveal::scale(seconds, picture->before);
         g_pHyprRenderer->damageWindow(w);
     }
 }
@@ -1904,6 +1955,10 @@ void start() {
     host->listeners.push_back(bus.render.stage.listen([](const Event::SRenderStageEvent& e) {
         if (host)
             host->stage(e);
+    }));
+    host->listeners.push_back(g_pSessionLockManager->m_events.lock.listen([] {
+        if (host)
+            host->locked();
     }));
     host->listeners.push_back(g_pSessionLockManager->m_events.unlock.listen([] {
         if (host)
