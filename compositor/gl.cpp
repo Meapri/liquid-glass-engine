@@ -519,6 +519,35 @@ bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& qua
     return passed() == Result::ok;
 }
 
+bool GlesPipeline::samplePicture(u32 texture, u32 side) noexcept {
+    if (!lumaObjects() || !texture || !cells_.empty() || side * side > maxCards)
+        return false;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, atlasFbo_);
+    glViewport(0, 0, atlasWidth, atlasHeight);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glBindSampler(0, linear_);
+    glBindVertexArray(vao_);
+    glUseProgram(luma_.id);
+    glUniform2f(luma_.extent, atlasWidth, atlasHeight);
+    glUniform1f(luma_.lod, 0);
+    const float part = 1.0F / static_cast<float>(side);
+    for (u32 i = 0; i < side * side; ++i) {
+        const auto cell = lumaSlot(i);
+        if (!cell) {
+            cells_.clear();
+            return false;
+        }
+        const auto x = static_cast<float>((*cell)[0]), y = static_cast<float>((*cell)[1]);
+        glUniform4f(luma_.rect, x, y, x + lumaCell, y + lumaCell);
+        glUniform2f(luma_.origin, x, y);
+        glUniform4f(luma_.window, static_cast<float>(i % side) * part, static_cast<float>(i / side) * part, part, part);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    return passed() == Result::ok;
+}
+
 bool GlesPipeline::submitLuma(u64 owner, std::int64_t output) noexcept try {
     if (cells_.empty())
         return false;

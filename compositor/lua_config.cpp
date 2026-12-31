@@ -263,6 +263,7 @@ struct Request {
     OptionsV1 options;
     bool attribution{true};
     bool adaptive{true}; // glass follows what is behind it, not the theme
+    bool shade{true};    // over the wallpaper, as it asks for
     std::optional<Palette> colors;
 };
 
@@ -284,6 +285,8 @@ bool request(lua_State* L, Request& out, Error& error) {
             out.attribution = lua_toboolean(L, -1);
         else if (key == "adaptive" && type == LUA_TBOOLEAN)
             out.adaptive = lua_toboolean(L, -1);
+        else if (key == "wallpaper_shade" && type == LUA_TBOOLEAN)
+            out.shade = lua_toboolean(L, -1);
         else if (key == "palette") {
             if (!palette(L, -1, out.colors.emplace(), error)) {
                 error = "palette: " + error;
@@ -316,6 +319,7 @@ int lua::configure(lua_State* L) {
             return refuse(L, std::string("configure: palette ") + text(result));
     luaHost.setAttribution(luaHost.instance, r.attribution);
     luaHost.setAdaptive(luaHost.instance, r.adaptive);
+    luaHost.setShading(luaHost.instance, r.shade);
     const auto result = static_cast<Result>(luaHost.configure(luaHost.instance, &r.options));
     if (result != Result::ok)
         return refuse(L, std::string("configure: ") + text(result));

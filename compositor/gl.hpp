@@ -112,6 +112,8 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     // After fill(): averages the levels under `paint` into 4 x 4 texels of a shared atlas. submitLuma()
     // sends all of them to a pixel buffer behind a fence. Neither waits for the GPU.
     bool sampleLuma(const SampleKey&, Rect paint, const Level& quarter) noexcept;
+    // The same for a picture of its own, such as a wallpaper: one cell for each of its equal parts, `side` of them each way.
+    bool samplePicture(u32 texture, u32 side) noexcept;
     bool submitLuma(u64 owner, std::int64_t output) noexcept;
     // Everything whose fence has passed, oldest first, and no GL at all with nothing on the way. Waits up to
     // `patience` nanoseconds for each: only prepare does, a frame never.

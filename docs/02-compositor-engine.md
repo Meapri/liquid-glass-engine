@@ -166,10 +166,20 @@ Use a bounded inward displacement that vanishes at the outer rim and flat interi
 Glass follows the brightness of what is behind it, for clients that bind version 2 of the protocol and unless Lua says `adaptive = false`. A version 1 client cannot hear `backdrop_tone`, so its glass stays with its committed ink.
 
 1. **Measure.** Only a rebuilt D2 is measured. One draw averages the quarter level and its mips under the card into 4 × 4 texels of a shared atlas. Each texel counts as bright as the eye takes it, `sqrt(0.2126 r² + 0.7152 g² + 0.0722 b²)` of its display values: a gray is itself, a pure red 0.46 and a pure blue 0.27. The cards of one surface leave together, through one pixel pack buffer behind one fence. Later frames poll the fence with a timeout of zero. Without a later frame, a one-shot timer polls every 20 ms until the fence has passed, and is then disarmed. Nothing waits for the GPU.
-2. **Decide.** All visible cards of a surface share one tone, from the mean of their luminances weighted by area. Above 0.62 it is light, below 0.38 dark, and in between it stays. The first measurement decides at once and starts from the system theme. Later ones need a second in a row, or 100 ms without one that disagrees. A theme change decides only where the backdrop does not.
+2. **Decide.** All visible cards of a surface share one tone, from the mean of their luminances weighted by area. Above 0.62 it is light, below 0.38 dark, and in between it stays as it is, but glass that is not as the theme has it returns to the theme at 0.5. A surface with nothing but Clear Liquid cards has 0.45, 0.33 and 0.39 instead: that glass puts no white or black of its own under the ink, so light ink is lost sooner and dark ink holds longer. The first measurement decides at once and starts from the system theme. Later ones need a second in a row, or 100 ms without one that disagrees. A theme change decides only where the backdrop does not.
 3. **Fade.** `finishBlock(…, darkMix)` moves recipe and rim from light (0) to dark (1) over 220 ms. Each frame asks for the next until the end is drawn. The pyramids stay, and both ends are the static glass to the bit.
 
 `stats()` counts `luma_reads`, `adaptive_flips` and `wakeups`, and shows in `timers` whether the timer is armed. At rest the counts stand still and `timers` is 0.
+
+### Wallpaper shade
+
+White ink and clear glass need a ground that is not too bright. The engine lays black over the whole wallpaper, as deep as that wallpaper asks for, unless Lua says `wallpaper_shade = false`. The depth is one number for each monitor. Panels, windows and menus never change it. Only another wallpaper does.
+
+1. **Measure.** The wallpaper is the topmost mapped surface of the background layer. When it commits, its own texture is averaged into 4 × 4 parts, like the backdrop of a card, so that windows in front do not matter. The second brightest part is its brightness: one lamp in a dark picture does not count. This is the one readback that waits, about 1 ms, so that a new wallpaper has its shade in its first frame. A wallpaper that plays is measured at most once a second, and a change of less than 0.02 is none.
+2. **Decide.** `shade = 1 − 0.654 / brightness`, from 0 to 0.35. The bright parts of every wallpaper come down to 0.654, and a darker one stays as it is.
+3. **Draw.** One black rectangle in the render pass after `RENDER_POST_WALLPAPER`, below everything else. The glass above it samples the shaded wallpaper.
+
+A lock screen paints its own wallpaper, where the engine draws nothing. It takes the number from `stats().wallpaper_shade` (`"DP-1=140 HDMI-A-1=0"`, thousandths). `wallpaper_shades` counts the changes.
 
 ## 6. ABI guard, Lua and rebuilds
 

@@ -81,7 +81,7 @@ struct ResolvedGlass {
     double fixedBackdropScale{}; // 0: perceptual, chosen from the blur
 };
 [[nodiscard]] double tintAmount(Profile) noexcept;
-// clearLiquid is UiUi's Clear at 0.5, balancedOptical Regular at 0.5, focusedSheet Regular at 0.72.
+// clearLiquid is UiUi's Clear at 1 (as here since 2027), balancedOptical Regular at 0.5, focusedSheet Regular at 0.72.
 [[nodiscard]] ResolvedGlass resolveGlass(Profile, double width, double height, bool dark, double displayScale) noexcept;
 [[nodiscard]] double backdropScale(const ResolvedGlass&) noexcept; // GlassLayers.cpp, below 3x
 

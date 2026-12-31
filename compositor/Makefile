@@ -25,8 +25,10 @@ $(B)/shim.so: protocol_shim.c protocol_shim.h $(B)/lumen-glass-v1.c $(B)/lumen-g
 $(B)/shim_blob.o: shim_blob.S $(B)/shim.so
 	$(CC) -c -DSHIM_PATH='"$(B)/shim.so"' $< -o $@
 
+# -fno-gnu-unique: one unique symbol (std::regex has some) and dlclose never lets the plugin go, so the
+# next load gets the old code again.
 $(CORE): $(B)/%.o: %.cpp DESIGN.hpp core.hpp gl.hpp lua_config.hpp shaders.hpp | $(B)
-	$(CXX) -std=c++20 $(COMMON) -c $< -o $@
+	$(CXX) -std=c++20 $(COMMON) -fno-gnu-unique -c $< -o $@
 # Relinks nothing by itself: a new Hyprland needs `make clean all`.
 $(B)/host.o: host.cpp DESIGN.hpp core.hpp gl.hpp lua_config.hpp protocol_shim.h reveal.hpp $(HYPRLAND) | $(B)
 	test -n "$(BUILD_ID)"

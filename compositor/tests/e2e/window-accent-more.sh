@@ -42,6 +42,6 @@ expect "off means off" "${S[window_accent_islands]} == 0 && ${S[pool_bytes]} == 
 hyprctl eval 'hl.plugin.lumen_glass.configure({ enabled = true })' >/dev/null; settle; snap
 expect "and on brings it back" "${S[window_accent_islands]} == 2"
 expect "no failed fill, no plate, no GL error" "${S[coverage_failures]} + ${S[fill_failures]} + ${S[plates]} + ${S[gl_errors]} == 0"
-hyprctl plugin unload ~/.local/lib/lumen-glass.so >/dev/null; sleep .5
+hyprctl plugin unload "$plugin" >/dev/null; sleep .5
 expect "the plugin can go while its glass is on screen" "$(kill -0 $HPID 2>/dev/null; echo $((!$?)))"; shot unloaded
 finish

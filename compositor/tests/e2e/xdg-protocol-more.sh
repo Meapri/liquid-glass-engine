@@ -49,7 +49,7 @@ expect "a closed window leaves nothing, nor does its menu" "${S[pool_leases]} ==
 start two window app guest; settle; say two menu-open .4; kill -9 "$(pgrep -x client | tail -1)"; sleep 1; snap
 expect "nor one that was killed" "${S[pool_leases]} == 0 && ${S[bindings]} == 0"
 expect "no failed fill, no GL error" "${S[coverage_failures]} + ${S[fill_failures]} + ${S[gl_errors]} == 0"
-start three window app guest; settle; say three menu-open .4; hyprctl plugin unload ~/.local/lib/lumen-glass.so >/dev/null; sleep .5
+start three window app guest; settle; say three menu-open .4; hyprctl plugin unload "$plugin" >/dev/null; sleep .5
 expect "the plugin can go while its glass is on screen" "$(kill -0 $HPID 2>/dev/null; echo $((!$?)))"; shot unloaded
 expect_event three "revoked" "and says so" 3
 finish

@@ -4,9 +4,10 @@
 // asks for follow an applied card list, a palette, a revocation, a pointer that
 // really turned the light on a visible card, glass on its way between light and
 // dark, or the half second in which open windows come out of the lock screen.
-// The only wait for the GPU is in prepare, before a panel's first
-// frame. One timer exists. It is armed only while a measured backdrop is on
-// its way from the GPU or a new tone waits to be confirmed.
+// It waits for the GPU only in prepare, before a panel's first frame, and for
+// the brightness of a new wallpaper. One timer exists. It is armed only while a
+// measured backdrop is on its way from the GPU, a new tone waits to be
+// confirmed, or a wallpaper changed right after the last look at it.
 #include "gl.hpp"
 #include "lua_config.hpp"
 #include "protocol_shim.h"
@@ -77,7 +78,7 @@ constexpr u64 unknown = 0; // damage producer
 // glass takes them as new input, not even glass that lies above the card.
 constexpr u64 lightOnly = ~u64{0};
 // Owner of a readback nobody is mapped for yet, see Host::lookAhead.
-constexpr u64 ahead = ~u64{0};
+constexpr u64 ahead = ~u64{0}, paper = ahead - 1;
 // The shim counts its bindings from 1. A window accent has an id beyond all of them, and the content
 // of a surface is a producer by its address: where it stands in the pass tells what it can change.
 constexpr u64 accentBit = u64{1} << 62, contentBit = u64{1} << 63;
@@ -297,12 +298,24 @@ struct Reveal {
     [[nodiscard]] bool drawn() const { return pose.alpha > 0.0 || !rehearsed; }
     [[nodiscard]] bool moving() const { return began && (!leaving || pose.alpha > 0.0); }
 };
+
+// What lies behind everything on one monitor, and the shade over it. It is looked at when it is new, not all the time.
+struct Wallpaper {
+    static constexpr double pause = 1000; // at least that long from one look to the next, ms
+    PHLLSREF layer;
+    PHLMONITORREF monitor;
+    CHyprSignalListener drawn;
+    bool stale{true};
+    double seen{-1e300}; // when it was looked at, ms
+    std::optional<float> brightness;
+    float shade{};
+};
 constexpr char curtainName[] = "os-lock-curtain";
 
 struct Counts {
     u64 frames{}, framesRequested{}, hits{}, misses{}, unknownDamage{}, ownDamage{}, frameMarkers{}, plainCommits{},
         coverageFailures{}, fillFailures{}, lightEvents{}, lightTurns{}, blurSuppressed{}, replays{}, prepared{}, activated{}, rejected{}, revoked{},
-        adaptiveFlips{}, wakeups{}, lookedAhead{};
+        adaptiveFlips{}, wakeups{}, lookedAhead{}, shades{};
 };
 
 class Host {
@@ -324,7 +337,10 @@ class Host {
     bool relocking{}; // the session was locked before, and the new lock does not cover it yet
     bool bare{};      // the frame of a relock has nothing below it yet
     Counts counts;
-    bool enabled{}, strict{}, attribution{true}, adaptive{true};
+    bool enabled{}, strict{}, attribution{true}, adaptive{true}, shading{true};
+    std::vector<std::unique_ptr<Wallpaper>> wallpapers;
+    std::vector<LumaRead::Cell> paperCells; // the parts of the one looked at last
+    bool veiling{}; // the shade is being queued
     SP<CEventLoopTimer> timer; // made with the first readback
 
     struct {
@@ -436,6 +452,11 @@ class Host {
     void rearm();
     void wake();
     void setAdaptive(bool);
+
+    // the shade over the wallpaper
+    void setShading(bool);
+    void look(Wallpaper&);
+    void shade(const Event::SRenderStageEvent&);
 
     void stage(const Event::SRenderStageEvent&);
     void begin(Render::CRenderContext&, const PHLMONITOR&);
@@ -1005,10 +1026,12 @@ void Host::adapt(Binding& b) {
         return;
     }
     const bool systemLight = palettes.get(b.scene->palette).isLight;
-    if (b.tone.active())
+    const auto& band = toneBand(b.scene->profiles);
+    if (b.tone.active()) {
+        b.tone.judgeBy(band);
         changed(b, b.tone.follow(systemLight, milliseconds()));
-    else
-        b.tone.activate(systemLight, std::exchange(b.told, std::nullopt));
+    } else
+        b.tone.activate(systemLight, std::exchange(b.told, std::nullopt), band);
 }
 
 void Host::changed(Binding& b, AdaptiveTone::Change change) {
@@ -1032,6 +1055,8 @@ void Host::collect(u64 patience) {
     for (auto& read : reads) {
         if (read.owner == ahead)
             aheadCells = std::move(read.cells);
+        else if (read.owner == paper)
+            paperCells = std::move(read.cells);
         auto* const owner = find(read.owner);
         if (!owner || !owner->tone.active())
             continue;
@@ -1121,6 +1146,10 @@ void Host::rearm() {
         if (const auto due = b.tone.deadline())
             at = std::min(at.value_or(*due), *due);
     });
+    if (enabled && shading)
+        for (const auto& w : wallpapers)
+            if (w->stale && w->brightness)
+                at = std::min(at.value_or(w->seen + Wallpaper::pause), w->seen + Wallpaper::pause);
     if (!at) {
         if (timer && timer->armed())
             timer->updateTimeout(std::nullopt);
@@ -1145,6 +1174,11 @@ void Host::wake() {
     }
     const double now = milliseconds();
     each([&](Binding& b) { changed(b, b.tone.settle(now)); });
+    if (enabled && shading && std::ranges::any_of(wallpapers, &Wallpaper::stale)) {
+        g_pHyprOpenGL->makeEGLCurrent();
+        for (const auto& w : wallpapers)
+            look(*w);
+    }
     rearm();
 }
 
@@ -1396,7 +1430,9 @@ void Host::replace(u64 id, u64 serial, u32 phase, i32 width, i32 height, const v
         b.told.reset();
         if (adaptive && b.version >= 2 && !b.scene)
             if (const auto luma = lookAhead(b, cards, profiles)) {
-                b.told = AdaptiveTone::first(*luma, palettes.get(msg.paletteRevision).isLight);
+                std::vector<Profile> looks(cards.size(), Profile::balancedOptical); // as for a card without one
+                std::ranges::transform(profiles, looks.begin(), &ProfileBinding::profile);
+                b.told = AdaptiveTone::first(*luma, palettes.get(msg.paletteRevision).isLight, toneBand(looks));
                 shim->backdrop_tone(id, b.told->light ? 0 : 1, AdaptiveTone::fixed(b.told->luma));
             }
         shim->prepared(id, serial);
@@ -1584,6 +1620,99 @@ void Host::clear(Binding& b, std::optional<u32> revokeReason) {
     }
 }
 
+// ---- wallpaper shade -----------------------------------------------------
+
+void Host::setShading(bool on) {
+    if (std::exchange(shading, on) == on)
+        return;
+    for (const auto& w : wallpapers)
+        if (const auto m = w->monitor.lock())
+            g_pHyprRenderer->damageMonitor(m);
+}
+
+// Straight from its own picture, since windows hide it on the screen. This waits for the GPU, about 1 ms, so that a new wallpaper
+// has its shade from its first frame on and never changes it before one's eyes. One that plays is looked at once a second.
+void Host::look(Wallpaper& w) {
+    constexpr u64 patience = 20'000'000;
+    constexpr u32 side = 4;
+    const auto layer = w.layer.lock();
+    const auto m = w.monitor.lock();
+    const auto surface = layer && layer->wlSurface() ? layer->wlSurface()->resource() : nullptr;
+    const double now = milliseconds();
+    if (!w.stale)
+        return;
+    if (w.brightness && now - w.seen < Wallpaper::pause) { // later, by the timer if nothing is drawn
+        rearm();
+        return;
+    }
+    const auto texture = m && surface ? surface->m_current.texture : nullptr;
+    if (!texture || !texture->m_texID || texture->m_type == Render::TEXTURE_EXTERNAL) { // until it draws again
+        w.stale = false;
+        return;
+    }
+    w.seen = now;
+    {
+        StateGuard guard;
+        paperCells.clear();
+        if (gl.samplePicture(texture->m_texID, side) && gl.submitLuma(paper, m->m_id))
+            collect(patience);
+        gl.forgetLuma(paper);
+    }
+    rearm();
+    if (paperCells.size() != side * side)
+        return;
+    w.stale = false;
+    std::array<float, side * side> parts{};
+    std::ranges::transform(paperCells, parts.begin(), &LumaRead::Cell::luma);
+    const float brightness = wallpaperBrightness(parts);
+    if (w.brightness && std::abs(*w.brightness - brightness) < sameWallpaper)
+        return;
+    w.brightness = brightness;
+    if (std::exchange(w.shade, wallpaperShade(brightness)) == w.shade)
+        return;
+    ++counts.shades;
+    if (shading)
+        g_pHyprRenderer->damageMonitor(m);
+}
+
+// Right above the wallpaper, and below all that lies on it.
+void Host::shade(const Event::SRenderStageEvent& event) {
+    auto& ctx = g_pHyprRenderer->context();
+    const auto m = event.monitor;
+    if (!enabled || !shading || !m || !event.context || &event.context->get() != &ctx)
+        return;
+    std::erase_if(wallpapers, [](const auto& w) { return !w->layer || !w->monitor; });
+    PHLLS top;
+    for (const auto& layer : m->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND])
+        if (layer && layer->mapped() && layer->wlSurface() && layer->wlSurface()->resource())
+            top = layer.lock();
+    if (!top)
+        return;
+    auto it = std::ranges::find_if(wallpapers, [&](const auto& w) { return w->layer == top; });
+    if (it == wallpapers.end()) {
+        auto w = std::make_unique<Wallpaper>();
+        w->layer = top;
+        w->monitor = m;
+        w->drawn = top->wlSurface()->resource()->m_events.commit.listen([this, w = w.get()] {
+            w->stale = true;
+            if (!enabled || !shading || !g_pHyprOpenGL) // the lock may ask while nothing of it is drawn
+                return;
+            g_pHyprOpenGL->makeEGLCurrent();
+            look(*w);
+        });
+        it = wallpapers.insert(wallpapers.end(), std::move(w));
+    }
+    look(**it);
+    if ((*it)->shade <= 0)
+        return;
+    CRectPassElement::SRectData veil;
+    veil.box = {{}, m->m_transformedSize};
+    veil.color = CHyprColor(0, 0, 0, (*it)->shade);
+    veiling = true;
+    ctx.m_pass.add(makeUnique<CRectPassElement>(veil));
+    veiling = false;
+}
+
 // ---- frame ---------------------------------------------------------------
 
 bool isFurnished(const PHLMONITOR& m) {
@@ -1624,6 +1753,7 @@ void Host::stage(const Event::SRenderStageEvent& event) {
             if (journaling() && event.monitor && event.context)
                 begin(event.context->get(), event.monitor);
             break;
+        case RENDER_POST_WALLPAPER: shade(event); break;
         case RENDER_PRE_WINDOWS: // once more for every special workspace
         case RENDER_POST_WINDOWS: stack(event); break;
         case RENDER_LAST_MOMENT:
@@ -2550,7 +2680,7 @@ void Host::locked() {
 
 // What may be seen before a relock has its picture: the wallpaper, and the lock itself.
 bool Host::harmless(IPassElement& element) const {
-    if (element.type() == EK_CLEAR)
+    if (element.type() == EK_CLEAR || veiling)
         return true;
     if (element.type() != EK_SURFACE || std::strcmp(element.passName(), "CSurfacePassElement"))
         return false;
@@ -2822,6 +2952,12 @@ void Host::stats(Stats& out) {
     n("window_accent_islands", islands);             // on a screen right now
     n("window_accent_draws", gl.counters.accents);   // laid over their windows
     n("window_accent_glasses", gl.counters.glasses); // finished, whole or only their rims
+    n("wallpaper_shades", counts.shades); // how often one changed
+    std::string shades; // of each monitor, in thousandths: whoever shows the wallpaper elsewhere takes it from here
+    for (const auto& w : wallpapers)
+        if (const auto m = w->monitor.lock(); m && w->layer && w->brightness)
+            shades += (shades.empty() ? "" : " ") + m->m_name + "=" + std::to_string(enabled && shading ? std::lround(w->shade * 1000) : 0);
+    t("wallpaper_shade", shades);
     n("damage_unknown", counts.unknownDamage);
     n("damage_own", counts.ownDamage);
     n("coverage_failures", counts.coverageFailures);
@@ -2856,6 +2992,7 @@ void Host::shutdown() {
     timer.reset();
     pointer.reset();
     listeners.clear();
+    wallpapers.clear();
     settleAll(); // Hyprland must not keep a transformer whose code goes away
     bindings.clear();
     if (g_pHyprRenderer) {
@@ -3063,6 +3200,7 @@ void start() {
     };
     luaHost.setAttribution = setAttribution;
     luaHost.setAdaptive = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setAdaptive(on); };
+    luaHost.setShading = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setShading(on); };
     luaHost.stats = [](void* h, Stats& out) { static_cast<Host*>(h)->stats(out); };
     for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette}, {"set_window_rules", &lua::set_window_rules},
                                    {"ready", &lua::ready}, {"stats", &lua::stats}})

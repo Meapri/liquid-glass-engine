@@ -595,7 +595,7 @@ void backdropLuma(GlesPipeline& gl) {
     const auto red = measure(cardPx, flat(255, 0, 0)).first, orange = measure(cardPx, flat(255, 140, 0)).first, blue = measure(cardPx, flat(0, 0, 255)).first;
     std::printf("  vivid: red %.3f, orange %.3f, blue %.3f\n", red, orange, blue);
     CHECK(std::abs(red - 0.461) < 0.005 && std::abs(orange - 0.654) < 0.005 && std::abs(blue - 0.269) < 0.005);
-    CHECK(red > kDarkThreshold && red < kLightThreshold && orange > kLightThreshold && blue < kDarkThreshold);
+    CHECK(red > regularBand.dark && red < regularBand.light && orange > regularBand.light && blue < regularBand.dark);
     double worst = 0;
     const auto close = [&](const char* name, Rect box, const std::function<Pixel(int, int)>& f, double most) {
         const auto [got, truth] = measure(box, f);
@@ -627,6 +627,17 @@ void backdropLuma(GlesPipeline& gl) {
         gl.release(entry.levels);
         const auto read = gl.collectLuma(2'000'000'000);
         CHECK(read.size() == 1 && read[0].owner == 9 && read[0].cells[0].luma > 0.99F && !gl.lumaPending());
+    }
+
+    { // a picture of its own, in 4 x 4 parts from the top left, each as bright as its colors mixed
+        Canvas canvas([](int x, int y) { const auto v = static_cast<unsigned char>((y * 4 / H * 4 + x * 4 / W) * 17); return Pixel{v, v, v, 255}; });
+        StateGuard guard;
+        CHECK(!gl.samplePicture(0, 4) && !gl.samplePicture(canvas.texture, 9));
+        CHECK(gl.samplePicture(canvas.texture, 4) && !gl.samplePicture(canvas.texture, 4) && gl.submitLuma(11, 2));
+        const auto read = gl.collectLuma(2'000'000'000);
+        CHECK(read.size() == 1 && read[0].owner == 11 && read[0].output == 2 && read[0].cells.size() == 16);
+        for (std::size_t n = 0; !read.empty() && n < read[0].cells.size(); ++n)
+            CHECK(std::abs(read[0].cells[n].luma - static_cast<float>(n) / 15) < 0.01F);
     }
 
     // Many cards come back in one read, in order. A third request of one surface replaces its first. A forgotten one is nobody's.

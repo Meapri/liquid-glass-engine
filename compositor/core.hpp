@@ -81,7 +81,8 @@ struct ResolvedGlass {
     double fixedBackdropScale{}; // 0: perceptual, chosen from the blur
 };
 [[nodiscard]] double tintAmount(Profile) noexcept;
-// UiUi's own values, number by number: clearLiquid is its Clear at 0.5, balancedOptical its Regular at 0.5 and
+// UiUi's own values, number by number: clearLiquid is its Clear at 1, where all that shows through is blurred as
+// wide as in Regular and no letter behind it stays legible, balancedOptical its Regular at 0.5 and
 // focusedSheet its Regular at 0.72. Only the light on the rim is ours, see finishBlock().
 [[nodiscard]] ResolvedGlass resolveGlass(Profile, double width, double height, bool dark, double displayScale) noexcept;
 // Light glass at 0 and dark glass at 1, both to the bit. In between every length, weight and angle is on its way.
@@ -161,9 +162,18 @@ struct WindowShape {
 
 // ---- adaptive tone -------------------------------------------------------
 
-// Perceptual luminance of the backdrop, where a gray is its display value. Between the two nothing ever changes.
-inline constexpr float kLightThreshold = 0.62F; // dark glass turns light above
-inline constexpr float kDarkThreshold = 0.38F;  // light glass turns dark below
+// Perceptual luminance of the backdrop, where a gray is its display value. Between the outer two nothing changes for
+// glass that is as the theme has it.
+struct ToneBand {
+    float dark;  // light glass turns dark below
+    float back;  // the other glass returns to the theme here: what passed behind it does not decide about what stays there
+    float light; // dark glass turns light above
+};
+inline constexpr ToneBand regularBand{0.38F, 0.5F, 0.62F};
+// Clear glass puts no white or black of its own under the ink and lifts what is behind it a little, so light ink
+// is lost sooner and dark ink holds longer. Either has 3 : 1 to the ends of the band.
+inline constexpr ToneBand clearBand{0.33F, 0.39F, 0.45F};
+[[nodiscard]] const ToneBand& toneBand(std::span<const Profile> cards) noexcept; // a surface with nothing but clear glass has a band of its own
 inline constexpr double toneFade = 220, toneHold = 100; // ms
 inline constexpr float kSameBackdrop = 0.1F; // as far as two looks at one backdrop may be apart
 
@@ -178,9 +188,10 @@ class AdaptiveTone {
         bool operator==(const Known&) const = default;
     };
     // What a first look at a backdrop decides.
-    [[nodiscard]] static Known first(float luma, bool systemLight) noexcept;
+    [[nodiscard]] static Known first(float luma, bool systemLight, const ToneBand& = regularBand) noexcept;
     // Fresh: at once what the client knows already, else the system theme until the first sample. No-op while active.
-    void activate(bool systemLight, std::optional<Known> known = {}) noexcept;
+    void activate(bool systemLight, std::optional<Known> known = {}, const ToneBand& = regularBand) noexcept;
+    void judgeBy(const ToneBand& band) noexcept { band_ = band; } // its cards may become others
     void reset() noexcept { *this = {}; }
     // The first sample decides at once, also about a backdrop that is not the one from before. Later ones need a second in a row past the threshold, or
     // toneHold without one that disagrees.
@@ -202,7 +213,9 @@ class AdaptiveTone {
 
   private:
     void turn(bool light, double now) noexcept;
+    [[nodiscard]] bool disagrees() const noexcept; // the backdrop, with the tone it has
     bool active_{}, resolved_{}, foretold_{}, light_{true}, system_{true};
+    ToneBand band_{regularBand};
     float luma_{}, from_{};
     double start_{-1e300};      // of the fade
     std::optional<double> since_; // of the disagreement
@@ -257,6 +270,15 @@ struct AccentRect {
 // Nothing for a window that would hardly be more than its accent, such as a dialog or a tooltip.
 inline constexpr float accentRest = 64, accentAcross = 80; // points of window left beyond the strip, and along it
 [[nodiscard]] AccentRect windowAccentRect(Rect windowBox, const WindowRegion&, float scale) noexcept;
+
+// ---- wallpaper shade -----------------------------------------------------
+
+// A black veil over the whole wallpaper, 0..1, as deep as that wallpaper asks for: its bright parts come down to where
+// white ink and clear glass stand out, a dark one stays as it is. `parts`: the luma of equal parts of the picture.
+inline constexpr float shadeBright = 0.654F, shadeMost = 0.35F;
+inline constexpr float sameWallpaper = 0.02F; // a picture that moves a little keeps the shade it has
+[[nodiscard]] float wallpaperBrightness(std::span<const float> parts) noexcept; // one light lamp in a dark picture is none
+[[nodiscard]] float wallpaperShade(float brightness) noexcept;
 
 // ---- ownership -----------------------------------------------------------
 

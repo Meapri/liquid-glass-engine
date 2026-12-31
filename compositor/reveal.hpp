@@ -76,11 +76,11 @@ struct Pose {
 // The lock's own surface comes after `gone`, so nothing of the desktop may be left then.
 namespace leaving {
 inline constexpr double smallest = 0.74; // further back, not thrown away
-inline constexpr double pace = 1.0;      // of the curve everything opens on
-inline constexpr double linger = 0.04;   // the windows are seen to move before they fade
-inline constexpr double fade = 0.22;
+inline constexpr double pace = 1.85;     // of the curve everything opens on
+inline constexpr double linger = 0.03;   // the windows are seen to move before they fade
+inline constexpr double fade = 0.165;
 inline constexpr double farthest = 10.0; // points out of focus, if it ever got to the end of the way
-inline constexpr double unblurring = 0.03;
+inline constexpr double unblurring = 0.025;
 inline constexpr double gone = linger + fade;
 static_assert(unblurring < gone);
 
@@ -89,7 +89,7 @@ static_assert(unblurring < gone);
 }
 
 [[nodiscard]] inline Pose pose(double seconds) {
-    // Sets in softly, half of it is gone after 0.06 s, and the rest takes its time
+    // Sets in softly, half of it is gone after 0.05 s, and the rest takes its time
     const double rest = 1.0 - std::clamp((seconds - linger) / fade, 0.0, 1.0), left = 1.0 - rest * rest;
     return {scale(seconds, 0), 1.0 - left * left * (3.0 - 2.0 * left),
             1.0 - std::clamp(seconds / unblurring, 0.0, 1.0),

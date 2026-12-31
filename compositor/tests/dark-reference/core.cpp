@@ -211,7 +211,7 @@ ResolvedGlass resolveClear(double m, double tint) noexcept {
 }
 } // namespace
 
-double tintAmount(Profile p) noexcept { return p == Profile::focusedSheet ? 0.72 : 0.5; }
+double tintAmount(Profile p) noexcept { return p == Profile::clearLiquid ? 1.0 : p == Profile::focusedSheet ? 0.72 : 0.5; }
 
 ResolvedGlass resolveGlass(Profile p, double width, double height, bool dark, double displayScale) noexcept {
     const double m = std::max(0.0, std::min(width, height));

@@ -221,7 +221,7 @@ ResolvedGlass resolveClear(double m, double tint) noexcept {
 }
 } // namespace
 
-double tintAmount(Profile p) noexcept { return p == Profile::focusedSheet ? 0.72 : 0.5; }
+double tintAmount(Profile p) noexcept { return p == Profile::clearLiquid ? 1.0 : p == Profile::focusedSheet ? 0.72 : 0.5; }
 
 ResolvedGlass resolveGlass(Profile p, double width, double height, bool dark, double displayScale) noexcept {
     const double m = std::max(0.0, std::min(width, height));
@@ -572,16 +572,36 @@ FinishBlock plateBlock(FinishBlock b) noexcept {
 
 // ---- adaptive tone -------------------------------------------------------
 
-AdaptiveTone::Known AdaptiveTone::first(float luma, bool systemLight) noexcept {
-    luma = std::clamp(luma, 0.0F, 1.0F);
-    return {systemLight ? luma >= kDarkThreshold : luma > kLightThreshold, luma};
+float wallpaperBrightness(std::span<const float> parts) noexcept {
+    float first = 0, second = 0;
+    for (const float part : parts) {
+        if (!(part > second))
+            continue;
+        second = std::min(part, std::max(first, second));
+        first = std::max(first, part);
+    }
+    return std::min(parts.size() > 1 ? second : first, 1.0F);
 }
 
-void AdaptiveTone::activate(bool systemLight, std::optional<Known> known) noexcept {
+float wallpaperShade(float brightness) noexcept {
+    return brightness > shadeBright ? std::min(1 - shadeBright / brightness, shadeMost) : 0.0F;
+}
+
+const ToneBand& toneBand(std::span<const Profile> cards) noexcept {
+    return !cards.empty() && std::ranges::all_of(cards, [](Profile p) { return p == Profile::clearLiquid; }) ? clearBand : regularBand;
+}
+
+AdaptiveTone::Known AdaptiveTone::first(float luma, bool systemLight, const ToneBand& band) noexcept {
+    luma = std::clamp(luma, 0.0F, 1.0F);
+    return {systemLight ? luma >= band.dark : luma > band.light, luma};
+}
+
+void AdaptiveTone::activate(bool systemLight, std::optional<Known> known, const ToneBand& band) noexcept {
     if (active_)
         return;
     reset();
     active_ = true;
+    band_ = band;
     light_ = system_ = systemLight;
     if (known) { // no fade: its first frame has it
         light_ = known->light;
@@ -599,17 +619,23 @@ void AdaptiveTone::turn(bool light, double now) noexcept {
     light_ = light;
 }
 
+bool AdaptiveTone::disagrees() const noexcept {
+    if (light_ != system_)
+        return light_ ? luma_ < band_.back : luma_ > band_.back;
+    return light_ ? luma_ < band_.dark : luma_ > band_.light;
+}
+
 AdaptiveTone::Change AdaptiveTone::sample(float luma, double now) noexcept {
     if (!active_ || !std::isfinite(luma))
         return Change::none;
     const float before = std::exchange(luma_, std::clamp(luma, 0.0F, 1.0F));
     // Foretold from another picture, like the empty screen a session starts with: between the thresholds that
     // would stay for good.
-    if (std::exchange(foretold_, false) && std::abs(luma_ - before) > kSameBackdrop && first(luma_, system_).light != light_) {
+    if (std::exchange(foretold_, false) && std::abs(luma_ - before) > kSameBackdrop && first(luma_, system_, band_).light != light_) {
         turn(!light_, now);
         return Change::flipped;
     }
-    const bool disagrees = light_ ? luma_ < kDarkThreshold : luma_ > kLightThreshold;
+    const bool disagrees = this->disagrees();
     if (!std::exchange(resolved_, true)) {
         if (!disagrees)
             return Change::resolved;
@@ -638,7 +664,7 @@ AdaptiveTone::Change AdaptiveTone::settle(double now) noexcept {
 AdaptiveTone::Change AdaptiveTone::follow(bool systemLight, double now) noexcept {
     if (!active_ || std::exchange(system_, systemLight) == systemLight)
         return Change::none;
-    if (light_ == systemLight || (resolved_ && (luma_ < kDarkThreshold || luma_ > kLightThreshold)))
+    if (light_ == systemLight || (resolved_ && (luma_ < band_.dark || luma_ > band_.light)))
         return Change::none;
     turn(systemLight, now);
     return resolved_ ? Change::flipped : Change::none; // else the first sample tells

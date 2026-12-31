@@ -484,9 +484,9 @@ int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 3 || !(display = wl_display_connect(NULL))) return 1;
     struct wl_registry* registry = wl_display_get_registry(display);
-    const int window = !strcmp(argv[1], "window");
+    const int window = !strcmp(argv[1], "window"), paper = !strcmp(argv[1], "paper"); // a wallpaper
     late = !!getenv("GLASS_LATE");
-    if (window) { pattern = argv[2]; app = !strcmp(pattern, "app"); } else dark = !strcmp(argv[2], "dark");
+    if (window || paper) { pattern = argv[2]; app = window && !strcmp(pattern, "app"); } else dark = !strcmp(argv[2], "dark");
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
     surface = wl_compositor_create_surface(compositor);
@@ -504,11 +504,11 @@ int main(int argc, char** argv) {
         xdg_toplevel_set_app_id(t, argc > 3 ? argv[3] : "backdrop");
         bind_glass(); // only an application with glass of its own
     } else {
-        struct zwlr_layer_surface_v1* l = layer = zwlr_layer_shell_v1_get_layer_surface(layers, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "lumen-e2e");
+        struct zwlr_layer_surface_v1* l = layer = zwlr_layer_shell_v1_get_layer_surface(layers, surface, NULL, paper ? ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND : ZWLR_LAYER_SHELL_V1_LAYER_TOP, paper ? "paper" : "lumen-e2e");
         zwlr_layer_surface_v1_set_anchor(l, 15);
         zwlr_layer_surface_v1_set_exclusive_zone(l, -1);
         zwlr_layer_surface_v1_add_listener(l, &layer_listener, NULL);
-        bind_glass();
+        if (!paper) bind_glass();
     }
     wl_surface_commit(root ? root : surface);
 

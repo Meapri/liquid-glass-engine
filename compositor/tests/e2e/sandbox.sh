@@ -8,6 +8,7 @@ out=$(realpath -m "$1"); mkdir -p "$out"
 inner='
 mkdir -p "$XDG_RUNTIME_DIR" ~/.local/state ~/.config/hypr/config ~/.local/lib
 cp /tmp/e2e/hyprland.lua ~/.config/hypr/; cp /tmp/lumenglass.lua ~/.config/hypr/config/; cp /tmp/lumen-glass.so ~/.local/lib/
+sed -i "s/adaptive = false/adaptive = true/" ~/.config/hypr/config/lumenglass.lua # whatever this desktop has: the scenes test it
 echo light > ~/.local/state/system-theme
 LD_PRELOAD="/tmp/headless_gpu.so$HW_CURSOR" Hyprland > /tmp/out/hyprland.log 2>&1 & export HPID=$!
 for _ in $(seq 100); do sock=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name "wayland-*" -type s | head -1); [ -n "$sock" ] && break; sleep 0.1; done

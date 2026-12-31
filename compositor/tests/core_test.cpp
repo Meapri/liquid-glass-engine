@@ -167,7 +167,11 @@ void uiuiParity() {
         same(b.outerAndBlur, g.p[1]);
         same(b.blurDistances, g.p[2]);
         same(b.blurWidths, g.p[3]);
-        same(b.blurFill, g.p[4]);
+        if (still) { // the fixtures have it at a tint of 0.5, where nothing is filled. Ours is at 1: Regular's blur, all of it
+            const float full[4]{8 * g.scale, 0, 0, 1};
+            same(b.blurFill, full);
+        } else
+            same(b.blurFill, g.p[4]);
         for (u32 i = 0; i < 3; ++i) {
             same(b.faceMatrix + i, g.p[5 + i]);
             same(b.bleedMatrix + i, g.p[9 + i]);
@@ -583,7 +587,7 @@ void blocks() {
     const auto night = finishBlock(l, palette, f.paint, f.tile, {});
     CHECK(day.v[day.faceAndClamp][1] == 0.94F && night.v[day.faceAndClamp][1] == 0.35F); // by ink, not by palette mode
     CHECK(day.v[day.frame][2] == 1 && plateBlock(day).v[day.frame][2] == -1);
-    CHECK(tintAmount(Profile::clearLiquid) == 0.5 && tintAmount(Profile::balancedOptical) == 0.5 && tintAmount(Profile::focusedSheet) == 0.72);
+    CHECK(tintAmount(Profile::clearLiquid) == 1 && tintAmount(Profile::balancedOptical) == 0.5 && tintAmount(Profile::focusedSheet) == 0.72);
     // Colorless: every matrix row keeps gray gray, and no palette color arrives.
     for (const auto& b : {day, night})
         for (const u32 m : {b.faceMatrix, b.bleedMatrix})
@@ -622,16 +626,57 @@ void adaptiveTone() {
         CHECK(t.light() == light && t.resolved() && change == (light == system ? C::resolved : C::flipped) && !t.deadline());
         CHECK(t.lumaFixed() == static_cast<u32>(std::lround(luma * 1000)));
     }
-    { // the dead band never moves it, from either side, and it takes the far threshold to come back
+    { // the dead band never moves what is as the theme has it, and what is not comes back halfway
         for (const bool light : {true, false}) {
             auto t = open(light, light ? 0.9F : 0.1F).first;
             std::mt19937 rng(3);
             for (int i = 0; i < 5000; ++i)
-                CHECK(t.sample(std::uniform_real_distribution<float>(kDarkThreshold, kLightThreshold)(rng), i * 7.0) == C::none && t.light() == light && !t.deadline());
+                CHECK(t.sample(std::uniform_real_distribution<float>(regularBand.dark, regularBand.light)(rng), i * 7.0) == C::none && t.light() == light && !t.deadline());
         }
         auto t = open(true, 0.9F).first;
         CHECK(t.sample(0.3F, 10) == C::none && t.light() && t.sample(0.3F, 20) == C::flipped && !t.light());
-        CHECK(t.sample(0.5F, 500) == C::none && t.sample(0.61F, 510) == C::none && !t.light());
+        CHECK(t.sample(0.49F, 500) == C::none && t.sample(0.5F, 510) == C::none && !t.light() && !t.deadline());
+        CHECK(t.sample(0.51F, 520) == C::none && t.sample(0.51F, 530) == C::flipped && t.light());
+        CHECK(t.sample(0.39F, 800) == C::none && t.sample(0.39F, 810) == C::none && t.light()); // and stays then
+        auto night = open(false, 0.1F).first;
+        CHECK(night.sample(0.7F, 10) == C::none && night.sample(0.7F, 20) == C::flipped && night.sample(0.51F, 300) == C::none && !night.deadline());
+        CHECK(night.sample(0.49F, 310) == C::none && night.settle(410) == C::flipped && !night.light());
+    }
+    // A bar that is there before its wallpaper has the ink that it has after it, whatever it saw first
+    for (const bool system : {true, false})
+        for (const float wallpaper : {0.2F, 0.37F, 0.51F, 0.6F, 0.63F, 0.9F})
+            for (const float before : {0.0F, 0.3F, 0.7F, 1.0F}) {
+                auto t = open(system, before).first;
+                t.sample(wallpaper, 50);
+                t.settle(150);
+                if (system ? wallpaper > regularBand.back || wallpaper < regularBand.dark : wallpaper > regularBand.light || wallpaper < regularBand.back)
+                    CHECK(t.light() == AdaptiveTone::first(wallpaper, system).light);
+            }
+    { // clear glass alone on its surface has a band of its own, before and after it is there
+        using P = Profile;
+        CHECK(&toneBand(std::array{P::clearLiquid, P::clearLiquid}) == &clearBand && &toneBand(std::array{P::clearLiquid, P::balancedOptical}) == &regularBand && &toneBand({}) == &regularBand);
+        for (const auto& [system, luma, light] : {std::tuple{true, 0.34F, true}, {true, 0.32F, false}, {false, 0.44F, false}, {false, 0.46F, true}}) {
+            CHECK(AdaptiveTone::first(luma, system, clearBand).light == light);
+            AdaptiveTone t;
+            t.activate(system, {}, clearBand);
+            t.sample(luma, 0);
+            CHECK(t.light() == light);
+        }
+        AdaptiveTone t;
+        t.activate(true, {}, clearBand);
+        CHECK(t.sample(0.2F, 0) == C::flipped && t.sample(0.38F, 300) == C::none && !t.deadline());
+        CHECK(t.sample(0.4F, 310) == C::none && t.settle(410) == C::flipped && t.light());
+        t.judgeBy(regularBand);
+        CHECK(t.sample(0.37F, 800) == C::none && t.settle(900) == C::flipped && !t.light());
+        // What the ends of the band leave the ink: the face is the backdrop, a little lifted
+        const auto linear = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+        const auto face = [&](double v) {
+            const auto b = finishBlock(makeLens(card(1, 0, 0, 300, 300, 20), P::clearLiquid, 0, {}, 1), defaultPalette(), {}, {}, {});
+            return linear(v * (double{b.v[b.faceMatrix][0]} + b.v[b.faceMatrix][1] + b.v[b.faceMatrix][2]) + b.v[b.faceMatrix][3]);
+        };
+        const double white = (linear(0.98) + 0.05) / (face(clearBand.light) + 0.05), black = (face(clearBand.dark) + 0.05) / (linear(0.08) + 0.05);
+        std::printf("  clear glass at the ends of its band: light ink %.1f, dark ink %.1f\n", white, black);
+        CHECK(white >= 3 && black >= 3);
     }
     { // visible: one odd sample is not enough, two in a row are, and so is one that stays
         auto t = open(false, 0.2F).first;
@@ -852,6 +897,24 @@ void guests() {
     CHECK(cutTo(plain, {}, {{0, 0, 40, 20}, 99, 0, 3}).v[FinishBlock::windowCut] == (Row{10, 1, 1, 1}));                          // never more than there is
 }
 
+// The lighter a wallpaper the deeper its shade, and never much. A dark one has none.
+void wallpaperShades() {
+    const auto of = [](float v) { return wallpaperShade(wallpaperBrightness(std::array<float, 16>{v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v})); };
+    CHECK(wallpaperBrightness({}) == 0 && wallpaperShade(0) == 0 && of(0.3F) == 0 && of(shadeBright) == 0);
+    float last = 0;
+    for (float v = shadeBright; v <= 1; v += 0.01F) {
+        const float next = of(v);
+        CHECK(next >= last && next - last < 0.02F && next <= shadeMost);
+        CHECK(next == shadeMost || std::abs(v * (1 - next) - shadeBright) < 1e-5F); // its bright parts come down to one value
+        last = next;
+    }
+    CHECK(last > 0.3F && wallpaperShade(std::numeric_limits<float>::quiet_NaN()) == 0 && of(7) <= shadeMost);
+    const std::array lamp{0.2F, 1.0F, 0.2F, 0.2F}, sky{0.2F, 0.9F, 0.8F, 0.1F}, falling{0.9F, 0.8F, 0.7F, 0.1F};
+    const std::array one{0.9F};
+    CHECK(wallpaperBrightness(lamp) == 0.2F && wallpaperBrightness(sky) == 0.8F && wallpaperBrightness(falling) == 0.8F);
+    CHECK(wallpaperBrightness(std::span(one)) == 0.9F);
+}
+
 } // namespace
 
 int main() {
@@ -874,5 +937,6 @@ int main() {
     toneFades();
     windowAccents();
     guests();
+    wallpaperShades();
     return report("core");
 }

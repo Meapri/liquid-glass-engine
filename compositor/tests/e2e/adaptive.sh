@@ -16,7 +16,7 @@ delta say back "pattern black" .8
 expect "one change is enough once it stays, and flips once" "D[adaptive_flips] == 1 && $(is dark) && $(tone 3) < 100 && $(tones glass | wc -l) == 2"
 expect "the fade itself builds no pyramid" "D[d2] == 3 && D[frames] >= 8 && D[frames] <= 24"
 rest "dark"
-echo "gray: between the thresholds it stays, whatever it was"
+echo "gray: between the thresholds it stays as the theme has it"
 delta say back "pattern gray" .6; expect "no flip" "D[adaptive_flips] == 0 && D[luma_reads] >= 1 && $(tones glass | wc -l) == 2"
 rest "gray"
 echo "a stripe of white passes: black, white, black within 100 ms"

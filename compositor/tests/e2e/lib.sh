@@ -1,5 +1,6 @@
 # Sourced by the scenes. Two clients behind FIFOs, stats as JSON-ish lines.
 O=/tmp/out; pass=0; fail=0
+plugin=$HOME$(sed -n 's/^local PLUGIN .*"\(.*\)"/\1/p' ~/.config/hypr/config/lumenglass.lua) # Hyprland knows it by the very path in the config
 start() { # name args...
     local n=$1; shift; mkfifo /tmp/$n.in; /tmp/client "$@" < /tmp/$n.in > $O/$n.log 2>&1 & eval "pid_$n=$!"; eval "exec {fd_$n}>/tmp/$n.in"; sleep .7
 }
