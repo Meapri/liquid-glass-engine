@@ -1228,6 +1228,43 @@ void scaleAnimation(GlesPipeline& gl) {
 
 } // namespace
 
+// Out of focus by what is asked for, evenly from nothing on, and nothing else changes.
+void defocus(GlesPipeline& gl) {
+    CHECK(gl.prepare(0));
+    const auto blurred = [&](const std::function<Pixel(int, int)>& picture, float sigma) {
+        Canvas canvas(picture);
+        StateGuard guard;
+        CHECK(gl.defocus({canvas.fbo, canvas.texture, W, H, everything, everything}, sigma) == Result::ok);
+        return canvas.read();
+    };
+    const auto edge = [](int x, int) { return x < W / 2 ? Pixel{20, 20, 20, 255} : Pixel{220, 220, 220, 255}; };
+    CHECK(blurred(edge, 0) == Canvas(edge).read());
+    double last = 0;
+    for (const float sigma : {0.5F, 1.0F, 1.95F, 3.0F, 4.0F, 6.0F, 8.0F, 11.0F, 15.0F}) {
+        const auto out = blurred(edge, sigma);
+        // The edge's slope is the kernel. Of many rows, or the noise against banding would count far out.
+        double sum = 0, mean = 0, square = 0, steepest = 0;
+        const int reach = static_cast<int>(4 * sigma) + 5;
+        for (int x = W / 2 - reach; x < W / 2 + reach; ++x) {
+            double d = 0;
+            for (int y = 50; y < 350; ++y)
+                d += (at(out, x + 1, y)[1] - at(out, x, y)[1]) / 300.0;
+            sum += d;
+            mean += d * (x + 1);
+            square += d * (x + 1) * (x + 1);
+            steepest = std::max(steepest, d);
+        }
+        mean /= sum;
+        const double measured = std::sqrt(std::max(0.0, square / sum - mean * mean));
+        std::printf("  out of focus by %.2f: measured %.2f, steepest %.1f\n", double(sigma), measured, steepest);
+        CHECK(measured > last && std::abs(measured - sigma) < 0.12 * sigma + 0.35 && std::abs(mean - W / 2) < 0.5);
+        last = measured;
+    }
+    const auto plain = blurred([](int, int) { return Pixel{31, 32, 34, 255}; }, 15);
+    for (const auto& p : plain)
+        CHECK(std::abs(p[0] - 31) <= 1 && std::abs(p[1] - 32) <= 1 && std::abs(p[2] - 34) <= 1 && p[3] == 255);
+}
+
 int main() {
     const auto getDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
     const EGLDisplay display = getDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
@@ -1259,6 +1296,7 @@ int main() {
         perCardOpacityFade(gl);
         lightToDark(gl);
         backdropLuma(gl);
+        defocus(gl);
         stateGuard(gl);
         CHECK(gl.counters.errors == 0);
     }

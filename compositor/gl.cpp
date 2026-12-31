@@ -159,7 +159,7 @@ GlesPipeline::~GlesPipeline() {
     for (auto& p : finish_)
         if (p.id)
             glDeleteProgram(p.id);
-    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id, luma_.id})
+    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id, luma_.id, defocus_.id})
         if (id)
             glDeleteProgram(id);
     for (const u32 id : {linear_, trilinear_})
@@ -287,6 +287,8 @@ bool GlesPipeline::prepare(u32 variant) noexcept {
     if (finish_[variant].id)
         return true;
     drainErrors();
+    if (!defocus_.id)
+        (void)build(defocus_, shaders::defocus, ""); // the glass does without
     const std::string defines = "#define LG_POWER " + std::to_string(variant == 2 ? 0 : 2 * (variant + 1)) + "\n";
     return build(finish_[variant], shaders::finish, defines) && check() == Result::ok;
 }
@@ -413,6 +415,49 @@ Result GlesPipeline::downQuarter(const Level& half, const Level& quarter) noexce
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mips - 1));
     }
     return passed();
+}
+
+Result GlesPipeline::defocus(const Target& target, float sigma) noexcept {
+    constexpr float halfLevel = 1.95F * 1.95F; // variance
+    constexpr i32 step = 64;                   // so that every level is half of the one above
+    if (!(sigma > 0.0F))
+        return Result::ok;
+    if (!defocus_.id || !target.fbo || !target.texture || target.width <= 0 || target.height <= 0)
+        return Result::unavailable;
+    SampleKey key;
+    key.read = {0, 0, target.width, target.height};
+    key.tile = {0, 0, (target.width + step - 1) / step * step, (target.height + step - 1) / step * step};
+    Pyramid levels;
+    if (const auto r = reserve(key, levels); r != Result::ok)
+        return r;
+    auto result = downHalf(target, key, levels.half);
+    if (result == Result::ok)
+        result = downQuarter(levels.half, levels.quarter);
+    if (result == Result::ok) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+        glViewport(0, 0, target.width, target.height);
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        for (u32 i = 0; i < 2; ++i) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glBindTexture(GL_TEXTURE_2D, i ? levels.quarter.texture : levels.half.texture);
+            glBindSampler(i, i ? trilinear_ : linear_);
+        }
+        glBindVertexArray(vao_);
+        glUseProgram(defocus_.id);
+        glUniform2f(defocus_.extent, static_cast<float>(target.width), static_cast<float>(target.height));
+        glUniform4f(defocus_.window, static_cast<float>(key.tile.x1), static_cast<float>(key.tile.y1),
+                    static_cast<float>(Pool::quarterMips(static_cast<u64>(key.tile.x1), static_cast<u64>(key.tile.y1)) - 1), 0);
+        glUniform1f(defocus_.lod, sigma * sigma / halfLevel);
+        for (const auto& r : target.repaint) {
+            glUniform4f(defocus_.rect, static_cast<float>(r.x0), static_cast<float>(r.y0), static_cast<float>(r.x1), static_cast<float>(r.y1));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        result = passed();
+    }
+    release(levels);
+    return result;
 }
 
 // ---- backdrop luminance --------------------------------------------------

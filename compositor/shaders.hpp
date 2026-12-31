@@ -72,6 +72,38 @@ void main() {
 }
 )";
 
+// The whole screen out of focus, from the levels D1 and D2 made of it. A level spreads 1.95 pixels times two for each one
+// further down; between two of them the variances mix, and below the first one it lies over the sharp picture. The levels
+// are coarse, so they are read with a cubic B-spline, in four taps.
+inline constexpr char defocus[] = R"(
+precision highp float;
+uniform sampler2D halfLevel;
+uniform sampler2D quarterLevel;
+uniform highp vec2 extent; // the target, read by the vertex stage
+uniform vec4 window;       // pixels under the levels, and the last mip of the quarter level
+uniform float lod;         // the variance, in that of the half level
+layout(location = 0) out vec4 fragColor;
+vec3 cubic(sampler2D level, float mip, vec2 uv) {
+    vec2 size = vec2(textureSize(level, int(mip))), p = uv * size - 0.5, f = fract(p), g = 1.0 - f;
+    p -= f;
+    vec2 w0 = g * g * g / 6.0, w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f), w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3;
+    vec2 a = w0 + w1, b = w2 + w3, lo = (p - 0.5 + w1 / a) / size, hi = (p + 1.5 + w3 / b) / size;
+    return a.y * (a.x * textureLod(level, lo, mip).rgb + b.x * textureLod(level, vec2(hi.x, lo.y), mip).rgb)
+         + b.y * (a.x * textureLod(level, vec2(lo.x, hi.y), mip).rgb + b.x * textureLod(level, hi, mip).rgb);
+}
+void main() {
+    vec2 uv = gl_FragCoord.xy / window.xy;
+    float level = min(floor(0.5 * log2(max(lod, 1.0))), window.z);                // 0: half, 1: quarter, then its mips
+    float next = clamp((lod / exp2(2.0 * level) - 1.0) / 3.0, 0.0, 1.0);
+    vec3 fine = level < 0.5 ? cubic(halfLevel, 0.0, uv) : cubic(quarterLevel, level - 1.0, uv);
+    vec3 color = next > 0.0 ? mix(fine, cubic(quarterLevel, min(level, window.z), uv), next) : fine;
+    // The target may have eight bits, and a dark wallpaper would band
+    color += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    float over = min(lod, 1.0);
+    fragColor = vec4(clamp(color, 0.0, 1.0) * over, over);
+}
+)";
+
 // LG_POWER 2, 4 or 0 (any): the corner norm of the card.
 inline constexpr char finish[] = R"(
 precision highp float;

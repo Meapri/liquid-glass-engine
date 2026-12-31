@@ -79,6 +79,8 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     void release(Pyramid&) noexcept override;
     Result finish(const Target&, const Island&, const Pyramid&) noexcept override; // no lease: plate
     Result finishWithBlock(const Target&, const Island&, const Pyramid&, FinishBlock) noexcept;
+    // Everything in the target out of focus by so many pixels (sigma). All of it has to be drawn in this frame.
+    Result defocus(const Target&, float sigma) noexcept;
     void loseContext() noexcept override;
 
     // After fill(): averages the levels under `paint` into 4 x 4 texels of a shared atlas. submitLuma()
@@ -121,7 +123,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     Deleted deleted_{};
     std::string error_;
     std::array<Program, variantCount> finish_{};
-    Program interior_{}, interiorQuarter_{}, interiorPlain_{}, capture_{}, binomial_{}, luma_{};
+    Program interior_{}, interiorQuarter_{}, interiorPlain_{}, capture_{}, binomial_{}, luma_{}, defocus_{};
     u32 vao_{}, linear_{}, trilinear_{};
     u32 atlas_{}, atlasFbo_{};
     std::vector<LumaRead::Cell> cells_; // drawn into the atlas since the last submitLuma()

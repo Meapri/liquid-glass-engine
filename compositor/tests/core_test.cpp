@@ -537,7 +537,7 @@ void windowReveal() {
     }
     CHECK(pose(wait + 0.02, 1).alpha > pose(wait + 0.02, 0).alpha); // what lies further out is seen first
     // The windows go first and the bar follows, on the same curve: the eye takes it for one movement.
-    CHECK(lead >= 0.06 && lead <= 0.12 && wait > 0 && std::abs(wait + lead - bar) < 1e-12);
+    CHECK(lead >= 0.05 && lead <= 0.12 && wait > 0 && std::abs(wait + lead - bar) < 1e-12);
     CHECK(pose(bar, 1).alpha > 0.5 && pose(bar, 1).alpha < 1); // the bar begins while they still come: no pause between
     // A window further back is never ahead of the one in front, hardly behind it, and in its place at the end.
     for (double t = 0; t <= total; t += 0.001)
@@ -558,13 +558,17 @@ void windowLeave() {
     using leaving::gone;
     CHECK(leaving::pose(0).scale == 1 && leaving::pose(0).alpha == 1 && leaving::pose(0).blur == 1); // begins as it was
     CHECK(leaving::pose(gone).alpha == 0 && leaving::pose(gone + 9).alpha == 0 && leaving::pose(gone).blur == 0); // and leaves nothing
-    CHECK(gone < 0.2 && gone < total / 2); // nobody waits for a lock, and out is quicker than in
-    CHECK(leaving::smallest > 0.88 && leaving::smallest < 1); // sinks, and does not shrink
+    CHECK(gone < 0.28 && gone < total * 0.6); // nobody waits for a lock, and out is quicker than in
+    CHECK(leaving::smallest > 0.7 && leaving::smallest < 0.9); // seen to sink, and not thrown away
     auto before = leaving::pose(0);
     for (double t = 0; t <= 1; t += 0.001) {
         const auto now = leaving::pose(t);
         CHECK(now.scale <= before.scale && now.alpha <= before.alpha && now.blur <= before.blur && now.scale >= leaving::smallest && now.alpha >= 0);
         CHECK(now.alpha == 1 || now.scale < 1); // nothing fades before it moves
+        CHECK(now.defocus >= before.defocus && now.defocus <= leaving::farthest && (now.alpha < 1 || now.defocus < 1e-9)); // only while all is redrawn
+        CHECK(t + 0.02 > gone || now.scale - leaving::pose(t + 0.02).scale > 0.002); // and stands still only once it is gone
+        CHECK(leaving::scale(t, 1) >= now.scale && leaving::scale(t, 2) >= leaving::scale(t, 1) && leaving::scale(t, 9) == leaving::scale(t, 2)); // in front goes first
+        CHECK(now.alpha == 1 || leaving::scale(t, 9) < 1); // and the last of them has set out as well
         before = now;
     }
     CHECK(leaving::pose(gone / 2).scale < 1 - (1 - leaving::smallest) / 2); // most of the way while it is well seen

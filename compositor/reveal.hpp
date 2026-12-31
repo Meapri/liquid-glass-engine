@@ -16,8 +16,8 @@
 namespace lumen::glass::reveal {
 
 inline constexpr double smallest = 0.80; // the size everything grows from
-inline constexpr double bar = 0.08;      // seconds after the curtain began to clear: kUnlockWait
-inline constexpr double lead = 0.07;     // how far the windows are ahead of it
+inline constexpr double bar = 0.065;     // seconds after the curtain began to clear: kUnlockWait
+inline constexpr double lead = 0.055;    // how far the windows are ahead of it
 inline constexpr double wait = bar - lead;
 inline constexpr double trail = 0.02;    // how much later each window grows than the one in front of it
 inline constexpr double longest = 0.04;  // and the last of many
@@ -38,6 +38,7 @@ struct Pose {
     double scale{1.0};
     double alpha{1.0};
     double blur{1.0};
+    double defocus{0.0}; // of everything, in points (sigma)
 };
 
 // What is left of the way: 1 at first, soon at speed, slower ever after, 0 at
@@ -65,24 +66,34 @@ struct Pose {
             std::clamp((seconds - blurred) / blurring, 0.0, 1.0)};
 }
 
-// Into the lock. Not the same way back: what opens unfolds, what is put away goes
-// at once. The windows sink back a little, together, as the one picture they are,
-// while the bar leaves over its edge of the screen (taskbar_panel.cpp). Time counts
-// from the moment os-lock hangs its curtain, which closes over all of this. The
-// lock's own picture comes after `gone`, so nothing of the desktop may be left then.
+// Into the lock. The wallpaper stays. The windows sink back towards the middle of the
+// screen, the one in front ahead of the others, the bar with them (taskbar_panel.cpp:
+// kLockSink), and the lock screen settles in front of them (os-lock): one movement
+// into the depth, in which the one fades into the other. They fade as one, and all the
+// time they still get smaller: what stood still before it is gone would seem wiped
+// out. With the fade the desktop goes out of focus, the bar as well, as whatever is
+// that far behind the lock screen. Time counts from the moment os-lock hangs its cover.
+// The lock's own surface comes after `gone`, so nothing of the desktop may be left then.
 namespace leaving {
-inline constexpr double smallest = 0.92; // near enough to have been put away, not thrown
-inline constexpr double pace = 1.5;      // of the curve everything opens on
-inline constexpr double linger = 0.03;   // the windows are seen to move before they fade
-inline constexpr double fade = 0.15;
-inline constexpr double unblurring = 0.06;
+inline constexpr double smallest = 0.74; // further back, not thrown away
+inline constexpr double pace = 1.0;      // of the curve everything opens on
+inline constexpr double linger = 0.04;   // the windows are seen to move before they fade
+inline constexpr double fade = 0.22;
+inline constexpr double farthest = 10.0; // points out of focus, if it ever got to the end of the way
+inline constexpr double unblurring = 0.03;
 inline constexpr double gone = linger + fade;
 static_assert(unblurring < gone);
 
+[[nodiscard]] inline double scale(double seconds, std::size_t before) {
+    return smallest + (1.0 - smallest) * remaining(seconds * pace - std::min(trail * static_cast<double>(before), longest));
+}
+
 [[nodiscard]] inline Pose pose(double seconds) {
-    const double left = std::clamp((seconds - linger) / fade, 0.0, 1.0);
-    return {smallest + (1.0 - smallest) * remaining(seconds * pace), 1.0 - left * left * (3.0 - 2.0 * left),
-            1.0 - std::clamp(seconds / unblurring, 0.0, 1.0)};
+    // Sets in softly, half of it is gone after 0.06 s, and the rest takes its time
+    const double rest = 1.0 - std::clamp((seconds - linger) / fade, 0.0, 1.0), left = 1.0 - rest * rest;
+    return {scale(seconds, 0), 1.0 - left * left * (3.0 - 2.0 * left),
+            1.0 - std::clamp(seconds / unblurring, 0.0, 1.0),
+            farthest * (1.0 - remaining((seconds - linger) * pace))};
 }
 } // namespace leaving
 

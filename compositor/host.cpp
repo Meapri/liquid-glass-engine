@@ -238,6 +238,7 @@ struct Reveal {
     double out{}; // how far the outermost of them reaches
     reveal::Pose pose{reveal::pose(0.0, 0.0)};
     bool stacking{}; // Hyprland is queueing this monitor's windows
+    bool focused{};  // or not any more, in this frame
     std::shared_ptr<Backdrop> backdrop;
     // The first frame is still behind the curtain. All of it is drawn, so that its buffers are there when it counts.
     [[nodiscard]] bool drawn() const { return pose.alpha > 0.0 || !rehearsed; }
@@ -368,6 +369,7 @@ class Host {
     void settleAll();
     void stack(const Event::SRenderStageEvent&);
     bool seen(IPassElement&) const;
+    float defocus(IPassElement&) const;
 
     // control
     Result configure(const OptionsV1&);
@@ -463,6 +465,33 @@ class Fade final : public IPassElement {
     }
 };
 
+// Right below os-lock's cover: the desktop, all of it, out of focus on its way back.
+class Defocus final : public IPassElement {
+  public:
+    explicit Defocus(float sigma) : sigma_(sigma) {}
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+        auto* const fb = ctx.m_data.currentFB ? dynamic_cast<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get()) : nullptr;
+        const auto texture = fb ? fb->getTexture() : nullptr;
+        if (!host || !texture || ctx.m_data.damage.empty())
+            return {};
+        std::vector<Rect> rects;
+        fillRects(ctx.m_data.damage, rects);
+        StateGuard guard;
+        if (host->gl.defocus({fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y), rects, rects}, sigma_) != Result::ok)
+            ++host->counts.fillFailures;
+        return {};
+    }
+    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
+    const char* passName() override { return "LumenGlassDefocus"; }
+    ePassElementType type() override { return EK_CUSTOM; }
+    bool undiscardable(Render::CRenderContext&) override { return true; }
+    bool disableSimplification(Render::CRenderContext&) override { return true; }
+
+  private:
+    float sigma_;
+};
+
 bool lockSettled();
 
 // ---- hooks ---------------------------------------------------------------
@@ -501,9 +530,14 @@ void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
         if (!host->harmless(*element))
             return;
     }
-    if (host && !host->reveals.empty() && element && pass == &g_pHyprRenderer->context().m_pass)
+    if (host && !host->reveals.empty() && element && pass == &g_pHyprRenderer->context().m_pass) {
         if (!host->seen(*element))
             return;
+        if (const float sigma = host->defocus(*element); sigma > 0.0F) {
+            UP<IPassElement> lens = makeUnique<Defocus>(sigma);
+            original(pass, std::move(lens));
+        }
+    }
     if (!host || !host->journaling() || !element) {
         original(pass, std::move(element));
         return;
@@ -1691,7 +1725,7 @@ void Host::advance(Reveal& r, const PHLMONITOR& m) {
             continue;
         g_pHyprRenderer->damageWindow(w);
         picture->towards = m->m_position + m->m_size / 2.0 - w->getFullWindowBoundingBox().middle();
-        picture->scale = r.leaving ? r.pose.scale : reveal::scale(seconds, picture->before);
+        picture->scale = r.leaving ? reveal::leaving::scale(seconds, picture->before) : reveal::scale(seconds, picture->before);
         g_pHyprRenderer->damageWindow(w);
     }
 }
@@ -1726,6 +1760,7 @@ void Host::stack(const Event::SRenderStageEvent& event) {
     };
     if (event.stage == RENDER_PRE_WINDOWS && !reveal->stacking) {
         reveal->stacking = true;
+        reveal->focused = true;
         if (reveal->pose.alpha < 1.0 && reveal->drawn()) {
             reveal->backdrop = std::make_shared<Reveal::Backdrop>(nullptr, 1.0 - reveal->pose.alpha);
             add(false);
@@ -1761,6 +1796,19 @@ bool Host::seen(IPassElement& element) const {
         popup.pos = middle + picture->towards * (1.0 - picture->scale) + (popup.pos - middle) * picture->scale;
     }
     return true;
+}
+
+// How far what is below this element is out of focus, in pixels: once a frame, below os-lock's cover. While the windows fade
+// all of the monitor is damaged, so all of it is there to be blurred.
+float Host::defocus(IPassElement& element) const {
+    if (element.type() != EK_SURFACE || std::strcmp(element.passName(), "CSurfacePassElement"))
+        return 0.0F;
+    const auto m = g_pHyprRenderer->context().m_data.pMonitor.lock();
+    auto* const reveal = revealOn(m);
+    const auto& layer = static_cast<CSurfacePassElement&>(element).m_data.pLS;
+    if (!reveal || !reveal->leaving || !layer || layer->m_namespace != curtainName || !std::exchange(reveal->focused, false))
+        return 0.0F;
+    return reveal->pose.alpha < 1.0 && reveal->pose.alpha > 0.0 ? static_cast<float>(reveal->pose.defocus * m->m_scale) : 0.0F;
 }
 
 // ---- control -------------------------------------------------------------
