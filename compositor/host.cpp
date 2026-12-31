@@ -204,6 +204,7 @@ class Growing final : public Render::IWindowTransformer {
   public:
     double scale{reveal::smallest};
     Vector2D towards; // from its center to the middle of the screen
+    std::size_t before{}; // windows in front of it
     bool done{};
 
     // Boxes come relative to a monitor or to the layout, so only their own center counts.
@@ -1572,6 +1573,11 @@ void Host::unlocked() {
         reveal->windows.emplace_back(w);
         w->effects().transformers()->emplace<Growing>();
     }
+    for (const auto& reveal : reveals) // the list goes from the back to the front
+        for (std::size_t i = 0; i < reveal->windows.size(); ++i)
+            if (const auto w = reveal->windows[i].lock())
+                if (auto* const picture = growing(w))
+                    picture->before = reveal->windows.size() - 1 - i;
 }
 
 Reveal* Host::revealOn(const PHLMONITOR& m) const {
@@ -1600,7 +1606,7 @@ void Host::advance(Reveal& r, const PHLMONITOR& m) {
             continue;
         g_pHyprRenderer->damageWindow(w);
         picture->towards = m->m_position + m->m_size / 2.0 - w->getFullWindowBoundingBox().middle();
-        picture->scale = r.pose.scale;
+        picture->scale = reveal::scale(seconds, picture->before);
         g_pHyprRenderer->damageWindow(w);
     }
 }
