@@ -205,7 +205,7 @@ class Growing final : public Render::IWindowTransformer {
   public:
     double scale{reveal::smallest};
     Vector2D towards; // from its center to the middle of the screen
-    std::size_t before{}; // windows that move before it: those in front, or on the way into the lock those behind
+    std::size_t before{}; // windows in front of it
     bool done{};
 
     // Boxes come relative to a monitor or to the layout, so only their own center counts.
@@ -267,6 +267,8 @@ class Host {
     std::optional<Vector2D> cursor;  // global, since it first moved over glass
     std::vector<std::unique_ptr<Reveal>> reveals; // empty but for the moment around a lock
     bool locking{}; // somebody locks an open session, and the lock does not cover it yet
+    bool relocking{}; // the session was locked before, and the new lock does not cover it yet
+    bool bare{};      // the frame of a relock has nothing below it yet
     Counts counts;
     bool enabled{}, strict{}, attribution{true}, adaptive{true};
     SP<CEventLoopTimer> timer; // made with the first readback
@@ -359,6 +361,7 @@ class Host {
     void unlocked();
     void leave(const PHLMONITOR&);
     void gather(const PHLMONITOR&, bool leaving);
+    bool harmless(IPassElement&) const;
     Reveal* revealOn(const PHLMONITOR&) const;
     void advance(Reveal&, const PHLMONITOR&);
     void settle(Reveal&);
@@ -460,6 +463,8 @@ class Fade final : public IPassElement {
     }
 };
 
+bool lockSettled();
+
 // ---- hooks ---------------------------------------------------------------
 
 namespace hooks {
@@ -485,6 +490,17 @@ u64 selfTest = 0;
 void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
     const auto original = add.original<AddFn>();
     ++selfTest;
+    if (host && host->relocking && element && pass == &g_pHyprRenderer->context().m_pass) {
+        if (std::exchange(host->bare, false)) {
+            CRectPassElement::SRectData black;
+            black.box = {{}, g_pHyprRenderer->context().m_data.pMonitor->m_transformedSize};
+            black.color = CHyprColor(0, 0, 0, 1);
+            UP<IPassElement> ground = makeUnique<CRectPassElement>(black);
+            original(pass, std::move(ground));
+        }
+        if (!host->harmless(*element))
+            return;
+    }
     if (host && !host->reveals.empty() && element && pass == &g_pHyprRenderer->context().m_pass)
         if (!host->seen(*element))
             return;
@@ -1199,6 +1215,7 @@ bool isFurnished(const PHLMONITOR& m) {
 void Host::stage(const Event::SRenderStageEvent& event) {
     switch (event.stage) {
         case RENDER_PRE: {
+            bare = relocking = relocking && !lockSettled();
             if (locking && event.monitor)
                 leave(event.monitor);
             if (auto* const reveal = revealOn(event.monitor))
@@ -1562,18 +1579,35 @@ PHLLS curtainOn(const PHLMONITOR& m) {
     return {};
 }
 
+// Hyprland draws no windows any more
+bool lockSettled() {
+    return g_pSessionLockManager->clientLocked() || g_pSessionLockManager->shallConsiderLockMissing();
+}
+
 // Keys and clicks are locked away from now on, but until the lock has a picture
 // Hyprland still draws the desktop, and only then says that it is locked. That is
-// the time to leave in. Not for a lock that takes over from another one: whoever
-// comes back to a locked screen shall see nothing of the session.
+// the time to leave in. Not for a lock that takes over from another one, as after
+// a lock screen that died: Hyprland draws the desktop there, too, but whoever comes
+// back to a locked screen shall see nothing of the session.
 void Host::locked() {
-    locking = !g_pSessionLockManager->isSessionLocked(); // it says so after this
+    relocking = g_pSessionLockManager->isSessionLocked(); // for this lock it says so later
+    locking = !relocking;
+}
+
+// What may be seen before a relock has its picture: the wallpaper, and the lock itself.
+bool Host::harmless(IPassElement& element) const {
+    if (element.type() == EK_CLEAR)
+        return true;
+    if (element.type() != EK_SURFACE || std::strcmp(element.passName(), "CSurfacePassElement"))
+        return false;
+    const auto& data = static_cast<CSurfacePassElement&>(element).m_data;
+    return data.pLS ? data.pLS->m_layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND : g_pSessionLockManager->isSurfaceSessionLock(data.surface);
 }
 
 // Once os-lock has hung its curtain. Without one the lock simply covers the desktop.
 void Host::leave(const PHLMONITOR& m) {
-    if (g_pSessionLockManager->clientLocked() || g_pSessionLockManager->shallConsiderLockMissing()) {
-        locking = false; // Hyprland draws no windows any more
+    if (lockSettled()) {
+        locking = false;
         settleAll();
         return;
     }
@@ -1587,7 +1621,7 @@ void Host::leave(const PHLMONITOR& m) {
 
 // The lock is about to open. Until the curtain clears the windows wait, unseen.
 void Host::unlocked() {
-    locking = false;
+    locking = relocking = false;
     settleAll();
     if (!g_pSessionLockManager->clientLocked()) // it never covered them
         return;
@@ -1623,7 +1657,7 @@ void Host::gather(const PHLMONITOR& m, bool leaving) {
     for (std::size_t i = 0; reveal && i < reveal->windows.size(); ++i)
         if (const auto w = reveal->windows[i].lock())
             if (auto* const picture = growing(w)) {
-                picture->before = leaving ? i : reveal->windows.size() - 1 - i;
+                picture->before = reveal->windows.size() - 1 - i;
                 picture->scale = reveal->pose.scale;
             }
 }
@@ -1657,7 +1691,7 @@ void Host::advance(Reveal& r, const PHLMONITOR& m) {
             continue;
         g_pHyprRenderer->damageWindow(w);
         picture->towards = m->m_position + m->m_size / 2.0 - w->getFullWindowBoundingBox().middle();
-        picture->scale = r.leaving ? reveal::leaving::scale(seconds, picture->before) : reveal::scale(seconds, picture->before);
+        picture->scale = r.leaving ? r.pose.scale : reveal::scale(seconds, picture->before);
         g_pHyprRenderer->damageWindow(w);
     }
 }

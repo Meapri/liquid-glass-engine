@@ -558,18 +558,16 @@ void windowLeave() {
     using leaving::gone;
     CHECK(leaving::pose(0).scale == 1 && leaving::pose(0).alpha == 1 && leaving::pose(0).blur == 1); // begins as it was
     CHECK(leaving::pose(gone).alpha == 0 && leaving::pose(gone + 9).alpha == 0 && leaving::pose(gone).blur == 0); // and leaves nothing
-    CHECK(leaving::wait >= 0.06 && gone < 0.3); // behind the bar, and nobody waits long for a lock
+    CHECK(gone < 0.2 && gone < total / 2); // nobody waits for a lock, and out is quicker than in
+    CHECK(leaving::smallest > 0.88 && leaving::smallest < 1); // sinks, and does not shrink
     auto before = leaving::pose(0);
     for (double t = 0; t <= 1; t += 0.001) {
         const auto now = leaving::pose(t);
-        CHECK(now.scale <= before.scale && now.alpha <= before.alpha && now.blur <= before.blur && now.scale >= smallest && now.alpha >= 0);
+        CHECK(now.scale <= before.scale && now.alpha <= before.alpha && now.blur <= before.blur && now.scale >= leaving::smallest && now.alpha >= 0);
         CHECK(now.alpha == 1 || now.scale < 1); // nothing fades before it moves
         before = now;
-        for (std::size_t n = 0; n < 5; ++n) // the one in front stays longest
-            CHECK(leaving::scale(t, n + 1) >= leaving::scale(t, n) && leaving::scale(t, n) - leaving::scale(t, 0) < 0.06);
-        CHECK(std::abs(leaving::scale(t, 0) + scale(t - leaving::wait + wait, 0) - 1 - smallest) < 1e-12); // the way out on the curve of the way in
     }
-    CHECK(leaving::pose(gone).scale < 0.86); // well on its way when it is last seen
+    CHECK(leaving::pose(gone / 2).scale < 1 - (1 - leaving::smallest) / 2); // most of the way while it is well seen
 }
 
 void blocks() {
