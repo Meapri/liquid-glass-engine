@@ -536,15 +536,16 @@ void windowReveal() {
         }
     }
     CHECK(pose(wait + 0.02, 1).alpha > pose(wait + 0.02, 0).alpha); // what lies further out is seen first
-    // The bar follows, on the same curve and never far behind: the eye takes it for one movement.
-    CHECK(lead >= 0.035 && lead <= 0.055 && wait > 0 && std::abs(wait + lead - bar) < 1e-12);
+    // The bar goes first and the windows follow, on the same curve and never far behind: the eye takes it for one movement.
+    CHECK(behind >= 0.035 && behind <= 0.055 && std::abs(wait - behind - bar) < 1e-12);
+    CHECK(pose(bar + behind / 2, 1).alpha == 0 && pose(bar + behind / 2, 1).scale == smallest); // the bar is under way, no window is
     double apart = 0;
-    for (double t = 0; t <= bar + end; t += 0.001) {
-        const double behind = remaining(t - bar) - remaining(t - wait);
-        CHECK(behind >= 0);
-        apart = std::max(apart, behind);
+    for (double t = 0; t <= total; t += 0.001) {
+        const double left = remaining(t - wait) - remaining(t - bar);
+        CHECK(left >= 0);
+        apart = std::max(apart, left);
     }
-    CHECK(apart > 0.2 && apart < 0.4 && total < bar + end); // and the windows rest first
+    CHECK(apart > 0.2 && apart < 0.45 && total < 0.57); // and the last window rests soon after it
 }
 
 void blocks() {
