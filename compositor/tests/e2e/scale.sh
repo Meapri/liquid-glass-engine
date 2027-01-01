@@ -17,5 +17,5 @@ echo "backdrop changes under the settled panel"; pop 0 14 1
 delta bash -c "for i in \$(seq 15); do echo \"damage \$((200 + i * 40)) 300 60 60 00ff\$((i + 10))\" >&${fd_back}; sleep .03; done; sleep .3"
 expect "rebuilt in place" "D[d1] >= 5 && D[allocations] == 0"
 snap; echo "    pool ${S[pool_bytes]}, peak ${S[pool_peak]} of ${S[pool_limit]}"
-expect "within budget, no failure" "${S[pool_peak]} <= ${S[pool_limit]} && ${S[pool_bytes]} <= 16777216 && ${S[plates]} + ${S[coverage_failures]} + ${S[fill_failures]} + ${S[gl_errors]} == 0"
+expect "within budget, no failure" "${S[pool_peak]} <= ${S[pool_limit]} && ${S[pool_bytes]} <= 50331648 && ${S[plates]} + ${S[coverage_failures]} + ${S[fill_failures]} + ${S[gl_errors]} == 0"
 finish

@@ -5,13 +5,13 @@
 start back window aurora; start app window app guest; tell app blank; for x in 641 640; do hyprctl dispatch "hl.dsp.cursor.move({ x = $x, y = 780 })" >/dev/null; done; settle; shot glass # the light comes from the pointer
 
 echo "A. too little memory for everybody"
-configure "enabled = true, budget_mib = 5"; start glass glass light; say glass prepare; say glass activate; expect_event glass "active 2" "the shell gets all of its glass"; settle
+configure "enabled = true, budget_mib = 20"; start glass glass light; say glass prepare; say glass activate; expect_event glass "active 2" "the shell gets all of its glass"; settle
 echo "    ${S[window_denied]} window without, ${S[pool_bytes]} of ${S[pool_limit]} bytes"
 expect "at the cost of the window, which stays readable" "${S[window_denied]} == 1 && ${S[plates]} > 0 && ${S[pool_bytes]} <= ${S[pool_limit]}"; shot denied
 delta sleep 1; expect "zero idle" "$quiet"
 say app "side 220" .3; expect_event app "rejected .* reason 4" "a window asks for more and is refused"
 say glass clear .4; settle; tell app "side 180"; expect "the shell is gone: the window has its glass again" "${S[window_denied]} == 0"
-say glass quit .3; settle; shot recovered; configure "enabled = true, budget_mib = 32"
+say glass quit .3; settle; shot recovered; configure "enabled = true, budget_mib = 96"
 check "as before" same glass recovered
 
 

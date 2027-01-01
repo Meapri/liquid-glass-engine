@@ -135,7 +135,7 @@ Use canonical disjoint pixman rectangles. `intersects(D,S)` means at least one n
 4. In the common unobstructed case keep both native blur flags false. If an upper opaque region may cut a dirty read, protect that fill's logical `S` with `needsLiveBlur=true` on a static provider. This is a planner hint only. `EK_CUSTOM` performs no native blur. Avoid the hint with animated providers because the host schedules future damage for **any** flagged element. For uncertain coverage with an animated provider, disable simplification for that affected pass only, measure the cost, or decline the plane. Never force full-monitor damage as a standing policy.
 5. Require `S − validBelow = ∅` before sampling. In the normal main pass this requires current-frame lower composition, coverage in element damage and no unresolved clip, redirect or unreadable source. Every same-plane fill must succeed before any finish. On failure keep dirty, draw a safe solid ink plate or restore Qt ownership, and avoid recurring retries. On a hit finish only within `B ∩ elementDamage ∩ clip`. No intersecting repaint means no GL calls. No render demand means the plugin never schedules a frame.
 
-A cache key includes binding generation, card ID, output lifetime/scale/mode/transform, stacking epoch, color description, context generation, kernel revision and `T,S`. A swapchain buffer ID, frame number, unchanged list serial or text content revision would defeat reuse. Use the [power budget](/home/naen/Projects/liquid-glass-engine/docs/03-igpu-power-budget.md) of 16 MiB steady and 32 MiB maximum for the entire private pool, including staging allocations. A configured budget may lower this ceiling. Release hidden and unpinned least-recently-used entries first. Eviction sets the lease to zero. Pin entries through draw/discard. Reclaim retired GL names only with the correct context current. Never retain a monitor's borrowed work texture between frames.
+A cache key includes binding generation, card ID, output lifetime/scale/mode/transform, stacking epoch, color description, context generation, kernel revision and `T,S`. A swapchain buffer ID, frame number, unchanged list serial or text content revision would defeat reuse. Use the [power budget](/home/naen/Projects/liquid-glass-engine/docs/03-igpu-power-budget.md) of 48 MiB steady and 128 MiB maximum (96 MiB unless configured) for the entire private pool, including staging allocations. A configured budget may lower this ceiling. Release hidden and unpinned least-recently-used entries first. Eviction sets the lease to zero. Pin entries through draw/discard. Reclaim retired GL names only with the correct context current. Never retain a monitor's borrowed work texture between frames.
 
 ## 5. One glass pipeline on GLES
 
@@ -163,10 +163,24 @@ Use a bounded inward displacement that vanishes at the outer rim and flat interi
 
 ### One glass
 
-Every card has the same glass. The three profiles stay in the protocol and in Lua, and all of them select it. Geometry, bleed, drop shadow and light are UiUi's Regular, number by number, which `uiuiParity()` and `iprParity()` check. Two things are its own:
+Every card has the same glass. The three profiles stay in the protocol and in Lua, and all of them select it. It is UiUi's Regular, number by number: geometry, blur radii, tone, bleed, shadows and light, which `uiuiParity()` and `iprParity()` check. How it is made is its own in two ways, and neither is a matter of taste:
 
-1. **Blur without a seam.** The narrow and the wide blur show one picture, both bent by the lens, and at the outline both are 1.4 points wide (UiUi's radius, of a large sheet; a small card has less). Inwards the wide one grows along a smootherstep until it has 5 points, 44 points deep. UiUi bends only the narrow one and has the wide one at 8 points everywhere, which puts a frame where the lens ends. The backdrop is always captured at half its size: a quarter would take the crispness from the rim. There is no dispersion.
-2. **A clearer face.** Light glass: black level 0.14, 2 % white film, lighten 0.35. Dark glass: luminance ceiling 0.6, darken 0.25, no film.
+1. **Every pixel.** The backdrop is captured at its full size, where UiUi takes half of it or less.
+2. **Blur without a seam.** The narrow and the wide blur show one picture, both bent by the lens, and at the outline both are 1.4 points wide (of a large sheet; a small card has less). Inwards the wide one grows along a smootherstep until it has UiUi's 8 points, 44 points deep. UiUi bends only the narrow one and has the wide one at 8 points everywhere, which puts a frame where the lens ends. There is no dispersion.
+
+One number says how dense all of it is, `configure({ glass_tint = 0.5 })`, from 0 to 1. It is UiUi's tint amount and moves every value in two straight lines:
+
+| | 0, clear | 0.5, as Apple has it | 1, tinted |
+| --- | --- | --- | --- |
+| wide blur, narrow blur, both at the outline (points) | 3.5, 2.8, 1.0 | 8, 5, 1.4 | 8, 5, 1.4 |
+| lighten (light glass), darken (dark) | 0.2, 0.15 | 0.9, 0.9 | 0.9, 0.9 |
+| wide blur, mixed in as it is | 0.5 | 0.5 | 1 |
+| black level of light glass | 0.125 | 0.4 | 0.4 |
+| fill of light glass, white | 0 | 0.2 | 0.5 |
+| fill of dark glass, of a gray of 0.125 | 0 | 0 | 0.5 |
+| brightest that dark glass gets (small, large) | 0.72, 0.72 | 0.6, 0.35 | 0.6, 0.35 |
+
+From 0.5 up this is UiUi's own recipe, below it ours is clearer. The two points above hold for every value, and the lens, the light and the shadow do not change. A call with `glass_tint` and nothing else changes nothing else, so a slider can send it while it is dragged: only the finish is drawn again, and no backdrop is captured or measured but that of glass over other glass. Any other call sets everything, and then a missing `glass_tint` is 0.5. `stats().glass_tint` is the one in use. Clear glass is harder to read on: where the tone turns, black ink has 4.5 : 1 instead of 6.7, and white ink 3.2 : 1 instead of 6.1.
 
 `interiorRect()` begins where the ramp has ended, so that the slim interior shader needs one width only and gives what the whole one does to the bit (`seamless()`).
 
@@ -174,8 +188,8 @@ Every card has the same glass. The three profiles stay in the protocol and in Lu
 
 Glass follows the brightness of what is behind it, for clients that bind version 2 of the protocol and unless Lua says `adaptive = false`. A version 1 client cannot hear `backdrop_tone`, so its glass stays with its committed ink.
 
-1. **Measure.** Only a rebuilt D2 is measured. One draw averages the quarter level and its mips under the card into 4 × 4 texels of a shared atlas. Each texel counts as bright as the eye takes it, `sqrt(0.2126 r² + 0.7152 g² + 0.0722 b²)` of its display values: a gray is itself, a pure red 0.46 and a pure blue 0.27. The cards of one surface leave together, through one pixel pack buffer behind one fence. Later frames poll the fence with a timeout of zero. Without a later frame, a one-shot timer polls every 20 ms until the fence has passed, and is then disarmed. Nothing waits for the GPU.
-2. **Decide.** All visible cards of a surface share one tone, from the mean of their luminances weighted by area. White ink on dark glass is the default, in either theme. Only over something as bright as paper, above 0.76, the glass turns light and the ink black, and below 0.72 it turns back. White ink has 2.6 : 1 at its end of that band, not counting the shadow that the shell gives it, and 70 % black ink 6.3 : 1 at the other. The first measurement decides at once. Later ones need a second in a row, or 100 ms without one that disagrees. The glass in the bar of an application is judged by the color of that bar, which goes with ink that the shell cannot change: light above 0.55, dark below 0.48, and in between as the theme.
+1. **Measure.** Only a rebuilt D2 is measured. One draw averages the coarse level (half the size of the capture) and its mips under the card into 4 × 4 texels of a shared atlas. Each texel counts as bright as the eye takes it, `sqrt(0.2126 r² + 0.7152 g² + 0.0722 b²)` of its display values: a gray is itself, a pure red 0.46 and a pure blue 0.27. The cards of one surface leave together, through one pixel pack buffer behind one fence. Later frames poll the fence with a timeout of zero. Without a later frame, a one-shot timer polls every 20 ms until the fence has passed, and is then disarmed. Nothing waits for the GPU.
+2. **Decide.** All visible cards of a surface share one tone, from the mean of their luminances weighted by area. Above 0.55 it is light glass with black ink, below 0.48 dark glass with white ink. In between it stays what it was, and a first look there gives a panel white ink. At the ends of that band white ink has at least 3.6 : 1, not counting the shadow that the shell gives it, and 70 % black ink 6.3 : 1. The first measurement decides at once. Later ones need a second in a row, or 100 ms without one that disagrees. The glass in the bar of an application is judged by the color of that bar, which goes with ink that the shell cannot change: light above 0.55, dark below 0.48, and in between as the theme.
 3. **Fade.** `finishBlock(…, darkMix)` moves recipe and rim from light (0) to dark (1) over 220 ms. Each frame asks for the next until the end is drawn. The pyramids stay, and both ends are the static glass to the bit.
 
 Surfaces that belong together keep one tone, too: `tone_follows = { ["os-tray-menu"] = "os-bar" }` names, by layer namespace, whose tone a surface takes for its home (at most 16). It turns in the same frame as the one it follows. Only where its own backdrop would make that ink hard to read does it decide for itself: black ink below 0.38, until 0.5, and white ink above 0.76, until 0.72.
@@ -224,7 +238,7 @@ local function configureGlass()
     local called, ready = pcall(function()
         local api = hl.plugin.lumen_glass
         if not api then return false end
-        if api.configure({enabled = true, budgetMiB = 32}) ~= true then return false end
+        if api.configure({enabled = true, budgetMiB = 96}) ~= true then return false end
         return api.ready() == true
     end)
     return called and ready
@@ -273,7 +287,7 @@ wl_surface.attach / damage / commit              # the buffer that is transparen
 | When | On the frame that shows the commit. `prepare` is optional. `replace(activate)` before the first buffer is fine, so a window can open with its glass. |
 | No glass | `phase=2` with an empty array, for a collapsed sidebar. `activate` without cards is `invalid`. |
 | Tone | Bits 0..7 of `style`: `0` follows the palette of the system, `1` (light ink) is dark glass, `2` (dark ink) is light glass. It never flips with the backdrop and `backdrop_tone` is never sent. |
-| Edges | A window's glass ends at its rounded corners and has no shadow. Cards may lie flush with radius 0. Popups are not cut and keep the shadow of their cards. |
+| Edges | A window's glass ends at its rounded corners and has no shadow. Cards may lie flush with radius 0: a corner that such a card has in common with the window gets the radius and the power of the window (`followWindow()`), so that the light on the rim goes around it, and its other corners stay square. Popups are not cut and keep the shadow of their cards. |
 | Fullscreen or hidden | No glass and no memory, for the window and its popups. The binding stays active and nothing is sent, so **the client has to paint opaque while its toplevel is fullscreen**. Maximized windows keep their glass. |
 | Memory | The shell comes first, then applications, then window rules. A request beyond what the shell leaves is `rejected(over_budget)` and has to be sent again by the client, for example with its next resize. The cards it had before stay. On `rejected` and `revoked` the client repaints its cards opaque. If the shell needs the room later, the cards become opaque plates in their tone until there is room again. No event is sent for that. |
 | End | Unmapping, destroying the role or the surface releases everything at once, with `revoked(revoked_surface)` if the object still exists. Then `replace` works again after the next map. |

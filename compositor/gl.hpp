@@ -86,19 +86,24 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     [[nodiscard]] bool prepare(u32 variant) noexcept;
     [[nodiscard]] bool prepared(u32 variant) const noexcept { return variant < variantCount && finish_[variant].id; } // no GL
     // The same finish for glass that belongs to a window, see cutTo(). Needs prepare() first.
-    [[nodiscard]] bool prepareCut(u32 variant) noexcept;
-    [[nodiscard]] bool preparedCut(u32 variant) const noexcept { return variant < variantCount && cut_[variant].id; } // no GL
+    [[nodiscard]] bool prepareCut(u32 variant) noexcept; // and the one for corners of the window, see followWindow()
+    [[nodiscard]] bool preparedCut(u32 variant) const noexcept { return variant < variantCount && cut_[variant].id && cut_[2].id; } // no GL
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
     Result reserve(const SampleKey&, Pyramid& out) noexcept override;
     bool refillable(const SampleKey&, const Pyramid&) const noexcept override;
-    Result downHalf(const Target&, const SampleKey&, const Level& half) noexcept override;
-    Result downQuarter(const Level& half, const Level& quarter) noexcept override;
+    Result capture(const Target&, const SampleKey&, const Level& fine) noexcept override;
+    Result reduce(const Level& fine, const Level& coarse) noexcept override;
     void release(Pyramid&) noexcept override;
     Result finish(const Target&, const Island&, const Pyramid&) noexcept override; // no lease: plate
     Result finishWithBlock(const Target&, const Island&, const Pyramid&, FinishBlock) noexcept;
-    // Everything in the target out of focus by so many pixels (sigma). All of it has to be drawn in this frame.
-    Result defocus(const Target&, float sigma) noexcept;
+    // What is drawn over a picture out of focus, and the picture itself not. layer() begins it: from there on the alpha of the
+    // target counts what covers `below`, which is the target as it is then. Result::unavailable if it has none. fade() lays
+    // `below` over what came since, and with `first` that covers so much less. defocus() takes all of it off, blurs it by so
+    // many pixels (sigma) and puts it back. All of the target has to be drawn in this frame.
+    Result layer(const Target&) noexcept;
+    Result fade(const Target&, u32 below, float over, bool first) noexcept;
+    Result defocus(const Target&, u32 below, float sigma) noexcept;
     void loseContext() noexcept override;
 
     // Window accents. prepareAccent() compiles, never from a draw. renderAccent() finishes the glass of an island into a
@@ -111,7 +116,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
 
     // After fill(): averages the levels under `paint` into 4 x 4 texels of a shared atlas. submitLuma()
     // sends all of them to a pixel buffer behind a fence. Neither waits for the GPU.
-    bool sampleLuma(const SampleKey&, Rect paint, const Level& quarter) noexcept;
+    bool sampleLuma(const SampleKey&, Rect paint, const Level& coarse) noexcept;
     // The same for a picture of its own, such as a wallpaper: one cell for each of its equal parts, `side` of them each way.
     bool samplePicture(u32 texture, u32 side) noexcept;
     bool submitLuma(u64 owner, std::int64_t output) noexcept;
@@ -135,6 +140,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     bool objects() noexcept;
     bool build(Program&, const char* fragment, const std::string& defines, const char* vertex = nullptr) noexcept;
     void draw(const Program&, u32 texture, u32 width, u32 height) noexcept;
+    void cover(float alpha) noexcept; // of the bound target, all of it
     Result check() noexcept;  // always asks
     Result passed() noexcept { return auditErrors ? check() : Result::ok; }
 
@@ -152,7 +158,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     Deleted deleted_{};
     std::string error_;
     std::array<Program, variantCount> finish_{}, cut_{};
-    Program interior_{}, interiorQuarter_{}, interiorPlain_{}, capture_{}, binomial_{}, luma_{}, defocus_{}, accent_{}, accentTone_{};
+    Program interior_{}, interiorCoarse_{}, interiorPlain_{}, capture_{}, captureLayer_{}, binomial_{}, luma_{}, defocus_{}, fade_{}, accent_{}, accentTone_{};
     u32 vao_{}, linear_{}, trilinear_{};
     u32 atlas_{}, atlasFbo_{};
     std::vector<LumaRead::Cell> cells_; // drawn into the atlas since the last submitLuma()

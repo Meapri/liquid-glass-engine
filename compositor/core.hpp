@@ -83,7 +83,10 @@ struct ResolvedGlass {
 };
 // The one glass of every card, whatever its profile. Geometry, bleed, shadow and light are UiUi's Regular, number by number.
 // Ours are the blur, without a seam between rim and middle, and a face that lets more of the backdrop through.
-[[nodiscard]] ResolvedGlass resolveGlass(double width, double height, bool dark, double displayScale) noexcept;
+// How dense all glass is: 0 clear, 0.5 as Apple has it, 1 tinted.
+inline constexpr double standardTint = 0.5;
+[[nodiscard]] constexpr bool validTint(double tint) noexcept { return tint >= 0 && tint <= 1; } // not NaN either
+[[nodiscard]] ResolvedGlass resolveGlass(double width, double height, bool dark, double displayScale, double tint = standardTint) noexcept;
 // Light glass at 0 and dark glass at 1, both to the bit. In between every length, weight and angle is on its way.
 [[nodiscard]] ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& dark, double darkMix) noexcept;
 
@@ -97,6 +100,7 @@ struct View {
     float scale{1.0F};
     Direction light{restingLight};
     float catchlight{1.0F}; // 0 leaves IPR's own rim, which the parity test compares
+    double tint{standardTint};
 };
 // The light a pointer casts on a card, all in points. Up to half of `lightReach` off its box
 // the light is where the pointer is. Beyond, it nears `lightReach` ever more slowly, so far
@@ -150,6 +154,8 @@ struct WindowShape {
     float power{2.0F};
     float light{1.0F}; // left by the dimming of the window
 };
+// A square card that fills a corner of its window is as round there as the window, or its rim would run past the corner.
+void followWindow(Lens&, const WindowShape&) noexcept;
 [[nodiscard]] FinishBlock cutTo(FinishBlock, Rect paint, const WindowShape&) noexcept;
 // Static glass: the committed ink decides, or the palette for a card without ink.
 [[nodiscard]] FinishBlock finishBlock(const Lens&, const Palette&, Rect paint, Rect tile, const View&) noexcept;
@@ -160,11 +166,11 @@ struct WindowShape {
 
 // ---- adaptive tone -------------------------------------------------------
 
-// What the tone falls back on. A panel of the shell can change its ink and has white, or the ink of the panel it belongs to.
-// The ink of an application is that of its theme.
+// What the tone falls back on where the backdrop does not decide: white ink for a panel of the shell, that of its theme for an
+// application, and for a surface that belongs to another one (member) the ink of that one.
 struct ToneHome {
-    bool light{true}, panel{};
-    constexpr ToneHome(bool isLight, bool isPanel = false) noexcept : light(isLight), panel(isPanel) {}
+    bool light{true}, member{};
+    constexpr ToneHome(bool isLight, bool isMember = false) noexcept : light(isLight), member(isMember) {}
     bool operator==(const ToneHome&) const = default;
 };
 // Perceptual luminance of the backdrop, where a gray is its display value. In between nothing changes.
@@ -172,10 +178,9 @@ struct ToneBand {
     float dark;  // light glass turns dark below
     float light; // dark glass turns light above
 };
-// White ink stays until the backdrop is as bright as paper. The black that a panel shares with another one stays as long
-// as it can be read.
+// The ink that a surface shares with another one stays as long as it can be read.
 [[nodiscard]] constexpr ToneBand toneBand(ToneHome home) noexcept {
-    return !home.panel ? ToneBand{0.48F, 0.55F} : home.light ? ToneBand{0.38F, 0.5F} : ToneBand{0.72F, 0.76F};
+    return !home.member ? ToneBand{0.48F, 0.55F} : home.light ? ToneBand{0.38F, 0.5F} : ToneBand{0.72F, 0.76F};
 }
 inline constexpr double toneFade = 220, toneHold = 100; // ms
 inline constexpr float kSameBackdrop = 0.1F; // as far as two looks at one backdrop may be apart
@@ -321,7 +326,7 @@ class Registry final : public RegionRegistry {
 
 // ---- FBO ledger ----------------------------------------------------------
 
-inline constexpr u64 poolHardLimit = 32ULL << 20;
+inline constexpr u64 poolHardLimit = 128ULL << 20;
 
 // Who may have how much of the pool. The shell comes first, then applications that ask for glass, then window rules.
 // All in bytes: what everybody but the one who asks now holds or was promised.
@@ -339,7 +344,7 @@ struct Admission {
     const u64 windows = shell ? h.windows : 0;
     return {true, h.accents && prior + windows + h.accents > h.limit, windows && prior + windows > h.limit};
 }
-inline constexpr u64 poolSteady = 16ULL << 20;
+inline constexpr u64 poolSteady = 48ULL << 20;
 // Rendered frames an unused slot survives. Long enough for a panel to close and open again: its
 // scale animation runs through the same few tile sizes, and finds them here.
 inline constexpr u64 idleFrames = 600;
@@ -357,20 +362,21 @@ class Pool {
     Pool(const Pool&) = delete;
     Pool& operator=(const Pool&) = delete;
 
-    // The half level, then the quarter level with its own mips. Four bytes a texel.
-    [[nodiscard]] static u32 quarterMips(u64 tileWidth, u64 tileHeight) noexcept {
+    // The fine level, then the coarse one with its own mips. Four bytes a texel.
+    [[nodiscard]] static u32 coarseMips(u64 tileWidth, u64 tileHeight) noexcept {
         u32 n = 1;
-        for (u64 side = std::min(tileWidth, tileHeight) / 4; side > 1 && n < maxMips; side /= 2)
+        for (u64 side = std::min(tileWidth, tileHeight) / 2; side > 1 && n < maxMips; side /= 2)
             ++n;
         return n;
     }
     [[nodiscard]] static u64 cost(u64 tileWidth, u64 tileHeight) noexcept {
-        u64 texels = (tileWidth / 2) * (tileHeight / 2);
-        for (u32 i = 0; i < quarterMips(tileWidth, tileHeight); ++i)
-            texels += (tileWidth / 4 >> i) * (tileHeight / 4 >> i);
+        u64 texels = tileWidth * tileHeight;
+        for (u32 i = 0; i < coarseMips(tileWidth, tileHeight); ++i)
+            texels += (tileWidth / 2 >> i) * (tileHeight / 2 >> i);
         return texels * 4;
     }
-    Result reserve(u32 tileWidth, u32 tileHeight, Pyramid& out) noexcept;
+    // `layer`: with an alpha of its own, in half floats and so twice as large. Never mixed up with the others.
+    Result reserve(u32 tileWidth, u32 tileHeight, Pyramid& out, bool layer = false) noexcept;
     void release(Pyramid&) noexcept;
     [[nodiscard]] bool valid(u64 lease) const noexcept;
     void pin(u64 lease) noexcept;        // protected until the next beginFrame()

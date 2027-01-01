@@ -163,7 +163,7 @@ GlesPipeline::~GlesPipeline() {
         for (const auto& p : programs)
             if (p.id)
                 glDeleteProgram(p.id);
-    for (const u32 id : {interior_.id, interiorQuarter_.id, interiorPlain_.id, capture_.id, binomial_.id, luma_.id, defocus_.id, accent_.id, accentTone_.id})
+    for (const u32 id : {interior_.id, interiorCoarse_.id, interiorPlain_.id, capture_.id, captureLayer_.id, binomial_.id, luma_.id, defocus_.id, fade_.id, accent_.id, accentTone_.id})
         if (id)
             glDeleteProgram(id);
     for (const u32 id : {linear_, trilinear_})
@@ -176,7 +176,7 @@ GlesPipeline::~GlesPipeline() {
 void GlesPipeline::loseContext() noexcept {
     pool.forget();
     finish_ = cut_ = {};
-    interior_ = interiorQuarter_ = interiorPlain_ = capture_ = binomial_ = luma_ = accent_ = accentTone_ = {};
+    interior_ = interiorCoarse_ = interiorPlain_ = capture_ = captureLayer_ = binomial_ = luma_ = defocus_ = fade_ = accent_ = accentTone_ = {};
     vao_ = linear_ = trilinear_ = atlas_ = atlasFbo_ = 0;
     cells_.clear();
     readbacks_.clear();
@@ -239,9 +239,11 @@ bool GlesPipeline::build(Program& out, const char* fragment, const std::string& 
     p.accent = glGetUniformLocation(p.id, "a");
     glUseProgram(p.id);
     glUniform1i(glGetUniformLocation(p.id, "source"), 0);
-    glUniform1i(glGetUniformLocation(p.id, "halfLevel"), 0);
-    glUniform1i(glGetUniformLocation(p.id, "quarterLevel"), 1);
+    glUniform1i(glGetUniformLocation(p.id, "fineLevel"), 0);
+    glUniform1i(glGetUniformLocation(p.id, "coarseLevel"), 1);
     glUniform1i(glGetUniformLocation(p.id, "glassTexture"), 1);
+    glUniform1i(glGetUniformLocation(p.id, "covered"), 1);
+    glUniform1i(glGetUniformLocation(p.id, "below"), 2);
     out = p;
     return true;
 } catch (...) {
@@ -261,9 +263,9 @@ bool GlesPipeline::objects() noexcept {
         }
     return vao_ && linear_ && trilinear_ && (capture_.id || build(capture_, shaders::down, "#define LG_CAPTURE 1\n")) &&
         (binomial_.id || build(binomial_, shaders::down, "#define LG_CAPTURE 0\n")) &&
-        (interior_.id || build(interior_, shaders::interior, "#define LG_QUARTER_ONLY 0\n#define LG_PLAIN_INTERIOR 0\n")) &&
-        (interiorQuarter_.id || build(interiorQuarter_, shaders::interior, "#define LG_QUARTER_ONLY 1\n#define LG_PLAIN_INTERIOR 0\n")) &&
-        (interiorPlain_.id || build(interiorPlain_, shaders::interior, "#define LG_QUARTER_ONLY 0\n#define LG_PLAIN_INTERIOR 1\n")) &&
+        (interior_.id || build(interior_, shaders::interior, "#define LG_COARSE_ONLY 0\n#define LG_PLAIN_INTERIOR 0\n")) &&
+        (interiorCoarse_.id || build(interiorCoarse_, shaders::interior, "#define LG_COARSE_ONLY 1\n#define LG_PLAIN_INTERIOR 0\n")) &&
+        (interiorPlain_.id || build(interiorPlain_, shaders::interior, "#define LG_COARSE_ONLY 0\n#define LG_PLAIN_INTERIOR 1\n")) &&
         lumaObjects();
 }
 
@@ -293,8 +295,8 @@ bool GlesPipeline::prepare(u32 variant) noexcept {
     if (finish_[variant].id)
         return true;
     drainErrors();
-    if (!defocus_.id)
-        (void)build(defocus_, shaders::defocus, ""); // the glass does without
+    if (!defocus_.id || !fade_.id) // the glass does without
+        (void)(build(captureLayer_, shaders::down, "#define LG_CAPTURE 2\n") && build(fade_, shaders::fade, "") && build(defocus_, shaders::defocus, ""));
     return build(finish_[variant], shaders::finish, "#define LG_CUT 0\n" + powerOf(variant)) && check() == Result::ok;
 }
 
@@ -304,39 +306,39 @@ bool GlesPipeline::prepareCut(u32 variant) noexcept {
     if (cut_[variant].id)
         return true;
     drainErrors();
-    return build(cut_[variant], shaders::finish, "#define LG_CUT 1\n" + powerOf(variant)) && check() == Result::ok;
+    return build(cut_[variant], shaders::finish, "#define LG_CUT 1\n" + powerOf(variant)) && check() == Result::ok && prepareCut(2);
 }
 
 bool GlesPipeline::create(u32 width, u32 height, Pyramid& out) noexcept {
     drainErrors();
-    const u32 mips = Pool::quarterMips(width, height);
+    const u32 mips = Pool::coarseMips(width, height);
     const auto attach = [](u32& fbo, u32 texture, u32 mip) {
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, static_cast<GLint>(mip));
         return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     };
-    for (auto* level : {&out.half, &out.quarter}) {
-        const u32 shift = level == &out.half ? 1 : 2;
+    for (auto* level : {&out.fine, &out.coarse}) {
+        const u32 shift = level == &out.fine ? 0 : 1;
         level->width = width >> shift;
         level->height = height >> shift;
         glGenTextures(1, &level->texture);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, level->texture);
         // Ten bits: a wide blur of a dark wallpaper would band in eight.
-        glTexStorage2D(GL_TEXTURE_2D, level == &out.half ? 1 : static_cast<GLsizei>(mips), GL_RGB10_A2,
+        glTexStorage2D(GL_TEXTURE_2D, level == &out.fine ? 1 : static_cast<GLsizei>(mips), out.layer ? GL_RGBA16F : GL_RGB10_A2,
                        static_cast<GLsizei>(level->width), static_cast<GLsizei>(level->height));
         if (!attach(level->fbo, level->texture, 0))
             return false;
     }
     for (u32 mip = 1; mip < mips; ++mip)
-        if (!attach(out.quarter.mipFbos[mip - 1], out.quarter.texture, mip))
+        if (!attach(out.coarse.mipFbos[mip - 1], out.coarse.texture, mip))
             return false;
     return check() == Result::ok;
 }
 
 void GlesPipeline::destroy(Pyramid& levels) noexcept {
-    for (auto* level : {&levels.half, &levels.quarter}) {
+    for (auto* level : {&levels.fine, &levels.coarse}) {
         const auto remove = [this](u32 fbo) {
             if (!fbo)
                 return;
@@ -360,8 +362,8 @@ Result GlesPipeline::reserve(const SampleKey& key, Pyramid& out) noexcept {
 }
 
 bool GlesPipeline::refillable(const SampleKey& key, const Pyramid& levels) const noexcept {
-    return capture_.id && binomial_.id && pool.valid(levels.lease) && key.tile.x1 - key.tile.x0 == static_cast<i32>(levels.half.width * 2) &&
-        key.tile.y1 - key.tile.y0 == static_cast<i32>(levels.half.height * 2);
+    return capture_.id && binomial_.id && pool.valid(levels.lease) && key.tile.x1 - key.tile.x0 == static_cast<i32>(levels.fine.width) &&
+        key.tile.y1 - key.tile.y0 == static_cast<i32>(levels.fine.height);
 }
 
 void GlesPipeline::release(Pyramid& levels) noexcept { pool.release(levels); }
@@ -381,43 +383,44 @@ void GlesPipeline::draw(const Program& p, u32 texture, u32 width, u32 height) no
     glUniform2f(p.extent, w, h);
 }
 
-Result GlesPipeline::downHalf(const Target& target, const SampleKey& key, const Level& half) noexcept {
-    if (target.fbo == half.fbo || target.texture == half.texture)
+Result GlesPipeline::capture(const Target& target, const SampleKey& key, const Level& fine) noexcept {
+    if (target.fbo == fine.fbo || target.texture == fine.texture)
         return Result::invalid;
-    if (!capture_.id || !target.texture || !half.fbo || key.read.empty())
+    if (!capture_.id || !target.texture || !fine.fbo || key.read.empty())
         return Result::unavailable;
+    const auto& p = capture_;
     ++counters.d1;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, half.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fine.fbo);
     glBindSampler(0, linear_);
-    draw(capture_, target.texture, half.width, half.height);
-    glUniform4f(capture_.window, static_cast<float>(key.read.x0), static_cast<float>(key.read.y0),
+    draw(p, target.texture, fine.width, fine.height);
+    glUniform4f(p.window, static_cast<float>(key.read.x0), static_cast<float>(key.read.y0),
                 static_cast<float>(key.read.x1), static_cast<float>(key.read.y1));
-    glUniform2f(capture_.origin, static_cast<float>(key.tile.x0), static_cast<float>(key.tile.y0));
+    glUniform2f(p.origin, static_cast<float>(key.tile.x0), static_cast<float>(key.tile.y0));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     return passed();
 }
 
-// The quarter level and then its own mips, each from the level above it.
-Result GlesPipeline::downQuarter(const Level& half, const Level& quarter) noexcept {
-    if (!binomial_.id || !half.texture || !quarter.fbo)
+// The coarse level and then its own mips, each from the level above it.
+Result GlesPipeline::reduce(const Level& fine, const Level& coarse) noexcept {
+    if (!binomial_.id || !fine.texture || !coarse.fbo)
         return Result::unavailable;
     ++counters.d2;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, quarter.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, coarse.fbo);
     glBindSampler(0, linear_);
-    draw(binomial_, half.texture, quarter.width, quarter.height);
+    draw(binomial_, fine.texture, coarse.width, coarse.height);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    const u32 mips = Pool::quarterMips(quarter.width * 4ULL, quarter.height * 4ULL);
+    const u32 mips = Pool::coarseMips(fine.width, fine.height);
     if (mips > 1) {
         const GLenum attachment = GL_COLOR_ATTACHMENT0;
-        glBindTexture(GL_TEXTURE_2D, quarter.texture);
+        glBindTexture(GL_TEXTURE_2D, coarse.texture);
         for (u32 mip = 1; mip < mips; ++mip) {
             // Reading level n - 1 while drawing to n is defined only with n out of the sampler's reach,
             // whatever framebuffer holds it. Mesa also turns compression off for an overlap.
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, static_cast<GLint>(mip - 1));
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mip - 1));
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, quarter.mipFbos[mip - 1]);
-            const u32 mw = quarter.width >> mip, mh = quarter.height >> mip;
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, coarse.mipFbos[mip - 1]);
+            const u32 mw = coarse.width >> mip, mh = coarse.height >> mip;
             const auto fw = static_cast<float>(mw), fh = static_cast<float>(mh);
             glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &attachment);
             glViewport(0, 0, static_cast<GLsizei>(mw), static_cast<GLsizei>(mh));
@@ -431,46 +434,106 @@ Result GlesPipeline::downQuarter(const Level& half, const Level& quarter) noexce
     return passed();
 }
 
-Result GlesPipeline::defocus(const Target& target, float sigma) noexcept {
-    constexpr float halfLevel = 1.95F * 1.95F; // variance
-    constexpr i32 step = 64;                   // so that every level is half of the one above
-    if (!(sigma > 0.0F))
-        return Result::ok;
-    if (!defocus_.id || !target.fbo || !target.texture || target.width <= 0 || target.height <= 0)
+void GlesPipeline::cover(float alpha) noexcept {
+    const std::array<float, 4> value{0, 0, 0, alpha};
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+    glClearBufferfv(GL_COLOR, 0, value.data());
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+
+Result GlesPipeline::layer(const Target& target) noexcept {
+    if (!defocus_.id || !fade_.id || !captureLayer_.id || !target.fbo)
         return Result::unavailable;
-    SampleKey key;
-    key.read = {0, 0, target.width, target.height};
-    key.tile = {0, 0, (target.width + step - 1) / step * step, (target.height + step - 1) / step * step};
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+    GLint bits = 0;
+    glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &bits);
+    if (bits < 1)
+        return Result::unavailable;
+    cover(0.0F);
+    return passed();
+}
+
+Result GlesPipeline::fade(const Target& target, u32 below, float over, bool first) noexcept {
+    if (!fade_.id || !target.fbo || !below || below == target.texture)
+        return Result::unavailable;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+    glViewport(0, 0, target.width, target.height);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, first ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, below);
+    glBindSampler(0, linear_);
+    glBindVertexArray(vao_);
+    glUseProgram(fade_.id);
+    glUniform2f(fade_.extent, static_cast<float>(target.width), static_cast<float>(target.height));
+    glUniform1f(fade_.lod, over);
+    for (const auto& r : target.repaint) {
+        glUniform4f(fade_.rect, static_cast<float>(r.x0), static_cast<float>(r.y0), static_cast<float>(r.x1), static_cast<float>(r.y1));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); // what a StateGuard expects to find
+    return passed();
+}
+
+Result GlesPipeline::defocus(const Target& target, u32 below, float sigma) noexcept {
+    constexpr float fineLevel = 1.95F * 1.95F; // variance
+    constexpr i32 step = 64;                   // so that every level is half of the one above
+    if (!defocus_.id || !captureLayer_.id || !target.fbo || !target.texture || !below || target.width <= 0 || target.height <= 0)
+        return Result::unavailable;
+    const Rect all{0, 0, target.width, target.height};
+    const i32 width = (target.width + step - 1) / step * step, height = (target.height + step - 1) / step * step;
     Pyramid levels;
-    if (const auto r = reserve(key, levels); r != Result::ok)
-        return r;
-    auto result = downHalf(target, key, levels.half);
-    if (result == Result::ok)
-        result = downQuarter(levels.half, levels.quarter);
-    if (result == Result::ok) {
+    // What is out of focus needs no single pixels: it starts at half the size
+    auto result = sigma > 0.0F ? pool.reserve(static_cast<u32>(width / 2), static_cast<u32>(height / 2), levels, true) : Result::ok;
+    if (levels.lease) {
+        ++counters.d1;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, levels.fine.fbo);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, below);
+        glBindSampler(1, linear_);
+        glBindSampler(0, linear_);
+        draw(captureLayer_, target.texture, levels.fine.width, levels.fine.height);
+        glUniform4f(captureLayer_.window, static_cast<float>(all.x0), static_cast<float>(all.y0), static_cast<float>(all.x1), static_cast<float>(all.y1));
+        glUniform2f(captureLayer_.origin, 0, 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        result = reduce(levels.fine, levels.coarse);
+    }
+    if (levels.lease && result == Result::ok) {
+        // One unit more than a StateGuard keeps, for the few frames that need it
+        GLint texture = 0, sampler = 0;
+        glActiveTexture(GL_TEXTURE2);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+        glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
         glViewport(0, 0, target.width, target.height);
         glEnable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        for (u32 i = 0; i < 2; ++i) {
+        const std::array<u32, 3> textures{levels.fine.texture, levels.coarse.texture, below};
+        for (u32 i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
-            glBindTexture(GL_TEXTURE_2D, i ? levels.quarter.texture : levels.half.texture);
-            glBindSampler(i, i ? trilinear_ : linear_);
+            glBindTexture(GL_TEXTURE_2D, textures[i]);
+            glBindSampler(i, i == 1 ? trilinear_ : linear_);
         }
         glBindVertexArray(vao_);
         glUseProgram(defocus_.id);
         glUniform2f(defocus_.extent, static_cast<float>(target.width), static_cast<float>(target.height));
-        glUniform4f(defocus_.window, static_cast<float>(key.tile.x1), static_cast<float>(key.tile.y1),
-                    static_cast<float>(Pool::quarterMips(static_cast<u64>(key.tile.x1), static_cast<u64>(key.tile.y1)) - 1), 0);
-        glUniform1f(defocus_.lod, sigma * sigma / halfLevel);
+        glUniform4f(defocus_.window, static_cast<float>(width), static_cast<float>(height),
+                    static_cast<float>(Pool::coarseMips(levels.fine.width, levels.fine.height) - 1), 0);
+        glUniform1f(defocus_.lod, sigma * sigma / fineLevel);
         for (const auto& r : target.repaint) {
             glUniform4f(defocus_.rect, static_cast<float>(r.x0), static_cast<float>(r.y0), static_cast<float>(r.x1), static_cast<float>(r.y1));
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
+        glBindSampler(2, static_cast<GLuint>(sampler));
         result = passed();
     }
     release(levels);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+    cover(1.0F); // the screen is opaque again, whatever happened
     return result;
 }
 
@@ -486,9 +549,9 @@ std::optional<std::array<i32, 2>> GlesPipeline::lumaSlot(u32 card) noexcept try 
     return std::nullopt;
 }
 
-bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& quarter) noexcept {
+bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& coarse) noexcept {
     const Rect under = paint.clip(key.read);
-    if (!luma_.id || !quarter.texture || under.empty() || key.tile.empty())
+    if (!luma_.id || !coarse.texture || under.empty() || key.tile.empty())
         return false;
     const auto cell = lumaSlot(key.card);
     if (!cell)
@@ -496,9 +559,9 @@ bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& qua
     const auto x = static_cast<float>((*cell)[0]), y = static_cast<float>((*cell)[1]);
     const auto w = static_cast<float>(key.tile.x1 - key.tile.x0), h = static_cast<float>(key.tile.y1 - key.tile.y0);
     const float across = static_cast<float>(std::min(under.x1 - under.x0, under.y1 - under.y0)), along = static_cast<float>(std::max(under.x1 - under.x0, under.y1 - under.y0));
-    // What lies beside a thin bar must not count for it. The quarter level already spreads ten pixels, so
+    // What lies beside a thin bar must not count for it. The levels they read spread ten pixels, so
     // the taps keep that far inside, and their texels are as wide as they lie apart (32 on a side) but
-    // no wider than an eighth of the short side.
+    // no wider than an eighth of the short side, and four pixels at least.
     const float inset = std::min(10.0F, across / 8), texel = std::min(along / 32, across / 8) / 4;
     const float left = static_cast<float>(under.x0 - key.tile.x0) + inset, top = static_cast<float>(under.y0 - key.tile.y0) + inset;
     const float width = static_cast<float>(under.x1 - under.x0) - 2 * inset, height = static_cast<float>(under.y1 - under.y0) - 2 * inset;
@@ -507,7 +570,7 @@ bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& qua
     glViewport(0, 0, atlasWidth, atlasHeight);
     glDisable(GL_BLEND);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, quarter.texture);
+    glBindTexture(GL_TEXTURE_2D, coarse.texture);
     glBindSampler(0, trilinear_);
     glBindVertexArray(vao_);
     glUseProgram(luma_.id);
@@ -515,7 +578,7 @@ bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& qua
     glUniform2f(luma_.extent, atlasWidth, atlasHeight);
     glUniform2f(luma_.origin, x, y);
     glUniform4f(luma_.window, left / w, top / h, width / w, height / h);
-    glUniform1f(luma_.lod, std::log2(std::max(texel, 1.0F)));
+    glUniform1f(luma_.lod, 1 + std::log2(std::max(texel, 1.0F)));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     return passed() == Result::ok;
 }
@@ -682,7 +745,7 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    const std::array<u32, 2> textures{plate ? 0 : levels.half.texture, plate ? 0 : levels.quarter.texture};
+    const std::array<u32, 2> textures{plate ? 0 : levels.fine.texture, plate ? 0 : levels.coarse.texture};
     for (u32 i = 0; i < textures.size(); ++i) {
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(GL_TEXTURE_2D, textures[i]);
@@ -690,7 +753,7 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
     }
     glBindVertexArray(vao_);
 
-    Rect inner = interior_.id && (!plate ? (levels.half.width > 0 && levels.half.height > 0) : true)
+    Rect inner = interior_.id && (!plate ? (levels.fine.width > 0 && levels.fine.height > 0) : true)
         ? interiorRect(block, island.paint)
         : Rect{};
     if (ofWindow) { // the slim shader knows no corners and no dimming
@@ -771,17 +834,17 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
         const bool hasFill = block.v[FinishBlock::blurFill][1] + block.v[FinishBlock::blurFill][2] + block.v[FinishBlock::blurFill][3] > 0.0F;
         const bool hasBleed = block.v[FinishBlock::bleedParams][3] > 0.0F;
         const bool plain = !hasFill && !hasBleed && interiorPlain_.id;
-        const bool quarterOnly = !plain && !plate && interiorQuarter_.id &&
+        const bool coarseOnly = !plain && !plate && interiorCoarse_.id &&
             lodAtLeast1(block.v[FinishBlock::outerAndBlur][3] * minW) &&
             (!hasFill || lodAtLeast1(block.v[FinishBlock::blurFill][0])) &&
             (!hasBleed || lodAtLeast1(block.v[FinishBlock::bleedParams][2]));
-        const auto& ip = plain ? interiorPlain_ : quarterOnly ? interiorQuarter_ : interior_;
-        const float halfW = static_cast<float>(levels.half.width);
-        const float halfH = static_cast<float>(levels.half.height);
+        const auto& ip = plain ? interiorPlain_ : coarseOnly ? interiorCoarse_ : interior_;
+        const float fineW = static_cast<float>(levels.fine.width);
+        const float fineH = static_cast<float>(levels.fine.height);
         glUseProgram(ip.id);
         glUniform2f(ip.extent, static_cast<float>(target.width), static_cast<float>(target.height));
         glUniform4fv(ip.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
-        glUniform4f(ip.aux, 0.0F, 0.0F, halfW, halfH);
+        glUniform4f(ip.aux, 0.0F, 0.0F, fineW, fineH);
         for (const auto& r : target.repaint) {
             const Rect ic = r.clip(island.paint).clip(inner);
             if (ic.area() < 4096)

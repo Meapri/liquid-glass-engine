@@ -265,6 +265,8 @@ struct Request {
     bool adaptive{true}; // glass follows what is behind it, not the theme
     bool shade{true};    // over the wallpaper, as it asks for
     ToneSets sets;       // who follows whom
+    double tint{standardTint};
+    bool tintOnly{}; // a slider moves: everything else stays as it is
     std::optional<Palette> colors;
 };
 
@@ -274,6 +276,7 @@ bool request(lua_State* L, Request& out, Error& error) {
         error = "expected one table";
         return false;
     }
+    bool tint = false, others = false;
     lua_pushnil(L);
     while (lua_next(L, 1)) {
         const auto key = lua_type(L, -2) == LUA_TSTRING ? *string(L, -2) : std::string("(not a string)");
@@ -288,6 +291,13 @@ bool request(lua_State* L, Request& out, Error& error) {
             out.adaptive = lua_toboolean(L, -1);
         else if (key == "wallpaper_shade" && type == LUA_TBOOLEAN)
             out.shade = lua_toboolean(L, -1);
+        else if (key == "glass_tint" && type == LUA_TNUMBER) {
+            out.tint = lua_tonumber(L, -1);
+            if (!validTint(out.tint)) {
+                error = "glass_tint must lie in 0..1";
+                return false;
+            }
+        }
         else if (key == "tone_follows" && type == LUA_TTABLE) {
             const Pop inner(L);
             lua_pushnil(L);
@@ -310,8 +320,10 @@ bool request(lua_State* L, Request& out, Error& error) {
             error = "unknown key or wrong type: " + key;
             return false;
         }
+        (key == "glass_tint" ? tint : others) = true;
         lua_pop(L, 1);
     }
+    out.tintOnly = tint && !others;
     if (const char* reason = invalidReason(out.options)) {
         error = reason;
         return false;
@@ -328,6 +340,11 @@ int lua::configure(lua_State* L) {
         return refuse(L, "configure: " + error);
     if (!luaHost.configure)
         return refuse(L, "configure: plugin is not running");
+    if (r.tintOnly) {
+        luaHost.setGlassTint(luaHost.instance, r.tint);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
     if (r.colors)
         if (const auto result = luaHost.setPalette(luaHost.instance, std::move(*r.colors)); result != Result::ok)
             return refuse(L, std::string("configure: palette ") + text(result));
@@ -335,6 +352,7 @@ int lua::configure(lua_State* L) {
     luaHost.setAdaptive(luaHost.instance, r.adaptive);
     luaHost.setShading(luaHost.instance, r.shade);
     luaHost.setToneSets(luaHost.instance, std::move(r.sets));
+    luaHost.setGlassTint(luaHost.instance, r.tint);
     const auto result = static_cast<Result>(luaHost.configure(luaHost.instance, &r.options));
     if (result != Result::ok)
         return refuse(L, std::string("configure: ") + text(result));
@@ -386,6 +404,7 @@ int lua::stats(lua_State* L) {
             case Stat::Kind::integer: lua_pushinteger(L, static_cast<lua_Integer>(value.number)); break;
             case Stat::Kind::boolean: lua_pushboolean(L, value.number != 0); break;
             case Stat::Kind::text: lua_pushlstring(L, value.text.data(), value.text.size()); break;
+            case Stat::Kind::real: lua_pushnumber(L, value.value); break;
         }
         lua_setfield(L, -2, name);
     }

@@ -6,9 +6,10 @@
 namespace lumen::glass {
 
 struct Stat {
-    enum class Kind : unsigned char { integer, boolean, text } kind{};
+    enum class Kind : unsigned char { integer, boolean, text, real } kind{};
     u64 number{};
     std::string text{};
+    double value{};
 };
 using Stats = std::vector<std::pair<const char*, Stat>>;
 
@@ -18,6 +19,7 @@ struct LuaHost : ControlV1 {
     void (*setAttribution)(void*, bool) noexcept{};
     void (*setAdaptive)(void*, bool) noexcept{};
     void (*setShading)(void*, bool) noexcept{};
+    void (*setGlassTint)(void*, double) noexcept{}; // 0 to 1
     void (*setToneSets)(void*, ToneSets&&) noexcept{};
     void (*stats)(void*, Stats&){};
     Result (*setWindowRules)(void*, WindowRules&&) noexcept{};

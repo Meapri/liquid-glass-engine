@@ -166,11 +166,11 @@ struct Footprint {
     Rect paint{}; // clipped, outward-rounded card including the AA fringe, without its shadow
     Rect tile{};  // virtual, aligned to four, may extend beyond the monitor
     Rect read{};  // tile intersected with the real source
-    [[nodiscard]] constexpr u64 texels() const noexcept { return tile.area() / 4 + tile.area() / 16; }
+    [[nodiscard]] constexpr u64 texels() const noexcept { return tile.area() + tile.area() / 4; }
 };
 
-// D1 reaches one pixel, D2 eight half texels, reconstruction one quarter texel.
-// Allow one more texel at each level for linear filtering.
+// What the levels spread around a pixel: three pixels, six and twelve for the first three below the capture, and the
+// reconstruction from the last of them.
 inline constexpr i32 filterSupport = (1 + 8 * 2 + 4) + (1 + 2 + 4);
 // ceil(max displacement), physical px. UiUi's edge bleed reads 0.35 of a card's shorter side past it and has no
 // limit of its own. This one is for arithmetic: a card would have to be 5,800 px high to meet it.
@@ -202,14 +202,16 @@ struct SampleKey {
     constexpr bool operator==(const SampleKey&) const = default;
 };
 
-inline constexpr u32 maxMips = 8; // of the quarter level
+inline constexpr u32 maxMips = 9; // of the coarse level
 struct Level {
     u32 fbo{}, texture{}, width{}, height{};
-    std::array<u32, maxMips> mipFbos{}; // quarter level only, from its first mip below `fbo` on
+    std::array<u32, maxMips> mipFbos{}; // coarse level only, from its first mip below `fbo` on
 };
 struct Pyramid {
-    Level half{}, quarter{}; // pool-owned names in distinct texture objects
+    // The backdrop pixel by pixel, and all of it at half the size with mips below. Pool-owned names in distinct textures.
+    Level fine{}, coarse{};
     u64 lease{};             // zero or an expired lease is invalid
+    bool layer{};            // with alpha, see GlesPipeline::defocus()
 };
 struct CacheEntry {
     SampleKey key{};
@@ -255,6 +257,9 @@ struct Lens {
     // How far the drop shadow reaches past the card on every side, and how far down it lies.
     // Zero for a card without one. Kept last: the tests read the front as the older Lens.
     float shadowPx{}, shadowDropPx{};
+    // Of a card in a window: the corners it has in common with the window, which have radius and power. The others are
+    // square. Bits: 1 to the right, 2 below, so 1 << 0 is the top left one. 0: every corner is the card's own.
+    u32 windowCorners{};
 };
 struct Target {
     u32 fbo{}, texture{}; // borrowed current work buffer, valid only within draw
@@ -281,8 +286,8 @@ class Pipeline {
     // True when a live lease has exactly the size `key` needs and its passes cannot fail
     // half way, so that fill() may draw over it instead of swapping in a second set.
     [[nodiscard]] virtual bool refillable(const SampleKey&, const Pyramid&) const noexcept { return false; }
-    virtual Result downHalf(const Target&, const SampleKey&, const Level& half) noexcept = 0;
-    virtual Result downQuarter(const Level& half, const Level& quarter) noexcept = 0;
+    virtual Result capture(const Target&, const SampleKey&, const Level& fine) noexcept = 0;
+    virtual Result reduce(const Level& fine, const Level& coarse) noexcept = 0;
     virtual void release(Pyramid&) noexcept = 0; // clears lease, idempotent
     virtual Result finish(const Target&, const Island&, const Pyramid&) noexcept = 0;
     virtual void loseContext() noexcept = 0;
@@ -296,9 +301,9 @@ class Pipeline {
     if (!covers(target.validBelow, key.read))
         return Result::unavailable;
     if (gpu.refillable(key, entry.levels)) {
-        auto again = gpu.downHalf(target, key, entry.levels.half);
+        auto again = gpu.capture(target, key, entry.levels.fine);
         if (again == Result::ok)
-            again = gpu.downQuarter(entry.levels.half, entry.levels.quarter);
+            again = gpu.reduce(entry.levels.fine, entry.levels.coarse);
         if (again == Result::ok)
             entry = {key, entry.levels, false};
         return again;
@@ -308,9 +313,9 @@ class Pipeline {
     if (result == Result::ok && !next.lease)
         result = Result::unavailable;
     if (result == Result::ok)
-        result = gpu.downHalf(target, key, next.half);
+        result = gpu.capture(target, key, next.fine);
     if (result == Result::ok)
-        result = gpu.downQuarter(next.half, next.quarter);
+        result = gpu.reduce(next.fine, next.coarse);
     if (result != Result::ok) {
         gpu.release(next);
         return result;
@@ -325,7 +330,7 @@ class Pipeline {
 struct OptionsV1 {
     u32 bytes{sizeof(OptionsV1)};
     u32 enabled{};
-    u32 budgetMiB{32};
+    u32 budgetMiB{96};
     u32 reserved{};
 };
 struct ControlV1 {

@@ -5,12 +5,14 @@
 //                                   alphabar | clearbar: a page below a bar that is 40 % opaque, or not at all
 //   client window  app CLASS        xdg_toplevel that asks for glass itself, as a toolkit does: a header bar and a sidebar are its cards,
 //                                   transparent there and opaque everywhere else. Commands: side, style, sweep, menu-open, menu-close, menu-drop
+//   client lock    PATTERN          locks the session and covers it. `open` unlocks it
 //   client glass   light|dark [popup]   layer surface with three analytic cards
 // GLASS_LATE=1 asks before it maps and draws nothing before the answer, as a shell's panel does: `unmap` and
 // `remap` close and open it. Its ink is what it was told.
 // APP_SUB=1 draws a window in a subsurface over an empty one, as Chromium does.
 // GLASS_NS=NAME gives it another namespace, and a single small card away from those of the others. GLASS_OVER=1 puts it above all others, so that these see nothing of it.
 // GLASS_V1=1 binds version 1 of the glass protocol, as clients from before backdrop_tone do.
+#include "ext-session-lock-client.h"
 #include "lumen-glass-v1-client.h"
 #include "viewporter-client.h"
 #include "wlr-layer-shell-client.h"
@@ -34,6 +36,9 @@ static struct wp_viewporter* viewporter;
 static struct xdg_wm_base* wm;
 static struct zwlr_layer_shell_v1* layers;
 static struct lumen_glass_manager_v1* manager;
+static struct wl_output* output;
+static struct ext_session_lock_manager_v1* locks;
+static struct ext_session_lock_v1* lock;
 static uint32_t manager_name;
 static struct wl_surface* surface;
 static struct wp_viewport* viewport;
@@ -311,6 +316,16 @@ static void layer_configure(void* d, struct zwlr_layer_surface_v1* l, uint32_t s
 static void layer_closed(void* d, struct zwlr_layer_surface_v1* l) { (void)d; (void)l; printf("closed\n"); }
 static const struct zwlr_layer_surface_v1_listener layer_listener = {layer_configure, layer_closed};
 static struct wl_buffer* clear_buffer(int w, int h);
+static void lock_configure(void* d, struct ext_session_lock_surface_v1* l, uint32_t s, uint32_t w, uint32_t h) {
+    (void)d;
+    ext_session_lock_surface_v1_ack_configure(l, s);
+    resize((int)w, (int)h);
+    show();
+}
+static const struct ext_session_lock_surface_v1_listener lock_surface_listener = {lock_configure};
+static void lock_locked(void* d, struct ext_session_lock_v1* l) { (void)d; (void)l; printf("locked\n"); }
+static void lock_finished(void* d, struct ext_session_lock_v1* l) { (void)d; (void)l; printf("refused\n"); }
+static const struct ext_session_lock_v1_listener lock_listener = {lock_locked, lock_finished};
 static void xdg_configure(void* d, struct xdg_surface* x, uint32_t s) {
     (void)d;
     xdg_surface_ack_configure(x, s);
@@ -347,6 +362,8 @@ static void global(void* d, struct wl_registry* r, uint32_t name, const char* i,
     else if (!strcmp(i, "wp_viewporter")) viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
     else if (!strcmp(i, "xdg_wm_base")) { wm = wl_registry_bind(r, name, &xdg_wm_base_interface, v < 5 ? v : 5); xdg_wm_base_add_listener(wm, &wm_listener, NULL); }
     else if (!strcmp(i, "zwlr_layer_shell_v1")) layers = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, 1);
+    else if (!strcmp(i, "wl_output")) output = wl_registry_bind(r, name, &wl_output_interface, 1);
+    else if (!strcmp(i, "ext_session_lock_manager_v1")) locks = wl_registry_bind(r, name, &ext_session_lock_manager_v1_interface, 1);
     else if (!strcmp(i, "lumen_glass_manager_v1")) {
         manager = wl_registry_bind(r, name, &lumen_glass_manager_v1_interface, v < 2 || getenv("GLASS_V1") ? 1 : 2);
         manager_name = name;
@@ -478,6 +495,7 @@ static void command(char* line) {
         attach(&(cairo_rectangle_int_t){(int)(a * SCALE), (int)(b * SCALE), (int)(w * SCALE), (int)(h * SCALE)});
         wl_surface_commit(surface);
     }
+    else if (!strcmp(line, "open")) { ext_session_lock_v1_unlock_and_destroy(lock); wl_display_roundtrip(display); exit(0); }
     else if (!strcmp(line, "quit")) { wl_display_flush(display); exit(0); }
     else if (*line) printf("unknown command: %s\n", line);
 }
@@ -486,9 +504,9 @@ int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 3 || !(display = wl_display_connect(NULL))) return 1;
     struct wl_registry* registry = wl_display_get_registry(display);
-    const int window = !strcmp(argv[1], "window"), paper = !strcmp(argv[1], "paper"); // a wallpaper
+    const int window = !strcmp(argv[1], "window"), paper = !strcmp(argv[1], "paper"), locking = !strcmp(argv[1], "lock"); // a wallpaper
     late = !!getenv("GLASS_LATE");
-    if (window || paper) { pattern = argv[2]; app = window && !strcmp(pattern, "app"); } else dark = !strcmp(argv[2], "dark");
+    if (window || paper || locking) { pattern = argv[2]; app = window && !strcmp(pattern, "app"); } else dark = !strcmp(argv[2], "dark");
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
     surface = wl_compositor_create_surface(compositor);
@@ -505,6 +523,10 @@ int main(int argc, char** argv) {
         xdg_toplevel_add_listener(t, &top_listener, NULL);
         xdg_toplevel_set_app_id(t, argc > 3 ? argv[3] : "backdrop");
         bind_glass(); // only an application with glass of its own
+    } else if (locking) {
+        lock = ext_session_lock_manager_v1_lock(locks);
+        ext_session_lock_v1_add_listener(lock, &lock_listener, NULL);
+        ext_session_lock_surface_v1_add_listener(ext_session_lock_v1_get_lock_surface(lock, surface, output), &lock_surface_listener, NULL);
     } else {
         if (getenv("GLASS_NS")) { cards[0] = (struct card){1, 900, 600, 220, 64, 32, 2, 1, 1, 0}; card_count = 1; }
         struct zwlr_layer_surface_v1* l = layer = zwlr_layer_shell_v1_get_layer_surface(layers, surface, NULL, paper ? ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND : getenv("GLASS_OVER") ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP, paper ? "paper" : getenv("GLASS_NS") ? getenv("GLASS_NS") : "lumen-e2e");
@@ -513,7 +535,7 @@ int main(int argc, char** argv) {
         zwlr_layer_surface_v1_add_listener(l, &layer_listener, NULL);
         if (!paper) bind_glass();
     }
-    wl_surface_commit(root ? root : surface);
+    if (!locking) wl_surface_commit(root ? root : surface); // that one has to wait for its size
 
     struct pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {0, POLLIN, 0}};
     char buffer[1024]; size_t used = 0;

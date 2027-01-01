@@ -100,11 +100,12 @@ Pixel noisy(int x, int y) { // high contrast text-like pattern over saturated st
 
 // What ink can rely on: black is 70 % over light glass, and adaptive glass turns before the backdrop gets too dark for it, or too bright
 // for the white on dark glass.
-void contrast(GlesPipeline& gl) {
+void contrast(GlesPipeline& gl, double tint) {
+    gl.view.tint = tint;
     const auto ratio = [](double a, double b) { return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05); };
     for (const bool isLight : {true, false}) {
         const auto isl = island(isLight ? Style::darkInk : Style::lightInk, Profile::balancedOptical);
-        const auto band = toneBand({false, true});
+        const auto band = toneBand(false);
         const auto least = [&](const std::function<Pixel(int, int)>& backdrop) {
             const auto out = render(gl, isl, backdrop);
             double low = 99;
@@ -118,9 +119,11 @@ void contrast(GlesPipeline& gl) {
         };
         const auto gray = [&](float v) { return least([v](int, int) { const auto g = static_cast<unsigned char>(std::lround(255 * v)); return Pixel{g, g, g, 255}; }); };
         const double home = gray(isLight ? 1 : 0), end = gray(isLight ? band.dark : band.light), wrong = gray(isLight ? 0 : 1), busy = least(noisy);
-        std::printf("  ink contrast, %s: %.1f at home, %.1f where the tone turns, %.1f on the wrong end, %.1f on stripes\n", isLight ? "light" : "dark", home, end, wrong, busy);
-        CHECK(home >= 7 && end >= (isLight ? 5 : 2.4) && wrong >= 1.2 && busy >= 2);
+        std::printf("  tint %.1f, ink contrast, %s: %.1f at home, %.1f where the tone turns, %.1f on the wrong end, %.1f on stripes\n", tint, isLight ? "light" : "dark", home, end, wrong, busy);
+        // Clear glass shows what is behind it, and that costs contrast: still 3 : 1 where the tone turns.
+        CHECK(home >= 7 && end >= (tint < standardTint ? (isLight ? 4.4 : 3) : 5) && wrong >= (tint < standardTint ? 1.2 : 4) && busy >= (tint < standardTint ? 1.4 : 5));
     }
+    gl.view = {};
 }
 
 void edges(GlesPipeline& gl) {
@@ -401,8 +404,8 @@ void swap(std::string& s, const std::string& from, const std::string& to) {
         s.replace(at, from.size(), to);
 }
 
-// IPR's shaders draw the same card from the same pyramid. Replaced are the base LOD, as IPR starts its chain at the
-// capture's own scale and ours at one half, and what is ours on purpose: the blur goes by the depth of the pixel instead
+// IPR's shaders draw the same card from the same pyramid. Replaced are the base LOD, which stays at a capture of
+// every pixel, and what is ours on purpose: the blur goes by the depth of the pixel instead
 // of the place it looks at, and the wide one is bent, too, and grows from the rim to the middle.
 // Circular corners (power 2, IPR's blend 1) are the outline both can draw.
 void iprParity(GlesPipeline& gl) {
@@ -467,8 +470,8 @@ void main() { // GlassLayers: the glass, then the vibrant highlight above it
                         CHECK(fill(gl, entry, i.key, {ours.fbo, ours.texture, W, H, everything, everything}) == Result::ok);
                         CHECK(gl.finish({ours.fbo, ours.texture, W, H, everything, everything}, i, entry.levels) == Result::ok);
                     }
-                    const auto& half = entry.levels.half;
-                    const auto w = static_cast<float>(half.width), h = static_cast<float>(half.height);
+                    const auto& fine = entry.levels.fine;
+                    const auto w = static_cast<float>(fine.width), h = static_cast<float>(fine.height);
                     const auto tile = i.key.tile;
                     const auto b = finishBlock(i.lens, defaultPalette(), i.paint, tile, view);
                     const auto& v = b.v;
@@ -477,16 +480,16 @@ void main() { // GlassLayers: the glass, then the vibrant highlight above it
                     glActiveTexture(GL_TEXTURE0);
                     glGenTextures(1, &chain);
                     glBindTexture(GL_TEXTURE_2D, chain);
-                    const u32 mips = Pool::quarterMips(half.width * 2ULL, half.height * 2ULL);
-                    glTexStorage2D(GL_TEXTURE_2D, static_cast<GLsizei>(mips + 1), GL_RGB10_A2, static_cast<GLsizei>(half.width), static_cast<GLsizei>(half.height));
+                    const u32 mips = Pool::coarseMips(fine.width, fine.height);
+                    glTexStorage2D(GL_TEXTURE_2D, static_cast<GLsizei>(mips + 1), GL_RGB10_A2, static_cast<GLsizei>(fine.width), static_cast<GLsizei>(fine.height));
                     for (u32 k = 0; k <= mips; ++k)
-                        glCopyImageSubData(k ? entry.levels.quarter.texture : half.texture, GL_TEXTURE_2D, k ? static_cast<GLint>(k - 1) : 0, 0, 0, 0, chain, GL_TEXTURE_2D, static_cast<GLint>(k), 0, 0, 0,
-                                           static_cast<GLsizei>(half.width >> k), static_cast<GLsizei>(half.height >> k), 1);
+                        glCopyImageSubData(k ? entry.levels.coarse.texture : fine.texture, GL_TEXTURE_2D, k ? static_cast<GLint>(k - 1) : 0, 0, 0, 0, chain, GL_TEXTURE_2D, static_cast<GLint>(k), 0, 0, 0,
+                                           static_cast<GLsizei>(fine.width >> k), static_cast<GLsizei>(fine.height >> k), 1);
 
                     const u32 flags = 1 | (v[b.blurFill][3] > 0 ? 2 : 0) | (v[b.bleedParams][3] > 0 ? 4 : 0) | 8 | (v[b.rimStyle][2] > 0 ? 16 : 0) | (v[b.dropShadow][2] > 0 ? 32 : 0) | 64;
                     shadows += v[b.dropShadow][2] > 0;
                     const Row none{};
-                    const std::array<Row, 29> params{Row{scale * 0.5F / w, 0, 0, scale * 0.5F / h}, v[b.refraction], v[b.outerAndBlur], v[b.blurDistances], v[b.blurWidths], v[b.blurFill],
+                    const std::array<Row, 29> params{Row{scale / w, 0, 0, scale / h}, v[b.refraction], v[b.outerAndBlur], v[b.blurDistances], v[b.blurWidths], v[b.blurFill],
                         v[b.faceMatrix], v[b.faceMatrix + 1], v[b.faceMatrix + 2], Row{v[b.faceAndClamp][0], v[b.faceAndClamp][1], 0, v[b.faceAndClamp][2]},
                         v[b.bleedMatrix], v[b.bleedMatrix + 1], v[b.bleedMatrix + 2], v[b.bleedParams], v[b.bleedBand], v[b.dispersion], v[b.directions], v[b.rimGeometry],
                         Row{v[b.rimStyle][0], v[b.rimStyle][1], 0, 0}, v[b.ringGeometry], Row{v[b.rimStyle][2], v[b.rimStyle][3], 0, 0},
@@ -495,7 +498,7 @@ void main() { // GlassLayers: the glass, then the vibrant highlight above it
                     const std::array<Row, 19> draw{none, none, none, Row{1 / scale, 0, 0, 1 / scale},
                         Row{-(lens.x + lens.w / 2) / scale, -(lens.y + lens.h / 2) / scale, lens.w / 2 / scale, lens.h / 2 / scale},
                         Row{lens.radius / scale, lens.radius / scale, lens.radius / scale, lens.radius / scale}, Row{1, 0, 0, 1}, Row{1, 1, v[b.shape1][3], 0}, none,
-                        Row{0.5F / w, 0.5F / h, -0.5F * float(tile.x0) / w, -0.5F * float(tile.y0) / h}, none, Row{0, 0, 1, 1}, none, none, none, Row{1e6F, 1e6F, 0, 0}, none, none, Row{1, 0, 0, 0}};
+                        Row{1 / w, 1 / h, -float(tile.x0) / w, -float(tile.y0) / h}, none, Row{0, 0, 1, 1}, none, none, none, Row{1e6F, 1e6F, 0, 0}, none, none, Row{1, 0, 0, 0}};
                     glBindBufferBase(GL_UNIFORM_BUFFER, 0, buffers[0]);
                     glBufferData(GL_UNIFORM_BUFFER, sizeof params, params.data(), GL_STREAM_DRAW);
                     glBindBufferBase(GL_UNIFORM_BUFFER, 1, buffers[1]);
@@ -574,7 +577,7 @@ void backdropLuma(GlesPipeline& gl) {
         {
             StateGuard guard;
             CHECK(fill(gl, entry, i.key, target) == Result::ok);
-            CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(7, 3));
+            CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.coarse) && gl.submitLuma(7, 3));
             gl.release(entry.levels);
         }
         const auto read = awaitLuma(gl);
@@ -632,7 +635,7 @@ void backdropLuma(GlesPipeline& gl) {
         CacheEntry entry;
         StateGuard guard;
         CHECK(fill(gl, entry, i.key, {canvas.fbo, canvas.texture, W, H, everything, everything}) == Result::ok);
-        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(9, 0));
+        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.coarse) && gl.submitLuma(9, 0));
         gl.release(entry.levels);
         const auto read = gl.collectLuma(2'000'000'000);
         CHECK(read.size() == 1 && read[0].owner == 9 && read[0].cells[0].luma > 0.99F && !gl.lumaPending());
@@ -661,13 +664,13 @@ void backdropLuma(GlesPipeline& gl) {
         for (u32 n = 1; n <= maxCards; ++n) {
             auto key = i.key;
             key.card = n;
-            CHECK(gl.sampleLuma(key, cardBox(i.lens, i.paint), entry.levels.quarter));
+            CHECK(gl.sampleLuma(key, cardBox(i.lens, i.paint), entry.levels.coarse));
         }
-        CHECK(!gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter)); // full
+        CHECK(!gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.coarse)); // full
         CHECK(gl.submitLuma(1, 0));
         for (int n = 0; n < 4; ++n)
-            CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(2, n));
-        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(3, 0));
+            CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.coarse) && gl.submitLuma(2, n));
+        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.coarse) && gl.submitLuma(3, 0));
         gl.forgetLuma(3);
         gl.release(entry.levels);
     }
@@ -784,8 +787,8 @@ void stateGuard(GlesPipeline& gl) {
         CHECK(fill(gl, entry, i.key, target) == Result::ok);
         CHECK(gl.finish(target, i, entry.levels) == Result::ok);
         CHECK(gl.pool.bytes() == Pool::cost(u64(i.key.tile.x1 - i.key.tile.x0), u64(i.key.tile.y1 - i.key.tile.y0)));
-        CHECK(entry.levels.quarter.width * 2 == entry.levels.half.width);
-        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.quarter) && gl.submitLuma(1, 0));
+        CHECK(entry.levels.coarse.width * 2 == entry.levels.fine.width);
+        CHECK(gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.coarse) && gl.submitLuma(1, 0));
         gl.release(entry.levels);
         gl.pool.trim();
         CHECK(gl.pool.bytes() == 0);
@@ -1102,7 +1105,7 @@ void rimContinuity(GlesPipeline& gl) {
 
 // A large sheet is one picture: the slim shader takes over where the blur has its full width and gives what the whole one does,
 // to the bit, and nowhere on the way in does a straight line of the backdrop step aside or change its softness at once.
-void seamless(GlesPipeline& gl) {
+void seamless(GlesPipeline& gl, double tint) {
     const std::vector<Rect> all{{0, 0, Monitor::w, Monitor::h}};
     std::vector<Rect> tiles; // too small for the slim shader
     for (i32 y = 0; y < Monitor::h; y += 60)
@@ -1118,7 +1121,7 @@ void seamless(GlesPipeline& gl) {
         for (const auto style : {Style::darkInk, Style::lightInk}) {
             const auto i = place(s, style);
             CHECK(gl.prepare(variantFor(i.lens)));
-            gl.view = {s.scale, restingLight, 1};
+            gl.view = {s.scale, restingLight, 1, tint};
             u64 differ = 0;
             int worst = 0;
             for (const Monitor* screen : {&busy, &terminal}) {
@@ -1154,12 +1157,12 @@ void seamless(GlesPipeline& gl) {
                         jump = std::max(jump, last > 1e8 ? 0 : std::abs(now - last));
                         last = now;
                     }
-                    std::printf("  %s %s: rows of text %.1f/255 in the middle, at most %.1f from one ring to the next\n", s.name, style == Style::darkInk ? "light" : "dark", middle, jump);
-                    CHECK(middle < (s.scale > 1 ? 6 : 16) && jump < 3); // the rows are 26 px apart: at 1x those are huge letters
+                    std::printf("  tint %.1f, %s %s: rows of text %.1f/255 in the middle, at most %.1f from one ring to the next\n", tint, s.name, style == Style::darkInk ? "light" : "dark", middle, jump);
+                    CHECK(middle < (s.scale > 1 ? 6 : 16) * (tint < standardTint ? 2.6 : 1) && jump < 3); // the rows are 26 px apart: at 1x those are huge letters
                 }
                 gl.release(entry.levels);
             }
-            std::printf("  %s %s: slim and whole shader differ in %llu pixels, worst %d/255\n", s.name, style == Style::darkInk ? "light" : "dark", static_cast<unsigned long long>(differ), worst);
+            std::printf("  tint %.1f, %s %s: slim and whole shader differ in %llu pixels, worst %d/255\n", tint, s.name, style == Style::darkInk ? "light" : "dark", static_cast<unsigned long long>(differ), worst);
             CHECK(differ == 0);
         }
     gl.view = {};
@@ -1325,7 +1328,7 @@ struct AccentScene {
 // Glass below a window, for one that asks for it and for a rule whose bar is transparent: it ends at the window's
 // corners, takes part in its dimming and is the same glass everywhere else.
 void belowWindow(GlesPipeline& gl) {
-    CHECK(gl.prepareCut(1) && gl.preparedCut(1) && !gl.preparedCut(0));
+    CHECK(gl.prepareCut(1) && gl.preparedCut(1) && gl.preparedCut(2) && !gl.preparedCut(0));
     constexpr i32 w = 900, h = 600;
     const auto desktop = [](int x, int y) { return noisy(x / 3, y / 3); };
     const Picture behind(w, h, desktop);
@@ -1387,6 +1390,78 @@ void belowWindow(GlesPipeline& gl) {
             CHECK(free != before && plate != before);
             gl.release(entry.levels);
         }
+    gl.view = {};
+}
+
+// The light on the rim goes around the very corner one sees: of a window with a bar at its top, and of a panel. Measured is how
+// deep below the outline the line of light lies, in the corner and along the straight edge.
+void rimInCorner(GlesPipeline& gl) {
+    constexpr i32 w = 700, h = 400;
+    const auto flat = [](int, int) { return Pixel{60, 60, 60, 255}; };
+    const Picture behind(w, h, flat);
+    const Rect all{0, 0, w, h};
+    const Region whole{&all, 1};
+    const WindowShape window{{60, 40, 640, 380}, 20, 2.8F, 1};
+    struct Case {
+        const char* name;
+        Rect box;
+        float radius, power;
+        bool follow, cut;
+    };
+    for (const auto& c : {Case{"window bar, square as before", {60, 40, 640, 166}, 0, 4, false, true}, Case{"window bar", {60, 40, 640, 166}, 0, 4, true, true},
+                          Case{"panel 26", {60, 40, 640, 380}, 26 * 1.528F * 1.5F, 3.26F, false, false}, Case{"bar capsule", {60, 40, 640, 103}, 31.5F, 2, false, false}}) {
+        Island island;
+        auto& l = island.lens;
+        l = makeLens({1, 0, 0, static_cast<Fixed>((c.box.x1 - c.box.x0) / 1.5F * unit), static_cast<Fixed>((c.box.y1 - c.box.y0) / 1.5F * unit), 0, 4 * unit, Style::lightInk}, Profile::balancedOptical, 0,
+                     {double(c.box.x0), double(c.box.y0), 1.5, 1.5}, 1.0F);
+        l.shadowPx = l.shadowDropPx = 0;
+        l.radius = c.radius;
+        l.power = c.power;
+        if (c.follow)
+            followWindow(l, window);
+        CHECK(c.follow == (l.windowCorners == 3));
+        island.paint = c.box;
+        const auto f = lensFootprint(island.paint, w, h, l);
+        island.key = {{1}, 1, 1, 1, 1, 1, f.tile, f.read};
+        CacheEntry entry;
+        StateGuard guard;
+        CHECK(gl.prepare(variantFor(l)) && fill(gl, entry, island.key, {behind.fbo, behind.texture, w, h, whole, whole}) == Result::ok);
+        const auto lit = [&](float catchlight) { // with the pointer in the corner, and without its light
+            const View view{1.5F, {-l.w / 3 + 12, -l.h / 3 + 12}, catchlight};
+            auto block = finishBlock(l, island.paint, f.tile, view, 1.0F);
+            const Picture screen(w, h, flat);
+            CHECK(gl.finishWithBlock({screen.fbo, screen.texture, w, h, {}, whole}, island, entry.levels, c.cut ? cutTo(block, island.paint, window) : block) == Result::ok);
+            return screen.read();
+        };
+        const auto on = lit(1), off = lit(0);
+        const auto gain = [&](double x, double y) { // between the four pixels around it
+            const int i = static_cast<int>(std::floor(x - 0.5)), j = static_cast<int>(std::floor(y - 0.5));
+            const double u = x - 0.5 - i, v = y - 0.5 - j;
+            const auto at = [&](int a, int b) { const auto n = static_cast<std::size_t>(b) * w + static_cast<std::size_t>(a); return double(on[n][1]) - off[n][1]; };
+            return (1 - v) * ((1 - u) * at(i, j) + u * at(i + 1, j)) + v * ((1 - u) * at(i, j + 1) + u * at(i + 1, j + 1));
+        };
+        const auto line = [&](double x, double y, double nx, double ny) { // where the light is, below the outline
+            double sum = 0, depth = 0;
+            for (double d = -2; d < 5; d += 0.1) {
+                const double g = std::max(gain(x - nx * d, y - ny * d), 0.0);
+                sum += g, depth += g * d;
+            }
+            return std::pair{sum > 0 ? depth / sum : 99, sum / 10};
+        };
+        const double r = c.cut ? window.radius : c.radius, p = c.cut ? window.power : c.power;
+        const auto edge = line(c.box.x0 + r + 6, c.box.y0, 0, -1);
+        double off_by = 0, least = 1e9;
+        for (double a = 10; a <= 80; a += 5) {
+            const double cs = std::cos(a * std::numbers::pi / 180), sn = std::sin(a * std::numbers::pi / 180), k = r / std::pow(std::pow(cs, p) + std::pow(sn, p), 1 / p);
+            const double gx = std::pow(k * cs / r, p - 1), gy = std::pow(k * sn / r, p - 1), g = std::hypot(gx, gy);
+            const auto here = line(c.box.x0 + r - k * cs, c.box.y0 + r - k * sn, -gx / g, -gy / g);
+            off_by = std::max(off_by, std::abs(here.first - edge.first));
+            least = std::min(least, here.second / edge.second);
+        }
+        std::printf("  rim light in the corner, %s: at most %.2f px from where it is along the edge, at least %.0f%% as much of it\n", c.name, off_by, 100 * least);
+        CHECK((off_by < 0.5 && least > 0.6) == (c.follow || !c.cut));
+        gl.release(entry.levels);
+    }
     gl.view = {};
 }
 
@@ -1563,20 +1638,26 @@ void windowAccent(GlesPipeline& gl) {
 
 } // namespace
 
-// Out of focus by what is asked for, evenly from nothing on, and nothing else changes.
+// What lies over a picture goes out of focus by what is asked for, evenly from nothing on. The picture itself never does.
 void defocus(GlesPipeline& gl) {
     CHECK(gl.prepare(0));
-    const auto blurred = [&](const std::function<Pixel(int, int)>& picture, float sigma) {
-        Canvas canvas(picture);
+    constexpr std::array sigmas{0.5F, 1.0F, 1.95F, 3.0F, 4.0F, 6.0F, 8.0F, 11.0F, 15.0F};
+    // `over` is the screen with what was drawn on it, and its alpha how much of that there is
+    const auto blurred = [&](const std::function<Pixel(int, int)>& over, const std::function<Pixel(int, int)>& below, float sigma) {
+        Canvas canvas(over), picture(below);
         StateGuard guard;
-        CHECK(gl.defocus({canvas.fbo, canvas.texture, W, H, everything, everything}, sigma) == Result::ok);
+        CHECK(gl.defocus({canvas.fbo, canvas.texture, W, H, everything, everything}, picture.texture, sigma) == Result::ok);
         return canvas.read();
     };
+    const auto noise = [](int x, int y) {
+        const auto n = static_cast<unsigned char>((x * 7919 + y * 104729 + x * y * 31) % 251);
+        return Pixel{n, static_cast<unsigned char>(250 - n), static_cast<unsigned char>(n / 2), 255};
+    };
     const auto edge = [](int x, int) { return x < W / 2 ? Pixel{20, 20, 20, 255} : Pixel{220, 220, 220, 255}; };
-    CHECK(blurred(edge, 0) == Canvas(edge).read());
+    CHECK(blurred(edge, noise, 0) == Canvas(edge).read());
     double last = 0;
-    for (const float sigma : {0.5F, 1.0F, 1.95F, 3.0F, 4.0F, 6.0F, 8.0F, 11.0F, 15.0F}) {
-        const auto out = blurred(edge, sigma);
+    for (const float sigma : sigmas) {
+        const auto out = blurred(edge, noise, sigma);
         // The edge's slope is the kernel. Of many rows, or the noise against banding would count far out.
         double sum = 0, mean = 0, square = 0, steepest = 0;
         const int reach = static_cast<int>(4 * sigma) + 5;
@@ -1595,9 +1676,56 @@ void defocus(GlesPipeline& gl) {
         CHECK(measured > last && std::abs(measured - sigma) < 0.12 * sigma + 0.35 && std::abs(mean - W / 2) < 0.5);
         last = measured;
     }
-    const auto plain = blurred([](int, int) { return Pixel{31, 32, 34, 255}; }, 15);
+    const auto plain = blurred([](int, int) { return Pixel{31, 32, 34, 255}; }, noise, 15);
     for (const auto& p : plain)
         CHECK(std::abs(p[0] - 31) <= 1 && std::abs(p[1] - 32) <= 1 && std::abs(p[2] - 34) <= 1 && p[3] == 255);
+
+    // Nothing was drawn over it, or something that lets half of it through: every pixel of the picture is as sharp as before
+    const auto bare = [&](int x, int y) { auto p = noise(x, y); p[3] = 0; return p; };
+    const auto inside = [](int x, int y) { return x > 100 && x < 300 && y > 100 && y < 300; };
+    for (const float sigma : sigmas) {
+        int worst = 0, apart = 0;
+        const auto untouched = blurred(bare, noise, sigma);
+        const auto through = blurred([&](int x, int y) {
+            auto p = bare(x, y);
+            if (inside(x, y))
+                p = {static_cast<unsigned char>((p[0] + 201) / 2), static_cast<unsigned char>((p[1] + 41) / 2), static_cast<unsigned char>((p[2] + 11) / 2), 128};
+            return p;
+        }, noise, sigma);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const auto want = noise(x, y), got = at(untouched, x, y), mixed = at(through, x, y);
+                for (std::size_t c = 0; c < 3; ++c)
+                    worst = std::max(worst, std::abs(got[c] - want[c]));
+                CHECK(got[3] == 255 && mixed[3] == 255);
+                if (x > 180 && x < 220 && y > 180 && y < 220)
+                    apart = std::max({apart, std::abs(mixed[0] - (want[0] + 201) / 2), std::abs(mixed[1] - (want[1] + 41) / 2), std::abs(mixed[2] - (want[2] + 11) / 2)});
+            }
+        if (worst > 0 || apart > 2)
+            std::printf("  at %.2f the picture is off by %d, and through a window by %d\n", double(sigma), worst, apart);
+        CHECK(worst <= (sigma < 1.95F) && apart <= 2); // below that the sharp screen is blended in, in its own eight bits
+    }
+
+    // The alpha begins at nothing, and fades with what was drawn
+    Canvas screen(noise), picture([](int, int) { return Pixel{200, 100, 0, 255}; });
+    const Target target{screen.fbo, screen.texture, W, H, everything, everything};
+    StateGuard guard;
+    CHECK(gl.layer(target) == Result::ok);
+    CHECK(at(screen.read(), 7, 9) == bare(7, 9));
+    const std::array<float, 4> drawn{0, 1, 0, 1};
+    glClearBufferfv(GL_COLOR, 0, drawn.data());
+    CHECK(gl.fade(target, picture.texture, 0.25F, true) == Result::ok);
+    const auto once = at(screen.read(), 7, 9);
+    CHECK(std::abs(once[0] - 50) <= 1 && std::abs(once[1] - 216) <= 1 && once[2] == 0 && std::abs(once[3] - 191) <= 1);
+    CHECK(gl.fade(target, picture.texture, 0.5F, false) == Result::ok);
+    CHECK(std::abs(at(screen.read(), 7, 9)[0] - 125) <= 1 && at(screen.read(), 7, 9)[3] == once[3]);
+    // And nothing of it is left for whoever draws next
+    std::array<GLint, 4> blend{};
+    glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
+    glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend[2]);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &blend[3]);
+    CHECK((blend == std::array<GLint, 4>{GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA}));
 }
 
 int main(int argc, char** argv) {
@@ -1620,24 +1748,28 @@ int main(int argc, char** argv) {
         auditErrors = true; // the plugin asks after setup only
         if (accentsOnly) {
             belowWindow(gl);
+            rimInCorner(gl);
             windowAccent(gl);
             return report("gl");
         }
         iprParity(gl);
-        contrast(gl);
+        for (const double tint : {0.0, 0.5, 1.0})
+            contrast(gl, tint);
         edges(gl);
         frost(gl);
         pointerOrbit(gl);
         bevelCatchlight(gl);
         rimRepaint(gl);
         rimContinuity(gl);
-        seamless(gl);
+        for (const double tint : {0.0, 0.5, 1.0})
+            seamless(gl, tint);
         scaleAnimation(gl);
         perCardOpacityFade(gl);
         lightToDark(gl);
         backdropLuma(gl);
         defocus(gl);
         belowWindow(gl);
+        rimInCorner(gl);
         windowAccent(gl);
         stateGuard(gl);
         CHECK(gl.counters.errors == 0);

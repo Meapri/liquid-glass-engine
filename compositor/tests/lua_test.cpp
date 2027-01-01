@@ -12,6 +12,8 @@ struct Fake {
     OptionsV1 options;
     Palette palette;
     bool attribution = true, adaptive = true, shading = true;
+    double tint = -1;
+    int tinted = 0;
     ToneSets sets;
     int configured = 0, painted = 0;
     Result answer = Result::ok;
@@ -60,8 +62,9 @@ int main() {
     luaHost.setAttribution = [](void* f, bool on) noexcept { static_cast<Fake*>(f)->attribution = on; };
     luaHost.setAdaptive = [](void* f, bool on) noexcept { static_cast<Fake*>(f)->adaptive = on; };
     luaHost.setShading = [](void* f, bool on) noexcept { static_cast<Fake*>(f)->shading = on; };
+    luaHost.setGlassTint = [](void* f, double v) noexcept { static_cast<Fake*>(f)->tint = v; ++static_cast<Fake*>(f)->tinted; };
     luaHost.setToneSets = [](void* f, ToneSets&& s) noexcept { static_cast<Fake*>(f)->sets = std::move(s); };
-    luaHost.stats = [](void*, Stats& s) { s.push_back({"d1", {Stat::Kind::integer, 7, {}}}); s.push_back({"mode", {Stat::Kind::text, 0, "dark"}}); s.push_back({"enabled", {Stat::Kind::boolean, 1, {}}}); };
+    luaHost.stats = [](void*, Stats& s) { s.push_back({"d1", {Stat::Kind::integer, 7, {}}}); s.push_back({"mode", {Stat::Kind::text, 0, "dark"}}); s.push_back({"enabled", {Stat::Kind::boolean, 1, {}}}); s.push_back({"glass_tint", {Stat::Kind::real, 0, {}, 0.35}}); };
 
     CHECK(run(L, "assert(lg.configure{ enabled = true, budget_mib = 16, attribution = false, adaptive = false, wallpaper_shade = false, palette = good })"));
     CHECK(fake.options.enabled == 1 && fake.options.budgetMiB == 16 && !fake.attribution && !fake.adaptive && !fake.shading && fake.painted == 1);
@@ -70,13 +73,24 @@ int main() {
     CHECK(run(L, "no(lg.configure{ tone_follows = 'bar' }) no(lg.configure{ tone_follows = { 'bar' } }) no(lg.configure{ tone_follows = { bar = 'bar' } }) no(lg.configure{ tone_follows = { a = 1 } }) no(lg.configure{ tone_follows = { [''] = 'b' } })"));
     CHECK(run(L, "local t = {} for i = 1, 17 do t['a' .. i] = 'b' end no(lg.configure{ tone_follows = t })") && fake.sets.size() == 2);
     CHECK(run(L, "assert(lg.configure{})") && fake.sets.empty());
-    CHECK(run(L, "assert(lg.configure{}) assert(lg.ready()) local s = lg.stats() assert(s.d1 == 7 and s.mode == 'dark' and s.enabled == true)"));
-    CHECK(fake.options.enabled == 0 && fake.options.budgetMiB == 32 && fake.attribution && fake.adaptive && fake.shading); // both unless told otherwise
+    CHECK(run(L, "assert(lg.configure{}) assert(lg.ready()) local s = lg.stats() assert(s.d1 == 7 and s.mode == 'dark' and s.enabled == true and s.glass_tint == 0.35)"));
+    CHECK(fake.options.enabled == 0 && fake.options.budgetMiB == 96 && fake.attribution && fake.adaptive && fake.shading); // both unless told otherwise
+    CHECK(fake.tint == 0.5);
+    // A slider says nothing but its value, and then nothing else changes.
+    CHECK(run(L, "assert(lg.configure{ enabled = true, budget_mib = 16, adaptive = false, attribution = false, wallpaper_shade = false, tone_follows = { menu = 'bar' }, glass_tint = 0.2 })") && fake.tint == 0.2);
+    for (const auto& [code, tint] : {std::pair{"assert(lg.configure{ glass_tint = 0 })", 0.0}, {"assert(lg.configure{ glass_tint = 1 })", 1.0}, {"assert(lg.configure{ glass_tint = 0.50 })", 0.5}}) {
+        const int before = fake.configured;
+        CHECK(run(L, code) && fake.tint == tint && fake.configured == before);
+        CHECK(fake.options.enabled == 1 && fake.options.budgetMiB == 16 && !fake.attribution && !fake.adaptive && !fake.shading && fake.sets == ToneSets{{"menu", "bar"}});
+    }
+    const int tinted = fake.tinted;
+    CHECK(run(L, "for _, v in ipairs{ -0.01, 1.01, 50, 0/0, 1/0, -1/0, '0.5', true, {} } do no(lg.configure{ glass_tint = v }) no(lg.configure{ enabled = true, glass_tint = v }) end"));
+    CHECK(run(L, "no(lg.configure{ glass_tint = 0.5, adaptive = 1 })") && fake.tinted == tinted && fake.tint == 0.5);
     const int configured = fake.configured, painted = fake.painted;
     CHECK(run(L, R"(
         no(lg.configure()) no(lg.configure(1)) no(lg.configure({}, {}))
         no(lg.configure{ enabeld = true }) no(lg.configure{ enabled = 1 }) no(lg.configure{ adaptive = 1 }) no(lg.configure{ wallpaper_shade = .2 }) no(lg.configure{ [1] = true })
-        for _, v in ipairs{ 0, 33, 1.5, -1, math.maxinteger, "16" } do no(lg.configure{ budget_mib = v }) end
+        for _, v in ipairs{ 0, 129, 1.5, -1, math.maxinteger, "16" } do no(lg.configure{ budget_mib = v }) end
         no(lg.configure{ enabled = true, palette = with(good, "revision", 42) })
         for _, v in ipairs{ "#12345", "red", 5, {} } do no(lg.set_palette(with(good, "light", with(light, "rim", v)))) end
         for _, v in ipairs{ { 1, 2 }, { .1, .1, 0/0 }, { .1, .1, "x" }, 3 } do no(lg.set_palette(with(good, "dark", with(dark, "sigma", v)))) end

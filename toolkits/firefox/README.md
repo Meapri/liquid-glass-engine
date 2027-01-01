@@ -40,6 +40,8 @@ if M.active and lg.set_window_rules then
 end
 ```
 
+With `inset = 0` and `radius = 0` the upper corners of the bar are those of the window, whatever Hyprland's `rounding` and `rounding_power` are, and square in a maximized one.
+
 `set_window_rules` replaces all rules. If you have others, add this entry to that table instead of calling it twice. It takes the place of a `chroma_key` rule for Firefox: keep only one of the two.
 
 **3.** `hyprctl reload`, then restart Firefox.

@@ -280,6 +280,8 @@ struct Reveal {
     struct Backdrop {
         SP<Render::IFramebuffer> picture; // the screen before its first window, for the time of one frame
         double over{};                    // how much of it still lies over the windows
+        bool layered{};                   // what comes on top goes out of focus, until Defocus: the screen's alpha says where it is
+        bool first{true};                 // no other such pass of this frame below it, as for a special workspace
     };
     PHLMONITORREF monitor;
     bool leaving{};                // into the lock
@@ -287,13 +289,14 @@ struct Reveal {
     CHyprSignalListener lifting;   // until its first commit after the lock, which begins to clear it
     bool lifted{};
     bool rehearsed{};
+    bool resting{}; // the first frame draws the windows where they will end up
     std::optional<Time::steady_tp> began;
     std::vector<PHLWINDOWREF> windows;
     double out{}; // how far the outermost of them reaches
     reveal::Pose pose{reveal::pose(0.0, 0.0)};
     bool stacking{}; // Hyprland is queueing this monitor's windows
-    bool focused{};  // or not any more, in this frame
     std::shared_ptr<Backdrop> backdrop;
+    std::shared_ptr<Backdrop> behind; // the first of this frame, on a way into the lock: what stays in focus
     // The first frame is still behind the curtain. All of it is drawn, so that its buffers are there when it counts.
     [[nodiscard]] bool drawn() const { return pose.alpha > 0.0 || !rehearsed; }
     [[nodiscard]] bool moving() const { return began && (!leaving || pose.alpha > 0.0); }
@@ -338,6 +341,7 @@ class Host {
     bool bare{};      // the frame of a relock has nothing below it yet
     Counts counts;
     bool enabled{}, strict{}, attribution{true}, adaptive{true}, shading{true};
+    double tint{standardTint}; // of all glass, see resolveGlass()
     std::vector<std::unique_ptr<Wallpaper>> wallpapers;
     std::vector<LumaRead::Cell> paperCells; // the parts of the one looked at last
     bool veiling{}; // the shade is being queued
@@ -448,6 +452,7 @@ class Host {
     const Binding* leaderOf(const Binding&) const;
     ToneHome homeOf(const Binding&) const; // where its backdrop does not decide
     void setToneSets(ToneSets&&);
+    void setGlassTint(double);
     void changed(Binding&, AdaptiveTone::Change);
     void collect(u64 patience = 0);
     std::optional<float> lookAhead(const Binding&, const std::vector<Card>&, const std::vector<ProfileBinding>&);
@@ -488,11 +493,13 @@ class Host {
     bool harmless(IPassElement&) const;
     Reveal* revealOn(const PHLMONITOR&) const;
     void advance(Reveal&, const PHLMONITOR&);
+    void grow(Reveal&);
+    bool unblurred(const PHLWINDOW&) const;
     void settle(Reveal&);
     void settleAll();
     void stack(const Event::SRenderStageEvent&);
     bool seen(IPassElement&) const;
-    float defocus(IPassElement&) const;
+    UP<IPassElement> defocus(IPassElement&) const;
 
     // control
     Result configure(const OptionsV1&);
@@ -552,6 +559,21 @@ class WindowAccentOverlay final : public IPassElement {
     CBox bounds_;
 };
 
+// What is being drawn to, for our own GL. All of it that is drawn in this frame.
+struct Drawn : Target {
+    std::vector<Rect> rects;
+};
+std::unique_ptr<Drawn> targetOf(Render::CRenderContext& ctx) {
+    auto* const fb = ctx.m_data.currentFB ? dynamic_cast<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get()) : nullptr;
+    const auto texture = fb ? fb->getTexture() : nullptr;
+    if (!texture || ctx.m_data.damage.empty())
+        return nullptr;
+    auto out = std::make_unique<Drawn>();
+    fillRects(ctx.m_data.damage, out->rects);
+    static_cast<Target&>(*out) = {fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y), out->rects, out->rects};
+    return out;
+}
+
 // Stands below and above all windows of a monitor. Below, it keeps the screen as
 // it is. Above, it lays that over the windows, which are drawn as they will stay:
 // together a cross-fade from the bare screen to the finished one, in which
@@ -594,12 +616,25 @@ class Fade final : public IPassElement {
         }
         g_pHyprOpenGL->blend(blended);
         backdrop_->picture = picture;
+        if (backdrop_->layered && backdrop_->first)
+            if (const auto target = targetOf(ctx)) {
+                StateGuard guard;
+                backdrop_->layered = host && host->gl.layer(*target) == Result::ok;
+            }
     }
 
     void lay(Render::CRenderContext& ctx) const {
-        const auto picture = std::exchange(backdrop_->picture, nullptr);
+        const auto picture = backdrop_->picture;
+        if (!backdrop_->layered || !backdrop_->first)
+            backdrop_->picture = nullptr;
         if (!picture || ctx.m_data.damage.empty())
             return;
+        if (backdrop_->layered)
+            if (const auto target = targetOf(ctx)) {
+                StateGuard guard;
+                if (host && host->gl.fade(*target, picture->getTexture()->m_texID, static_cast<float>(backdrop_->over), backdrop_->first) == Result::ok)
+                    return;
+            }
         const auto state = ctx.saveDrawState();
         ctx.m_data.renderModif = {};
         ctx.m_data.clipBox = {};
@@ -614,19 +649,18 @@ class Fade final : public IPassElement {
     }
 };
 
-// Right below os-lock's cover: the desktop, all of it, out of focus on its way back.
+// Right below os-lock's cover: the windows and the bar out of focus on their way back. The wallpaper stays as it is. It is the
+// lock screen's, too, and going out of focus and back again it would only waver.
 class Defocus final : public IPassElement {
   public:
-    explicit Defocus(float sigma) : sigma_(sigma) {}
+    Defocus(std::shared_ptr<Reveal::Backdrop> behind, float sigma) : behind_(std::move(behind)), sigma_(sigma) {}
     std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
-        auto* const fb = ctx.m_data.currentFB ? dynamic_cast<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get()) : nullptr;
-        const auto texture = fb ? fb->getTexture() : nullptr;
-        if (!host || !texture || ctx.m_data.damage.empty())
+        const auto picture = std::exchange(behind_->picture, nullptr);
+        const auto target = picture && behind_->layered ? targetOf(ctx) : nullptr;
+        if (!host || !target)
             return {};
-        std::vector<Rect> rects;
-        fillRects(ctx.m_data.damage, rects);
         StateGuard guard;
-        if (host->gl.defocus({fb->getFBID(), texture->m_texID, static_cast<i32>(fb->m_size.x), static_cast<i32>(fb->m_size.y), rects, rects}, sigma_) != Result::ok)
+        if (host->gl.defocus(*target, picture->getTexture()->m_texID, sigma_) != Result::ok)
             ++host->counts.fillFailures;
         return {};
     }
@@ -638,6 +672,7 @@ class Defocus final : public IPassElement {
     bool disableSimplification(Render::CRenderContext&) override { return true; }
 
   private:
+    std::shared_ptr<Reveal::Backdrop> behind_;
     float sigma_;
 };
 
@@ -684,10 +719,8 @@ void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
     if (host && !host->reveals.empty() && element && pass == &g_pHyprRenderer->context().m_pass) {
         if (!host->seen(*element))
             return;
-        if (const float sigma = host->defocus(*element); sigma > 0.0F) {
-            UP<IPassElement> lens = makeUnique<Defocus>(sigma);
+        if (UP<IPassElement> lens = host->defocus(*element))
             original(pass, std::move(lens));
-        }
     }
     if (!host || !host->journaling() || !element) {
         original(pass, std::move(element));
@@ -1065,7 +1098,7 @@ const Binding* Host::leaderOf(const Binding& b) const {
 
 ToneHome Host::homeOf(const Binding& b) const {
     const auto* const leader = leaderOf(b);
-    return {leader && leader->tone.light(), true};
+    return {leader && leader->tone.light(), leader != nullptr};
 }
 
 void Host::setToneSets(ToneSets&& next) {
@@ -1148,7 +1181,7 @@ std::optional<float> Host::lookAhead(const Binding& b, const std::vector<Card>& 
         const auto f = lensFootprint(paint, screen.x1, screen.y1, lens);
         const SampleKey key{{b.id}, card.id, 0, 0, 0, 2, f.tile, f.read};
         CacheEntry entry; // the pool keeps its textures for the frame that follows
-        if (fill(gl, entry, key, target) == Result::ok && gl.sampleLuma(key, paint, entry.levels.quarter))
+        if (fill(gl, entry, key, target) == Result::ok && gl.sampleLuma(key, paint, entry.levels.coarse))
             areas.emplace_back(card.id, paint.area());
         gl.release(entry.levels);
     }
@@ -1223,6 +1256,16 @@ void Host::setAdaptive(bool on) {
         damageCards(*b);
     }
     rearm();
+}
+
+// The finish alone: what is behind the glass has not changed, so nothing is captured or measured again.
+void Host::setGlassTint(double next) {
+    if (!validTint(next) || std::exchange(tint, next) == next)
+        return;
+    for (auto& [id, b] : bindings)
+        damageCards(*b);
+    for (auto& [window, a] : accents)
+        damageCards(a->b);
 }
 
 // ---- protocol ------------------------------------------------------------
@@ -1350,7 +1393,7 @@ void Host::conceal(const PHLWINDOW& w) {
 u64 Host::held(const Binding& b) {
     u64 bytes = 0;
     for (const auto& [key, state] : b.cards)
-        bytes += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+        bytes += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
     return bytes;
 }
 
@@ -1807,6 +1850,8 @@ void Host::stage(const Event::SRenderStageEvent& event) {
             laying.reset();
             if (auto* const reveal = revealOn(event.monitor)) {
                 reveal->rehearsed = true;
+                if (std::exchange(reveal->resting, false))
+                    grow(*reveal);
                 if (reveal->moving()) {
                     ++counts.framesRequested;
                     event.monitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_ANIMATION);
@@ -1918,13 +1963,13 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
         Island island;
         island.lens = makeLens(card, b.scene->profiles[i], b.scene->palette, map, opacity);
         if (p->shape) // the shadow would fall on the rest of the window
-            island.lens.shadowPx = island.lens.shadowDropPx = 0;
+            island.lens.shadowPx = island.lens.shadowDropPx = 0, followWindow(island.lens, *p->shape);
         island.paint = paintBox(island.lens, screen);
         if (p->shape)
             island.paint = island.paint.clip(p->shape->box);
         const auto f = lensFootprint(island.paint, screen.x1, screen.y1, island.lens);
         island.key = {{b.id}, card.id, o.epoch, 0, 0, 2, f.tile, f.read};
-        View view{map.scale(), restingLight};
+        View view{.scale = map.scale(), .tint = tint};
         const auto state = b.cards.find({p->monitor, card.id});
         if (state != b.cards.end() && state->second.light)
             view.light = *state->second.light;
@@ -2175,7 +2220,7 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             if (result == Result::ok) {
                 gl.pool.pin(island.entry->levels.lease);
                 if (b.tone.active() && !accent) // here and nowhere else: no new pyramid, no measurement
-                    measured = gl.sampleLuma(island.key, cardBox(island.lens, {0, 0, target.width, target.height}), island.entry->levels.quarter) || measured;
+                    measured = gl.sampleLuma(island.key, cardBox(island.lens, {0, 0, target.width, target.height}), island.entry->levels.coarse) || measured;
             } else
                 ++(result == Result::unavailable ? counts.coverageFailures : counts.fillFailures);
         }
@@ -2266,7 +2311,7 @@ u64 Host::accentBytes() const {
     u64 bytes = 0;
     for (const auto& [window, a] : accents) {
         for (const auto& [key, state] : a->b.cards)
-            bytes += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+            bytes += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
         for (const auto& [key, glass] : a->glass)
             bytes += glass.texture.bytes();
     }
@@ -2285,12 +2330,12 @@ void Host::grant(MONITORID monitor) {
         if (b->guest)
             for (const auto& [key, state] : b->cards)
                 if (key.first != monitor) // on the other monitors
-                    windows += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+                    windows += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
     }
     for (const auto& [window, a] : accents) {
         for (const auto& [key, state] : a->b.cards)
             if (key.first != monitor)
-                accented += Pool::cost(state.entry.levels.half.width * 2ULL, state.entry.levels.half.height * 2ULL);
+                accented += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
         for (const auto& [key, glass] : a->glass)
             if (key.first != monitor)
                 accented += glass.texture.bytes();
@@ -2387,8 +2432,7 @@ bool Host::followRules() {
     if (on) {
         g_pHyprOpenGL->makeEGLCurrent();
         StateGuard guard;
-        const auto below = [](const auto& rule) { return std::ranges::contains(rule.regions, AccentMode::alpha, &WindowRegion::mode); };
-        if (!gl.prepareAccent() || (std::ranges::any_of(rules, below) && !gl.prepareCut(1))) {
+        if (!gl.prepareAccent() || !gl.prepareCut(1)) {
             Log::logger->log(Log::ERR, "[lumen-glass] window accent shader: {}", gl.error());
             on = false;
         }
@@ -2545,10 +2589,11 @@ std::shared_ptr<Plane> Host::accentPlane(CSurfacePassElement& first, const Rende
         island.lens.w = static_cast<float>(r.box.x1 - r.box.x0);
         island.lens.h = static_cast<float>(r.box.y1 - r.box.y0);
         island.lens.shadowPx = island.lens.shadowDropPx = 0; // it would fall on the rest of the window
+        followWindow(island.lens, *p->shape);
         island.paint = r.box.clip(screen);
         const auto f = lensFootprint(island.paint, screen.x1, screen.y1, island.lens);
         island.key = {{a->b.id}, id, o.epoch, 0, 0, 2, f.tile, f.read};
-        View view{m->m_scale, restingLight};
+        View view{.scale = m->m_scale, .tint = tint};
         const auto state = a->b.cards.find({p->monitor, id});
         if (state != a->b.cards.end() && state->second.light)
             view.light = *state->second.light;
@@ -2559,6 +2604,8 @@ std::shared_ptr<Plane> Host::accentPlane(CSurfacePassElement& first, const Rende
                                        : finishBlock(island.lens, palettes.active(), island.paint, f.tile, view));
         if (p->below(i))
             p->blocks.back() = cutTo(p->blocks.back(), island.paint, *p->shape);
+        else if (island.lens.windowCorners) // drawAccent() cuts it, but only this shader knows these corners
+            p->blocks.back() = cutTo(p->blocks.back(), island.paint, {island.paint});
         p->islands.push_back(island);
     }
     return p;
@@ -2641,7 +2688,7 @@ void Host::overlay(Render::CRenderContext& ctx, Plane& p) {
         block.v[AccentBlock::windowBox] = block.v[AccentBlock::content];
         block.v[AccentBlock::cut] = {shape.radius, shape.power, opacity, shape.light};
         block.v[AccentBlock::style] = {region.edge == Edge::left ? 1.0F : region.edge == Edge::right ? 2.0F : 0.0F,
-                                       picture->m_type == Render::TEXTURE_RGBX || picture->m_opaque ? 1.0F : 0.0F, 0, m->m_scale};
+                                       picture->m_type == Render::TEXTURE_RGBX || picture->m_opaque ? 1.0F : 0.0F, static_cast<float>(l.windowCorners), m->m_scale};
         block.v[AccentBlock::glassAt] = {x(island.paint.x0), y(island.paint.y0), 1.5F, 0.12F};
         block.v[AccentBlock::ink] = {p.darkMix ? *p.darkMix : palettes.active().isLight ? 0.0F : 1.0F, data.fadeAlpha > 0 ? opacity / data.fadeAlpha : 0.0F, data.fadeAlpha, 0};
         if (live && a->probe) {
@@ -2766,14 +2813,24 @@ void Host::gather(const PHLMONITOR& m, bool leaving) {
         const auto reach = [](double low, double size, double at, double half) { return std::max(at - low, low + size - at) / half; };
         reveal->out = std::max({reveal->out, reach(box.x, box.w, middle.x, m->m_size.x / 2.0), reach(box.y, box.h, middle.y, m->m_size.y / 2.0)});
         reveal->windows.emplace_back(w);
-        w->effects().transformers()->emplace<Growing>();
+        reveal->resting = reveal->resting || (!leaving && (speaks(w) || (accenting && ruleFor(w))));
     }
-    for (std::size_t i = 0; reveal && i < reveal->windows.size(); ++i)
-        if (const auto w = reveal->windows[i].lock())
+    if (reveal && !reveal->resting)
+        grow(*reveal);
+}
+
+// From now on they are drawn as pictures. A picture shows glass, but only the glass there is: none can be made in it,
+// since what lies behind the window is not there. So with glass on a window the first frame, which nobody sees, draws
+// them all without this, at their place, and every glass is made from what will be behind it in the end.
+void Host::grow(Reveal& r) {
+    for (std::size_t i = 0; i < r.windows.size(); ++i)
+        if (const auto w = r.windows[i].lock()) {
+            w->effects().transformers()->emplace<Growing>();
             if (auto* const picture = growing(w)) {
-                picture->before = reveal->windows.size() - 1 - i;
-                picture->scale = reveal->pose.scale;
+                picture->before = r.windows.size() - 1 - i;
+                picture->scale = r.pose.scale;
             }
+        }
 }
 
 Reveal* Host::revealOn(const PHLMONITOR& m) const {
@@ -2783,6 +2840,7 @@ Reveal* Host::revealOn(const PHLMONITOR& m) const {
 
 void Host::advance(Reveal& r, const PHLMONITOR& m) {
     m->m_solitaryClient.reset(); // a fullscreen window does not cover the screen yet
+    r.behind.reset();
     const auto curtain = r.curtain.lock();
     if (!r.lifted && curtain && curtain->mapped())
         return;
@@ -2840,9 +2898,12 @@ void Host::stack(const Event::SRenderStageEvent& event) {
     };
     if (event.stage == RENDER_PRE_WINDOWS && !reveal->stacking) {
         reveal->stacking = true;
-        reveal->focused = true;
         if (reveal->pose.alpha < 1.0 && reveal->drawn()) {
-            reveal->backdrop = std::make_shared<Reveal::Backdrop>(nullptr, 1.0 - reveal->pose.alpha);
+            // Only if the curtain comes as well, which ends it
+            const bool layered = reveal->leaving && reveal->pose.defocus > 0.0 && curtainOn(event.monitor);
+            reveal->backdrop = std::make_shared<Reveal::Backdrop>(nullptr, 1.0 - reveal->pose.alpha, layered, !reveal->behind);
+            if (layered && !reveal->behind)
+                reveal->behind = reveal->backdrop;
             add(false);
         }
     } else if (event.stage == RENDER_POST_WINDOWS) {
@@ -2851,6 +2912,18 @@ void Host::stack(const Event::SRenderStageEvent& event) {
         reveal->backdrop.reset();
         reveal->stacking = false;
     }
+}
+
+// Its picture has glass below it, in place of Hyprland's blur, as the window itself has at rest: see hkAdd and lastMoment.
+bool Host::unblurred(const PHLWINDOW& w) const {
+    if (speaks(w))
+        return true;
+    const auto it = accents.find(w.get());
+    return it != accents.end() && std::ranges::any_of(it->second->b.cards, [&](const auto& kv) {
+        const auto i = kv.first.second - 1; // as in accentPlane
+        const auto& regions = it->second->rule->regions;
+        return i < regions.size() && regions[i].mode == AccentMode::alpha && gl.pool.valid(kv.second.entry.levels.lease);
+    });
 }
 
 // Blur and popups are not part of a window's picture, so they follow it here.
@@ -2869,7 +2942,7 @@ bool Host::seen(IPassElement& element) const {
     if (element.type() == EK_TRANSFORMED_WINDOW) {
         auto& window = static_cast<CTransformedWindowPassElement&>(element).m_data;
         window.blurA *= static_cast<float>(reveal->pose.blur);
-        window.blur = window.blur && (reveal->pose.blur > 0.0 || !reveal->rehearsed);
+        window.blur = window.blur && (reveal->pose.blur > 0.0 || !reveal->rehearsed) && !unblurred(w);
     } else if (element.type() == EK_SURFACE) {
         auto& popup = static_cast<CSurfacePassElement&>(element).m_data;
         const auto middle = w->getFullWindowBoundingBox().middle();
@@ -2878,17 +2951,20 @@ bool Host::seen(IPassElement& element) const {
     return true;
 }
 
-// How far what is below this element is out of focus, in pixels: once a frame, below os-lock's cover. While the windows fade
-// all of the monitor is damaged, so all of it is there to be blurred.
-float Host::defocus(IPassElement& element) const {
+// Once a frame, below os-lock's cover. While the windows fade all of the monitor is damaged, so all of it is there to be blurred.
+UP<IPassElement> Host::defocus(IPassElement& element) const {
     if (element.type() != EK_SURFACE || std::strcmp(element.passName(), "CSurfacePassElement"))
-        return 0.0F;
+        return {};
     const auto m = g_pHyprRenderer->context().m_data.pMonitor.lock();
     auto* const reveal = revealOn(m);
     const auto& layer = static_cast<CSurfacePassElement&>(element).m_data.pLS;
-    if (!reveal || !reveal->leaving || !layer || layer->m_namespace != curtainName || !std::exchange(reveal->focused, false))
-        return 0.0F;
-    return reveal->pose.alpha < 1.0 && reveal->pose.alpha > 0.0 ? static_cast<float>(reveal->pose.defocus * m->m_scale) : 0.0F;
+    if (!reveal || !reveal->behind)
+        return {};
+    if (layer && layer->m_namespace == curtainName)
+        return makeUnique<Defocus>(std::exchange(reveal->behind, nullptr), static_cast<float>(reveal->pose.defocus * m->m_scale));
+    // Hyprland's own blur takes the alpha below it along, which is not a picture's now. Nobody sees that it is missing.
+    static_cast<CSurfacePassElement&>(element).m_data.blur = false;
+    return {};
 }
 
 // ---- control -------------------------------------------------------------
@@ -3007,6 +3083,7 @@ void Host::stats(Stats& out) {
     t("mode", palettes.active().isLight ? "light" : "dark");
     out.push_back({"enabled", {Stat::Kind::boolean, enabled, {}}});
     out.push_back({"adaptive", {Stat::Kind::boolean, adaptive, {}}});
+    out.push_back({"glass_tint", {Stat::Kind::real, 0, {}, tint}});
 }
 
 void Host::shutdown() {
@@ -3231,6 +3308,7 @@ void start() {
     luaHost.setAttribution = setAttribution;
     luaHost.setAdaptive = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setAdaptive(on); };
     luaHost.setShading = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setShading(on); };
+    luaHost.setGlassTint = [](void* h, double tint) noexcept { static_cast<Host*>(h)->setGlassTint(tint); };
     luaHost.setToneSets = [](void* h, ToneSets&& sets) noexcept { static_cast<Host*>(h)->setToneSets(std::move(sets)); };
     luaHost.stats = [](void* h, Stats& out) { static_cast<Host*>(h)->stats(out); };
     for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette}, {"set_window_rules", &lua::set_window_rules},

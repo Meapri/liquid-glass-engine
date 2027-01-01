@@ -97,7 +97,7 @@ void footprints() {
         CHECK(f.tile.x0 <= f.paint.x0 - pad && f.tile.x1 >= f.paint.x1 + pad && f.tile.x0 > f.paint.x0 - pad - 4);
         CHECK(f.read == f.tile.clip({0, 0, w, h}));
         const u64 bytes = Pool::cost(u64(f.tile.x1 - f.tile.x0), u64(f.tile.y1 - f.tile.y0));
-        CHECK(bytes >= f.texels() * 4 && bytes <= f.texels() * 4 + f.tile.area() / 11); // the mips add a third of the quarter level
+        CHECK(bytes >= f.texels() * 4 && bytes <= f.texels() * 4 + f.tile.area() * 4 / 11); // the mips add a third of the coarse level
     }
     CHECK(footprint({0, 0, 9, 9}, 100, 100, maxDisplacement + 1).tile.empty());
     CHECK(footprint({0, 0, 9, 9}, 0, 100, 5).tile.empty());
@@ -169,14 +169,15 @@ void uiuiParity() {
         same(b.refraction, g.p[0]);
         same(b.outerAndBlur, g.p[1], {false, false, false, true});
         same(b.blurDistances, g.p[2]);
-        same(b.blurFill, g.p[4], {true, true, true, false});
+        const float fill[4]{2 * g.p[4][0], g.p[4][1], g.p[4][2], g.p[4][3]}; // printed for a source at half scale, and ours is of every pixel
+        same(b.blurFill, fill);
         for (u32 i = 0; i < 3; ++i) {
-            if (g.dark)
-                same(b.faceMatrix + i, g.p[5 + i]);
+            same(b.faceMatrix + i, g.p[5 + i]);
             same(b.bleedMatrix + i, g.p[9 + i]);
         }
-        same(b.faceAndClamp, g.p[8], {false, g.dark, true, true}); // ours: ceiling of dark glass, blur base, plate
-        same(b.bleedParams, g.p[12], {g.p[12][3] == 0, false, false, false}); // a small card has none of it, whatever its length
+        same(b.faceAndClamp, g.p[8], {false, false, true, true}); // ours: blur base, plate
+        const float bleed[4]{g.p[12][0], g.p[12][1], 2 * g.p[12][2], g.p[12][3]};
+        same(b.bleedParams, bleed, {g.p[12][3] == 0, false, false, false}); // a small card has none of it, whatever its length
         same(b.bleedBand, g.p[13]);
         same(b.rimGeometry, g.p[15]);
         CHECK(b.v[b.dispersion] == Row{}); // UiUi keeps the prism for its lifted lens
@@ -199,7 +200,7 @@ void blurRamp() {
                 const auto b = finishBlock(makeLens(card(1, 0, 0, side * 2, side, 5, 4, dark ? Style::lightInk : Style::darkInk), Profile::balancedOptical, 0, {0, 0, scale, scale}, 1),
                                            defaultPalette(), {0, 0, 1, 1}, {}, {scale});
                 const float bevel = std::min(static_cast<float>(side) / 80, 1.0F), rim = b.v[b.contour][0], depth = b.v[b.contour][1];
-                CHECK(std::abs(rim - 1.4F * bevel * scale) < 1e-4F && std::abs(b.v[b.blurFill][0] - 5 * scale) < 1e-4F);
+                CHECK(std::abs(rim - 2.8F * bevel * scale) < 1e-4F && std::abs(b.v[b.blurFill][0] - 16 * scale) < 1e-4F);
                 CHECK(std::abs(depth - std::min(44 * bevel, 0.5F * static_cast<float>(side))) < 1e-4F && depth >= b.v[b.refraction][1]);
                 const auto& w = b.v[b.blurWidths];
                 CHECK(w[0] >= w[1] && w[1] == w[2] && w[2] == w[3] && w[3] * b.v[b.outerAndBlur][3] >= rim - 1e-4F && w[0] * b.v[b.outerAndBlur][3] <= b.v[b.blurFill][0]);
@@ -272,23 +273,23 @@ void geometry() {
 struct FakeGpu final : Pipeline, Pool::Backend {
     Pool pool{*this};
     u32 names = 0;
-    int live = 0, halves = 0, quarters = 0;
-    bool failCreate = false, failQuarter = false, refill = false;
+    int live = 0, captures = 0, reductions = 0;
+    bool failCreate = false, failCoarse = false, refill = false;
     bool refillable(const SampleKey&, const Pyramid& p) const noexcept override { return refill && pool.valid(p.lease); }
     bool create(u32 w, u32 h, Pyramid& p) noexcept override {
         if (failCreate)
             return false;
-        p.half = {++names, ++names, w / 2, h / 2};
-        p.quarter = {++names, ++names, w / 4, h / 4};
+        p.fine = {++names, ++names, w, h};
+        p.coarse = {++names, ++names, w / 2, h / 2};
         ++live;
         return true;
     }
-    void destroy(Pyramid& p) noexcept override { live -= p.half.fbo != 0; p = {}; }
+    void destroy(Pyramid& p) noexcept override { live -= p.fine.fbo != 0; p = {}; }
     Result reserve(const SampleKey& k, Pyramid& p) noexcept override {
         return pool.reserve(u32(k.tile.x1 - k.tile.x0), u32(k.tile.y1 - k.tile.y0), p);
     }
-    Result downHalf(const Target&, const SampleKey&, const Level&) noexcept override { ++halves; return Result::ok; }
-    Result downQuarter(const Level&, const Level&) noexcept override { ++quarters; return failQuarter ? Result::unavailable : Result::ok; }
+    Result capture(const Target&, const SampleKey&, const Level&) noexcept override { ++captures; return Result::ok; }
+    Result reduce(const Level&, const Level&) noexcept override { ++reductions; return failCoarse ? Result::unavailable : Result::ok; }
     void release(Pyramid& p) noexcept override { pool.release(p); }
     Result finish(const Target&, const Island&, const Pyramid&) noexcept override { return Result::ok; }
     void loseContext() noexcept override { pool.forget(); }
@@ -306,7 +307,7 @@ void planning() {
         return plan(entry, key, f.paint, {below, repair}, visible, changed);
     };
     CHECK(step(none, none).work == Work::rebuildAndFinish); // cold
-    CHECK(fill(gpu, entry, key, {0, 0, 0, 0, partial, {}}) == Result::unavailable && gpu.halves == 0 && entry.dirty);
+    CHECK(fill(gpu, entry, key, {0, 0, 0, 0, partial, {}}) == Result::unavailable && gpu.captures == 0 && entry.dirty);
     CHECK(fill(gpu, entry, key, {0, 0, 0, 0, split, {}}) == Result::ok && !entry.dirty);
     CHECK(step(none, none).work == Work::skip);
     CHECK(step(far, far).work == Work::skip);
@@ -320,9 +321,9 @@ void planning() {
     CHECK(step(none, none, false).work == Work::skip && entry.dirty); // hidden: missed damage
     CHECK(fill(gpu, entry, key, {0, 0, 0, 0, all, {}}) == Result::ok);
     const auto before = entry.levels.lease;
-    gpu.failQuarter = true;
+    gpu.failCoarse = true;
     CHECK(fill(gpu, entry, key, {0, 0, 0, 0, all, {}}) != Result::ok && entry.dirty && entry.levels.lease == before);
-    gpu.failQuarter = false;
+    gpu.failCoarse = false;
     CHECK(fill(gpu, entry, key, {0, 0, 0, 0, all, {}}) == Result::ok);
     for (auto change : {+[](SampleKey& k) { ++k.outputEpoch; }, +[](SampleKey& k) { ++k.planeEpoch; }, +[](SampleKey& k) { ++k.formatEpoch; }}) {
         auto copy = entry;
@@ -335,10 +336,10 @@ void planning() {
         gpu.refill = true;
         const auto lease = entry.levels.lease;
         CHECK(fill(gpu, entry, key, {0, 0, 0, 0, all, {}}) == Result::ok && entry.levels.lease == lease && !entry.dirty);
-        gpu.failQuarter = true;
+        gpu.failCoarse = true;
         CHECK(fill(gpu, entry, key, {0, 0, 0, 0, all, {}}) != Result::ok && entry.levels.lease == lease && entry.dirty);
         CHECK(fill(gpu, entry, key, {0, 0, 0, 0, partial, {}}) == Result::unavailable);
-        gpu.failQuarter = gpu.refill = false;
+        gpu.failCoarse = gpu.refill = false;
         CHECK(fill(gpu, entry, key, {0, 0, 0, 0, all, {}}) == Result::ok && entry.levels.lease != lease);
     }
     // Steady rebuilds of one size swap two slots and allocate nothing.
@@ -356,11 +357,11 @@ void planning() {
 void pool() {
     FakeGpu gpu;
     auto& p = gpu.pool;
-    CHECK(p.limit() == 32ULL << 20);
+    CHECK(p.limit() == 128ULL << 20);
     p.setLimit(1ULL << 40);
-    CHECK(p.limit() == 32ULL << 20); // hard ceiling
+    CHECK(p.limit() == 128ULL << 20); // hard ceiling
     std::vector<Pyramid> held(40);
-    for (auto& h : held) { // 1024x1024 tiles: 4/3 MiB each
+    for (auto& h : held) { // 1024x1024 tiles: 16/3 MiB each
         p.beginFrame();
         CHECK(p.reserve(1024, 1024, h) == Result::ok);
         CHECK(p.bytes() <= p.limit());
@@ -377,10 +378,10 @@ void pool() {
     CHECK(p.reserve(1024, 1024, extra) == Result::ok && p.valid(held[16].lease) && !p.valid(held[17].lease));
     CHECK(p.reserve(8192, 8192, extra) == Result::overBudget);
     CHECK(p.reserve(10, 12, extra) == Result::invalid && p.reserve(0, 4, extra) == Result::invalid);
-    p.setLimit(2ULL << 20);
+    p.setLimit(8ULL << 20);
     p.beginFrame();
-    p.setLimit(2ULL << 20);
-    CHECK(p.bytes() <= 2ULL << 20);
+    p.setLimit(8ULL << 20);
+    CHECK(p.bytes() <= 8ULL << 20);
     gpu.failCreate = true;
     CHECK(p.reserve(64, 64, extra) == Result::unavailable && !extra.lease);
     gpu.failCreate = false;
@@ -598,7 +599,7 @@ void blocks() {
     const auto day = finishBlock(l, palette, f.paint, f.tile, {});
     l.style = Style::lightInk;
     const auto night = finishBlock(l, palette, f.paint, f.tile, {});
-    CHECK(day.v[day.faceAndClamp][1] == 0.94F && night.v[day.faceAndClamp][1] == 0.6F); // by ink, not by palette mode
+    CHECK(day.v[day.faceAndClamp][1] == 0.94F && night.v[day.faceAndClamp][1] == 0.35F); // by ink, not by palette mode
     CHECK(day.v[day.frame][2] == 1 && plateBlock(day).v[day.frame][2] == -1);
     // Colorless: every matrix row keeps gray gray, and no palette color arrives.
     for (const auto& b : {day, night})
@@ -610,7 +611,7 @@ void blocks() {
     CHECK(finishBlock(l, legacy, f.paint, f.tile, {}) == night);
     OptionsV1 o;
     CHECK(!invalidReason(o));
-    o.budgetMiB = 33;
+    o.budgetMiB = 129;
     CHECK(invalidReason(o));
 }
 
@@ -660,15 +661,15 @@ void adaptiveTone() {
                 t.settle(150);
                 CHECK(t.light() == AdaptiveTone::first(wallpaper, system).light);
             }
-    { // a panel has white ink unless it is over paper, and one of a set the ink of its set as long as that can be read
+    { // one of a set has the ink of its set as long as that can be read
         const auto member = [](bool light) { return ToneHome{light, true}; };
         for (const auto& [set, luma, light] : {std::tuple{true, 0.39F, true}, {true, 0.37F, false}, {true, 1.0F, true}, {false, 0.76F, false}, {false, 0.77F, true}, {false, 0.0F, false}})
             CHECK(AdaptiveTone::first(luma, member(set)).light == light);
-        AdaptiveTone alone;
-        alone.activate(member(false));
-        CHECK(!alone.light() && alone.darkMix(0) == 1 && alone.sample(0.74F, 0) == C::resolved && !alone.light());
-        CHECK(alone.sample(0.77F, 10) == C::none && alone.sample(0.77F, 20) == C::flipped && alone.light());
-        CHECK(alone.sample(0.73F, 400) == C::none && !alone.deadline() && alone.sample(0.71F, 410) == C::none && alone.settle(510) == C::flipped && !alone.light());
+        AdaptiveTone white; // the other one has white ink
+        white.activate(member(false));
+        CHECK(!white.light() && white.darkMix(0) == 1 && white.sample(0.74F, 0) == C::resolved && !white.light());
+        CHECK(white.sample(0.77F, 10) == C::none && white.sample(0.77F, 20) == C::flipped && white.light());
+        CHECK(white.sample(0.73F, 400) == C::none && !white.deadline() && white.sample(0.71F, 410) == C::none && white.settle(510) == C::flipped && !white.light());
         AdaptiveTone t;
         t.activate(member(true));
         CHECK(t.sample(0.42F, 0) == C::resolved && t.light());
@@ -688,9 +689,10 @@ void adaptiveTone() {
         };
         const auto white = [&](double v) { return 1.05 / (linear(face(v, true)) + 0.05); };
         const auto black = [&](double v) { return (linear(face(v, false)) + 0.05) / (linear(0.3 * face(v, false)) + 0.05); }; // 70 %
-        const auto app = toneBand(true), own = toneBand({false, true}), set = toneBand({true, true});
-        std::printf("  white ink %.1f and black ink %.1f at the ends of a panel's band, black %.1f in a set, %.1f and %.1f in an application\n", white(own.light), black(own.dark), black(set.dark), white(app.light), black(app.dark));
-        CHECK(white(own.light) >= 2.4 && black(own.dark) >= 5 && black(set.dark) >= 2.5 && white(app.light) >= 3 && black(app.dark) >= 3);
+        const auto own = toneBand(false);
+        const ToneBand set{toneBand({true, true}).dark, toneBand({false, true}).light};
+        std::printf("  white ink %.1f and black ink %.1f at the ends of the band, %.1f and %.1f in a set\n", white(own.light), black(own.dark), white(set.light), black(set.dark));
+        CHECK(white(own.light) >= 3.5 && black(own.dark) >= 6 && white(set.light) >= 2.5 && black(set.dark) >= 5.5);
     }
     { // visible: one odd sample is not enough, two in a row are, and so is one that stays
         auto t = open(false, 0.2F).first;
@@ -802,6 +804,42 @@ void toneFades() {
             }
 }
 
+// One number from clear over Apple's to tinted, without a step on the way and without moving the glass.
+void tints() {
+    const auto bits = [](const ResolvedGlass& a, const ResolvedGlass& b) { return std::memcmp(&a, &b, sizeof a) == 0; };
+    const auto is = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+    for (const bool dark : {false, true})
+        for (const int side : {24, 44, 64, 84, 104, 160, 700}) {
+            const auto at = [&](double tint) { return resolveGlass(side * 1.5, side, dark, 1.5, tint); };
+            const auto clear = at(0), standard = at(0.5), tinted = at(1);
+            CHECK(bits(standard, resolveGlass(side * 1.5, side, dark, 1.5)));
+            for (const double wrong : {-0.01, 1.01, std::nan(""), std::numeric_limits<double>::infinity()})
+                CHECK(bits(at(wrong), standard));
+            const double bevel = std::min(side / 4.0, 20.0) / 20;
+            CHECK(is(clear.blurFillRimRadius, bevel) && is(standard.blurFillRimRadius, 1.4 * bevel) && is(tinted.blurFillRimRadius, 1.4 * bevel));
+            CHECK(is(clear.blurFillRadius, 3.5) && is(clear.blurRadius, 2.8) && is(tinted.blurFillRadius, 8) && is(tinted.blurRadius, 5));
+            CHECK(is(clear.faceFillOpacity, 0) && is(clear.faceBlack, 0.125) && is(tinted.faceFillOpacity, 0.5) && is(tinted.faceBlack, dark ? 0.125 : 0.4));
+            CHECK(is(tinted.faceFillWhite, dark ? 0.125 : 1) && is(clear.faceMaxLuminance, dark ? 0.72 : 0.94) && is(tinted.faceMaxLuminance, standard.faceMaxLuminance));
+            CHECK(is(dark ? clear.blurFillDarkenOpacity : clear.blurFillLightenOpacity, dark ? 0.15 : 0.2) && is(dark ? clear.blurFillLightenOpacity : clear.blurFillDarkenOpacity, 0));
+            CHECK(is(at(0.25).blurFillRadius, 5.75) && is(at(0.75).faceFillOpacity, dark ? 0.25 : 0.35));
+            auto last = clear;
+            for (int k = 1; k <= 100; ++k) {
+                const auto next = at(k / 100.0);
+                // The blur still begins at the rim and ends as deep in, and the lens, its light and its shadow are those of every tint.
+                CHECK(next.blurOpacity0 * next.blurRadius >= next.blurFillRimRadius - 1e-9 && next.blurFillRadius > next.blurFillRimRadius);
+                CHECK(next.blurFillDepth == standard.blurFillDepth && next.innerRefractionAmount == standard.innerRefractionAmount && next.innerRefractionHeight == standard.innerRefractionHeight);
+                CHECK(next.outerRefractionAmount == standard.outerRefractionAmount && next.bleed == standard.bleed && next.shadowRadius == standard.shadowRadius && next.shadowOpacity == standard.shadowOpacity);
+                CHECK(std::abs(next.blurFillRadius - last.blurFillRadius) < 0.1 && std::abs(next.faceBlack - last.faceBlack) < 0.01 && std::abs(next.faceFillOpacity - last.faceFillOpacity) < 0.011 &&
+                      std::abs(next.faceMaxLuminance - last.faceMaxLuminance) < 0.01 && std::abs(next.blurFillLightenOpacity - last.blurFillLightenOpacity) < 0.02);
+                last = next;
+            }
+        }
+    const auto l = makeLens(card(1, 100, 100, 400, 300, 20, 4, Style::neutral), Profile::balancedOptical, 0, {0, 0, 1.5, 1.5}, 1);
+    const auto paint = paintBox(l, {0, 0, 8000, 8000});
+    const auto block = [&](double tint) { return finishBlock(l, paint, {}, View{.scale = 1.5F, .tint = tint}, 0); };
+    CHECK(block(0.5) == finishBlock(l, paint, {}, View{.scale = 1.5F}, 0) && block(0) != block(0.5) && block(0.51) != block(0.5) && block(0).variant == block(1).variant);
+}
+
 void windowAccents() {
     const Rect window{30, 60, 1530, 960}; // 1000 x 600 points at 1.5
     const auto region = [](Edge edge, float size, float inset = 0, float radius = 12) {
@@ -867,7 +905,7 @@ void windowAccents() {
 
     { // window glass counts against the same limit, and pushes out only what is idle
         struct Backend : Pool::Backend {
-            bool create(u32 w, u32 h, Pyramid& out) noexcept override { out.half = {1, 1, w / 2, h / 2, {}}; return true; }
+            bool create(u32 w, u32 h, Pyramid& out) noexcept override { out.fine = {1, 1, w, h, {}}; return true; }
             void destroy(Pyramid&) noexcept override { ++destroyed; }
             int destroyed = 0;
         } backend;
@@ -907,6 +945,22 @@ void guests() {
     const auto cut = cutTo(plain, {30, 60, 300, 200}, {{30, 60, 1530, 960}, 20, 2.8F, 0.75F});
     CHECK((cut.v[FinishBlock::windowBox] == Row{750, 450, 750, 450}) && (cut.v[FinishBlock::windowCut] == Row{20, 2.8F, 0.75F, 1}));
     CHECK(cut != plain);
+    { // A bar without corners of its own has those of its window, where the two meet and nowhere else
+        const WindowShape window{{30, 60, 1530, 960}, 20, 2.8F};
+        const auto corners = [&](Rect r, float radius, const WindowShape& w) {
+            Lens l;
+            l.x = static_cast<float>(r.x0), l.y = static_cast<float>(r.y0), l.w = static_cast<float>(r.x1 - r.x0), l.h = static_cast<float>(r.y1 - r.y0);
+            l.radius = radius, l.power = 4;
+            followWindow(l, w);
+            CHECK(l.windowCorners ? l.radius == w.radius && l.power == w.power && variantFor(l) == 2 : l.radius == radius && l.power == 4 && variantFor(l) == 1);
+            return l.windowCorners;
+        };
+        CHECK(corners({30, 60, 1530, 186}, 0, window) == 3 && corners({30, 834, 1530, 960}, 0, window) == 12);
+        CHECK(corners({30, 60, 330, 960}, 0, window) == 5 && corners({1230, 60, 1530, 960}, 0, window) == 10 && corners(window.box, 0, window) == 15);
+        CHECK(corners({330, 60, 1530, 186}, 0, window) == 2 && corners({330, 60, 1230, 186}, 0, window) == 0 && corners({39, 69, 1521, 186}, 0, window) == 0);
+        CHECK(corners({30, 60, 1530, 186}, 18, window) == 0);                 // it has its own
+        CHECK(corners({30, 60, 1530, 186}, 0, {window.box, 0, 2.8F}) == 0);   // maximized: a square window
+    }
     CHECK((cutTo(plain, {100, 100, 300, 200}, {{30, 60, 1530, 960}, 20}).v[FinishBlock::windowBox] == Row{680, 410, 750, 450})); // relative to what is painted
     CHECK(cutTo(plain, {}, {{0, 0, 40, 20}, 99, 0, 3}).v[FinishBlock::windowCut] == (Row{10, 1, 1, 1}));                          // never more than there is
 }
@@ -950,6 +1004,7 @@ int main() {
     blocks();
     adaptiveTone();
     toneFades();
+    tints();
     windowAccents();
     guests();
     wallpaperShades();

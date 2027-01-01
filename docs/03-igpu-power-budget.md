@@ -1,6 +1,6 @@
 # 03 · Always-on glass on the Core 5 320
 
-**Decision.** Keep glass enabled on both power sources. For each visible island, capture directly into a half-size texture, reduce to quarter size, then reconstruct, refract, protect ink and blend in one full-detail draw. Retain the two small textures. When nothing changes, issue **zero glass draws and zero wakeups**. A brighter OLED image keeps drawing power even when the GPU sleeps.
+**Decision.** Keep glass enabled on both power sources. For each visible island, capture directly into a full-size texture, reduce to half size, then reconstruct, refract, protect ink and blend in one full-detail draw. Retain the two small textures. When nothing changes, issue **zero glass draws and zero wakeups**. A brighter OLED image keeps drawing power even when the GPU sleeps.
 
 The [compositor contract](./02-compositor-engine.md) and [portable planner](../compositor/DESIGN.hpp) define this three-draw path. The [passive harness](../bench/measure_power.sh) measures the running system. A separate [offscreen test](#reproduce-the-offscreen-test) below measures a simplified GPU workload. The battery deltas below are targets. Controlled A/B validation is still pending.
 
@@ -14,7 +14,7 @@ These are proposed acceptance gates for this single 60 Hz output. Compare matchi
 | Caret flashing twice per second | **0.15 W** | Zero refills outside source support. At most one refill per affected island per transition, no animation tail. |
 | Typing at 5 keys/s with the caret active | **0.25 W** | Coalesce all damage into the next demanded frame. No global blur or periodic retry. |
 | Continuous scroll or drag at 60 Hz | **0.75 W** | Glass GPU time ≤1.0 ms p95 and ≤2.0 ms p99 for all islands together. Added CPU submission ≤0.30 ms p95. Whole render ≤12.0 ms p95 and ≤15.0 ms p99. Fewer than 0.1% of active presentation intervals over 25 ms. |
-| All workloads | **32 MiB** total private FBO pool, **16 MiB** steady target | 33,554,432-byte hard allocation budget including padding, old and staged replacements, in-flight and pooled images. Count retained shell-side effect textures too when budgeting the whole effect. |
+| All workloads | **96 MiB** total private FBO pool (128 MiB at most), **48 MiB** steady target. The backdrop is captured pixel by pixel, four times the memory of a capture at half the size | 100,663,296-byte allocation budget including padding, old and staged replacements, in-flight and pooled images. Count retained shell-side effect textures too when budgeting the whole effect. |
 
 At the historical proxy of 7.06 W and the observed 61.089 Wh full capacity, adding 0.10 W continuously would reduce ideal runtime from 8.65 h to 8.53 h, about 7.3 minutes or 1.4%. This is a sensitivity calculation. For base draw `P` and added load `d` the fractional loss is `d/(P+d)`. At a 4 W base the same 0.10 W costs 2.44%. For a mixed day weight the deltas by time in each **mutually exclusive** state.
 

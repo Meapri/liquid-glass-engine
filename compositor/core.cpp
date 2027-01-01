@@ -128,9 +128,15 @@ double highlightSpread(double m) noexcept {
     return mixed(80 * pi / 180, pi / 2, std::clamp((m - 96) / 96, 0.0, 1.0));
 }
 
+// UiUi's way along the tint amount, in two straight lines: `clear` at 0, `standard` at 0.5, `tinted` at 1.
+double tinting(double clear, double standard, double tinted, double tint) noexcept {
+    return mixed(standard, tint < standardTint ? clear : tinted, std::abs(2 * tint - 1));
+}
+
 } // namespace
 
-ResolvedGlass resolveGlass(double width, double height, bool dark, double displayScale) noexcept {
+ResolvedGlass resolveGlass(double width, double height, bool dark, double displayScale, double tint) noexcept {
+    tint = validTint(tint) ? tint : standardTint;
     const double m = std::max(0.0, std::min(width, height));
     const double t = std::clamp((m - 64) / 96, 0.0, 1.0);
     ResolvedGlass g;
@@ -141,30 +147,31 @@ ResolvedGlass resolveGlass(double width, double height, bool dark, double displa
     g.outerRefractionDistance = -1;
     g.outerRefractionOpacity = 0.6;
 
-    // Ours: crisp over the bevel and ever softer behind it, until no line of text can be made out. UiUi's own blur has
-    // an edge where the lens ends, and large glass looks like a frame around a picture.
+    // UiUi's radii, and ours is only how the wide blur gets there: crisp over the bevel and ever softer behind it. UiUi's has
+    // an edge where the lens ends, and large glass looks like a frame around a picture. That holds for every tint.
     const double bevel = g.innerRefractionHeight / 20; // of a large sheet's
-    g.blurFillRadius = 5;
-    g.blurFillRimRadius = 1.4 * bevel;
+    g.blurFillRadius = tinting(3.5, 8, 8, tint);
+    g.blurFillRimRadius = tinting(1, 1.4, 1.4, tint) * bevel;
     g.blurFillDepth = std::min(44 * bevel, m / 2);
-    g.blurRadius = 3.9;
+    g.blurRadius = tinting(2.8, 5, 5, tint);
     g.blurDistance = -m / 2;
     g.blurDistance1 = -1;
     const auto atLeastRim = [&](double opacity) { return std::max(opacity, g.blurFillRimRadius / g.blurRadius); };
     g.blurOpacity0 = atLeastRim(0.8 * t);
     g.blurOpacity1 = g.blurOpacity2 = g.blurOpacity3 = atLeastRim(0.4 * t);
 
-    // Ours: clearer than UiUi's, which hides most of the backdrop's own light and color.
-    g.blurFillDarkenOpacity = dark ? 0.25 : 0;
-    g.blurFillLightenOpacity = dark ? 0 : 0.35;
-    g.blurFillNormalOpacity = 0.5;
+    // From the middle up this is UiUi's recipe. Below it ours is clearer than UiUi's, and keeps half of the wide blur: without
+    // it nothing would take the text behind large glass away.
+    g.blurFillDarkenOpacity = dark ? tinting(0.15, 0.9, 0.9, tint) : 0;
+    g.blurFillLightenOpacity = dark ? 0 : tinting(0.2, 0.9, 0.9, tint);
+    g.blurFillNormalOpacity = tinting(0.5, 0.5, 1, tint);
     g.faceWhite = dark ? 1.125 : 1.03;
-    g.faceBlack = dark ? 0.125 : 0.14;
+    g.faceBlack = dark ? 0.125 : tinting(0.125, 0.4, 0.4, tint);
     g.faceSaturation = dark ? 1.3 : 1.2;
-    g.faceFillOpacity = dark ? 0 : 0.02;
-    g.faceFillWhite = dark ? 0 : 1;
+    g.faceFillOpacity = tinting(0, dark ? 0 : 0.2, 0.5, tint);
+    g.faceFillWhite = dark ? tinting(0.125, 0, 0.125, tint) : 1;
     g.faceOpacity = 1;
-    g.faceMaxLuminance = dark ? 0.6 : 0.94;
+    g.faceMaxLuminance = dark ? mixed(tinting(0.72, 0.6, 0.6, tint), tinting(0.72, 0.35, 0.35, tint), std::clamp((m - 64) / 40, 0.0, 1.0)) : 0.94;
 
     g.bleed = 0.35 * m;
     g.bleedBlurRadius = t > 0 ? std::min(0.35 * m, 160.0) : 0;
@@ -319,7 +326,7 @@ Lens makeLens(const Card& c, Profile profile, u64 palette, const Mapping& m, flo
 
     // The inner bend points into the card. Outer refraction and bleed leave it,
     // and finishBlock() shortens both to what this reserves.
-    const auto g = resolveGlass(l.w / scale, l.h / scale, false, scale);
+    const auto g = resolveGlass(l.w / scale, l.h / scale, false, scale); // no tint changes how far it goes
     const double outward = std::max(g.outerRefractionOpacity > 0 ? g.outerRefractionAmount : 0.0,
                                     g.bleedOpacity > 0 ? g.bleed : 0.0);
     if (g.shadowOpacity > 0) { // its falloff ends two radii out; light and dark differ in opacity alone
@@ -381,7 +388,7 @@ Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens& l) noexce
     return f;
 }
 
-u32 variantFor(const Lens& l) noexcept { return l.power == 2.0F ? 0 : l.power == 4.0F ? 1 : 2; }
+u32 variantFor(const Lens& l) noexcept { return l.windowCorners ? 2 : l.power == 2.0F ? 0 : l.power == 4.0F ? 1 : 2; }
 
 bool sameButLight(const FinishBlock& a, const FinishBlock& b) noexcept {
     auto c = b;
@@ -431,12 +438,12 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
         return Row{fade(light[0], dark[0]), fade(light[1], dark[1]), fade(light[2], dark[2]), fade(light[3], dark[3])};
     };
     const double scale = view.scale > 0 ? view.scale : 1;
-    const auto recipe = [&](bool dark) { return resolveGlass(l.w / scale, l.h / scale, dark, scale); };
+    const auto recipe = [&](bool dark) { return resolveGlass(l.w / scale, l.h / scale, dark, scale, view.tint); };
     const auto g = m == 0 ? recipe(false) : m == 1 ? recipe(true) : interpolateGlass(recipe(false), recipe(true), m);
     const auto f = [](double v) { return static_cast<float>(v); };
     const auto ox = static_cast<float>(paint.x0), oy = static_cast<float>(paint.y0);
-    // Gaussian sigma of a radius in points: twice the radius, here in half-level texels.
-    const double sigma = 2 * scale * 0.5;
+    // Gaussian sigma of a radius in points: twice the radius, here in pixels, the texels of the fine level.
+    const double sigma = 2 * scale;
     const double outward = l.refractionPx / scale;
 
     const double w = l.w / scale, h = l.h / scale;
@@ -448,7 +455,7 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
     b.v[b.frame] = {ox, oy, 1.0F, f(scale)}; // 1 samples the backdrop, -1 is a plate
     b.v[b.shape0] = {l.x + 0.5F * l.w - ox, l.y + 0.5F * l.h - oy, 0.5F * l.w, 0.5F * l.h};
     b.v[b.shape1] = {l.radius, l.power, l.opacity, f(g.gradientOvalization)};
-    b.v[b.sourceMap] = {0.5F * static_cast<float>(paint.x0 - tile.x0), 0.5F * static_cast<float>(paint.y0 - tile.y0), 0.5F, 0.5F};
+    b.v[b.sourceMap] = {static_cast<float>(paint.x0 - tile.x0), static_cast<float>(paint.y0 - tile.y0), 1.0F, 1.0F};
     b.v[b.refraction] = {f(g.innerRefractionAmount), f(g.innerRefractionHeight),
                          f(std::min(g.outerRefractionAmount, outward)), f(g.outerRefractionHeight)};
     b.v[b.outerAndBlur] = {f(g.outerRefractionDistance), 0.0F, f(g.outerRefractionOpacity), f(g.blurRadius * sigma)};
@@ -468,7 +475,7 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
     }
     b.v[b.faceAndClamp] = {f(g.faceOpacity), f(g.faceMaxLuminance), 1.0F, fade(1.0F, 18.0F / 255.0F)};
     b.v[b.bleedParams] = {f(std::min(g.bleed, outward)), f(g.bleed), f(0.5 * g.bleedBlurRadius * sigma), f(g.bleedOpacity)};
-    b.v[b.bleedBand] = {f(g.bleedDistance), 0.0F, f(g.bleedDarkenBlend), 0.0F};
+    b.v[b.bleedBand] = {f(g.bleedDistance), 0.0F, f(g.bleedDarkenBlend), static_cast<float>(l.windowCorners)};
     b.v[b.dispersion] = {f(g.aberrationAmount), f(g.aberrationHeight), 0.0F, 0.0F};
     b.v[b.directions] = {f(std::cos(g.aberrationAngle)), f(std::sin(g.aberrationAngle)), axis[0], axis[1]};
     b.v[b.rimGeometry] = {f(g.lightingHeight), f(g.lightingOffset), f(std::cos(g.lightingSpread)), f(g.lightingAmount)};
@@ -488,12 +495,25 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
     b.v[b.catchlight] = {on * white[0], on * white[1], 0.0F, f(std::max(1.0, scale / 1.5))};
     // The light stands this high over the glass. Its distance to the outline is what the
     // nearest point has, and every other point is dimmer for having more.
+    const bool square = l.windowCorners && !(l.windowCorners >> ((light[0] > 0 ? 1 : 0) + (light[1] > 0 ? 2 : 0)) & 1);
     b.v[b.spot] = {light[0], light[1], f(std::clamp(1.25 * std::min(w, h), 36.0, 104.0)),
-                   f(outlineDistance(light[0], light[1], w, h, l.radius / scale, l.power))};
+                   f(outlineDistance(light[0], light[1], w, h, square ? 0 : l.radius / scale, l.power))};
     b.v[b.contour] = {f(g.blurFillRimRadius * sigma), f(g.blurFillDepth), on * black[0], on * black[1]};
     if (l.shadowPx > 0)
         b.v[b.dropShadow] = {f(g.shadowOffset), f(g.shadowRadius), f(shadowBlack * g.shadowOpacity)};
     return b;
+}
+
+void followWindow(Lens& l, const WindowShape& w) noexcept {
+    if (l.radius > 0 || !(w.radius > 0))
+        return;
+    const auto meet = [](double a, double b) { return std::abs(a - b) < 1; }; // pixel
+    const bool left = meet(l.x, w.box.x0), right = meet(double{l.x} + l.w, w.box.x1), top = meet(l.y, w.box.y0), bottom = meet(double{l.y} + l.h, w.box.y1);
+    l.windowCorners = u32{left && top} | u32{right && top} << 1 | u32{left && bottom} << 2 | u32{right && bottom} << 3;
+    if (l.windowCorners) {
+        l.radius = w.radius;
+        l.power = std::max(w.power, 1.0F);
+    }
 }
 
 FinishBlock cutTo(FinishBlock b, Rect paint, const WindowShape& w) noexcept {
@@ -799,14 +819,14 @@ bool Pool::evictOne(bool idleOnly) noexcept {
     return true;
 }
 
-Result Pool::reserve(u32 width, u32 height, Pyramid& out) noexcept {
+Result Pool::reserve(u32 width, u32 height, Pyramid& out, bool layer) noexcept {
     out = {};
     if (!width || !height || width % 4 || height % 4 || width > 2U * maxExtent || height > 2U * maxExtent)
         return Result::invalid;
-    const u64 need = cost(width, height);
+    const u64 need = cost(width, height) << layer;
     if (need > limit_)
         return Result::overBudget;
-    auto slot = std::ranges::find_if(slots_, [&](const Slot& s) { return !s.lease && s.width == width && s.height == height; });
+    auto slot = std::ranges::find_if(slots_, [&](const Slot& s) { return !s.lease && s.width == width && s.height == height && s.levels.layer == layer; });
     if (slot == slots_.end()) {
         while (bytes_ + need > limit_)
             if (!evictOne(false))
@@ -814,6 +834,7 @@ Result Pool::reserve(u32 width, u32 height, Pyramid& out) noexcept {
         Slot fresh;
         fresh.width = width;
         fresh.height = height;
+        fresh.levels.layer = layer;
         try {
             slots_.reserve(slots_.size() + 1);
         } catch (...) {
@@ -860,7 +881,7 @@ void Pool::beginFrame() noexcept {
 }
 
 void Pool::drop(std::size_t i) noexcept {
-    bytes_ -= cost(slots_[i].width, slots_[i].height);
+    bytes_ -= cost(slots_[i].width, slots_[i].height) << slots_[i].levels.layer;
     backend_.destroy(slots_[i].levels);
     slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
 }
@@ -926,7 +947,7 @@ const char* invalidReason(const OptionsV1& o) noexcept {
     if (o.enabled > 1)
         return "enabled must be a boolean";
     if (o.budgetMiB < 1 || o.budgetMiB > poolHardLimit >> 20)
-        return "budgetMiB must lie in 1..32";
+        return "budgetMiB must lie in 1..128";
     return nullptr;
 }
 

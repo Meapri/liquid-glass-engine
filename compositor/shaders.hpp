@@ -2,7 +2,7 @@
 
 // ESSL 3.20. The glass is IPR's Glass.glsl with UiUi's highlight layer, ported 1:1
 // (MIT, ktiays, see LICENSE.uiui-ipr), and our bevel catchlight on top. Function and parameter names are IPR's.
-// D1 captures the half level, D2 builds the quarter level and its mips, F finishes.
+// D1 captures the fine level, pixel by pixel, D2 builds the coarse level at half the size and its mips, F finishes.
 // Work buffer row 0 is the top row, so gl_FragCoord.xy is a monitor pixel in every pass.
 namespace lumen::glass::shaders {
 
@@ -15,8 +15,9 @@ void main() {
 }
 )";
 
-// Display values throughout, as in IPR. LG_CAPTURE 1: the half level from the work
-// buffer, mirrored at the edge of the readable window. LG_CAPTURE 0: IPR's 9-tap
+// Display values throughout, as in IPR. LG_CAPTURE 1: the fine level from the work
+// buffer, mirrored at the edge of the readable window, 2: at half the size what was drawn over another picture, without
+// that picture, as far as the alpha says. LG_CAPTURE 0: IPR's 9-tap
 // binomial step [1/4 1/2 1/4] x [1/4 1/2 1/4] of 2x2 boxes, from any level to the next.
 inline constexpr char down[] = R"(
 precision highp float;
@@ -27,29 +28,44 @@ uniform vec2 origin;       // source texel at the target's first corner, capture
 layout(location = 0) out vec4 fragColor;
 
 #if LG_CAPTURE
-vec3 tap(vec2 p, vec2 lo, vec2 hi, vec2 texSize) {
+#if LG_CAPTURE == 2
+uniform sampler2D covered;
+#define TEXEL vec4
+#else
+#define TEXEL vec3
+#endif
+TEXEL tap(vec2 p, vec2 lo, vec2 hi, vec2 texSize) {
     p = mix(p, 2.0 * lo - p, lessThan(p, lo));
     p = mix(p, 2.0 * hi - p, greaterThan(p, hi));
     p = clamp(p, lo, hi);
+#if LG_CAPTURE == 2
+    vec4 all = clamp(textureLod(source, p / texSize, 0.0), 0.0, 1.0);
+    return vec4(max(all.rgb - (1.0 - all.a) * textureLod(covered, p / texSize, 0.0).rgb, 0.0), all.a);
+#else
     return clamp(textureLod(source, p / texSize, 0.0).rgb, 0.0, 1.0);
+#endif
 }
 void main() {
-    vec2 p = origin + 2.0 * gl_FragCoord.xy;
     vec2 lo = window.xy + 0.5, hi = window.zw - 0.5;
     vec2 texSize = vec2(textureSize(source, 0));
-    fragColor = vec4(0.125 * (4.0 * tap(p, lo, hi, texSize)
+#if LG_CAPTURE == 1
+    fragColor = vec4(tap(origin + gl_FragCoord.xy, lo, hi, texSize), 1.0);
+#else
+    vec2 p = origin + 2.0 * gl_FragCoord.xy;
+    fragColor = 0.125 * (4.0 * tap(p, lo, hi, texSize)
                             + tap(p + vec2(-1.0, -1.0), lo, hi, texSize)
                             + tap(p + vec2( 1.0, -1.0), lo, hi, texSize)
                             + tap(p + vec2(-1.0,  1.0), lo, hi, texSize)
-                            + tap(p + vec2( 1.0,  1.0), lo, hi, texSize)), 1.0);
+                            + tap(p + vec2( 1.0,  1.0), lo, hi, texSize));
+#endif
 }
 #else
-vec3 tap(vec2 uv) { return textureLod(source, uv, 0.0).rgb; } // LOD 0 is the source's base level
+vec4 tap(vec2 uv) { return textureLod(source, uv, 0.0); } // LOD 0 is the source's base level
 void main() {
     vec2 s = 1.0 / extent, uv = gl_FragCoord.xy * s;
-    vec3 cardinal = tap(uv - vec2(s.x, 0.0)) + tap(uv + vec2(s.x, 0.0)) + tap(uv - vec2(0.0, s.y)) + tap(uv + vec2(0.0, s.y));
-    vec3 diagonal = tap(uv - s) + tap(uv + vec2(-s.x, s.y)) + tap(uv + vec2(s.x, -s.y)) + tap(uv + s);
-    fragColor = vec4(0.25 * tap(uv) + 0.125 * cardinal + 0.0625 * diagonal, 1.0);
+    vec4 cardinal = tap(uv - vec2(s.x, 0.0)) + tap(uv + vec2(s.x, 0.0)) + tap(uv - vec2(0.0, s.y)) + tap(uv + vec2(0.0, s.y));
+    vec4 diagonal = tap(uv - s) + tap(uv + vec2(-s.x, s.y)) + tap(uv + vec2(s.x, -s.y)) + tap(uv + s);
+    fragColor = 0.25 * tap(uv) + 0.125 * cardinal + 0.0625 * diagonal;
 }
 #endif
 )";
@@ -57,7 +73,7 @@ void main() {
 // The mean backdrop under one card, in 4 x 4 texels of 8 x 8 taps each.
 inline constexpr char luma[] = R"(
 precision highp float;
-uniform sampler2D source;    // the quarter level with its mips
+uniform sampler2D source;    // the coarse level with its mips
 uniform highp vec2 extent;   // the atlas, read by the vertex stage
 uniform vec4 window;         // the card in the source: corner and size
 uniform vec2 origin;         // first texel of this card
@@ -72,33 +88,45 @@ void main() {
 }
 )";
 
-// The whole screen out of focus, from the levels D1 and D2 made of it. A level spreads 1.95 pixels times two for each one
+// A picture, over another one by so much.
+inline constexpr char fade[] = R"(
+precision highp float;
+uniform sampler2D source;
+uniform highp vec2 extent; // the target, read by the vertex stage
+uniform float lod;         // how much of it
+layout(location = 0) out vec4 fragColor;
+void main() { fragColor = vec4(texelFetch(source, ivec2(gl_FragCoord.xy), 0).rgb * lod, lod); }
+)";
+
+// What lies over `below` out of focus, from the levels D1 and D2 made of it, and `below` as it is. A level spreads 1.95 pixels times two for each one
 // further down; between two of them the variances mix, and below the first one it lies over the sharp picture. The levels
 // are coarse, so they are read with a cubic B-spline, in four taps.
 inline constexpr char defocus[] = R"(
 precision highp float;
-uniform sampler2D halfLevel;
-uniform sampler2D quarterLevel;
+uniform sampler2D fineLevel;
+uniform sampler2D coarseLevel;
+uniform sampler2D below;
 uniform highp vec2 extent; // the target, read by the vertex stage
-uniform vec4 window;       // pixels under the levels, and the last mip of the quarter level
-uniform float lod;         // the variance, in that of the half level
+uniform vec4 window;       // pixels under the levels, and the last mip of the coarse level
+uniform float lod;         // the variance, in that of the fine level, which is half as large as the screen here
 layout(location = 0) out vec4 fragColor;
-vec3 cubic(sampler2D level, float mip, vec2 uv) {
+vec4 cubic(sampler2D level, float mip, vec2 uv) {
     vec2 size = vec2(textureSize(level, int(mip))), p = uv * size - 0.5, f = fract(p), g = 1.0 - f;
     p -= f;
     vec2 w0 = g * g * g / 6.0, w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f), w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3;
     vec2 a = w0 + w1, b = w2 + w3, lo = (p - 0.5 + w1 / a) / size, hi = (p + 1.5 + w3 / b) / size;
-    return a.y * (a.x * textureLod(level, lo, mip).rgb + b.x * textureLod(level, vec2(hi.x, lo.y), mip).rgb)
-         + b.y * (a.x * textureLod(level, vec2(lo.x, hi.y), mip).rgb + b.x * textureLod(level, hi, mip).rgb);
+    return a.y * (a.x * textureLod(level, lo, mip) + b.x * textureLod(level, vec2(hi.x, lo.y), mip))
+         + b.y * (a.x * textureLod(level, vec2(lo.x, hi.y), mip) + b.x * textureLod(level, hi, mip));
 }
 void main() {
     vec2 uv = gl_FragCoord.xy / window.xy;
     float level = min(floor(0.5 * log2(max(lod, 1.0))), window.z);                // 0: half, 1: quarter, then its mips
     float next = clamp((lod / exp2(2.0 * level) - 1.0) / 3.0, 0.0, 1.0);
-    vec3 fine = level < 0.5 ? cubic(halfLevel, 0.0, uv) : cubic(quarterLevel, level - 1.0, uv);
-    vec3 color = next > 0.0 ? mix(fine, cubic(quarterLevel, min(level, window.z), uv), next) : fine;
+    vec4 fine = level < 0.5 ? cubic(fineLevel, 0.0, uv) : cubic(coarseLevel, level - 1.0, uv);
+    vec4 layer = next > 0.0 ? mix(fine, cubic(coarseLevel, min(level, window.z), uv), next) : fine;
     // The target may have eight bits, and a dark wallpaper would band
-    color += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    vec3 color = layer.rgb + (1.0 - layer.a) * texelFetch(below, ivec2(gl_FragCoord.xy), 0).rgb;
+    color += layer.a * (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
     float over = min(lod, 1.0);
     fragColor = vec4(clamp(color, 0.0, 1.0) * over, over);
 }
@@ -107,15 +135,15 @@ void main() {
 // LG_POWER 2, 4 or 0 (any): the corner norm of the card. LG_CUT 1: glass of a window, which ends where the window does.
 inline constexpr char finish[] = R"(
 precision highp float;
-uniform sampler2D halfLevel;
-uniform sampler2D quarterLevel; // with mips
+uniform sampler2D fineLevel;
+uniform sampler2D coarseLevel; // with mips
 uniform highp vec2 extent;      // the monitor, also read by the vertex stage
 uniform vec4 u[31];
 // Lengths are points unless a name says px. Distances are negative inside.
 #define frame         u[0]  // paint origin px, backdrop (-1 = opaque plate), px per point
 #define shape0        u[1]  // center and half extents px, relative to the paint origin
 #define shape1        u[2]  // radius px, corner power, opacity, gradient ovalization
-#define sourceMap     u[3]  // half-level texels: offset, per px
+#define sourceMap     u[3]  // texels of the fine level: offset, per px
 #define refraction    u[4]  // inner amount, inner height, outer amount, outer height
 #define outerAndBlur  u[5]  // outer band start, end, opacity, base sigma
 #define blurDistances u[6]
@@ -130,6 +158,7 @@ uniform vec4 u[31];
 #define bleedMatrix2  u[15]
 #define bleedParams   u[16] // amount, height, sigma, opacity
 #define bleedBand     u[17] // band start, end, darken blend (between 0 and 1 while the tone fades)
+#define windowCorners u[17].w // which corners are those of the window, in bits; 0: all are the card's own
 #define dispersion    u[18] // amount, height, offset
 #define directions    u[19] // dispersion cos, sin, light x, y
 #define rimGeometry   u[20] // height, offset, cos spread, amount
@@ -154,6 +183,23 @@ const vec3 kRec709Luma = vec3(0.2126, 0.7152, 0.0722);
 float saturate(float v) { return clamp(v, 0.0, 1.0); }
 
 // ---- field ----------------------------------------------------------------
+
+// The radius of the corner on the side of v from the middle. Of a card that ends in corners of its window only those are round.
+bool windowCorner(vec2 v) {
+#if LG_CUT
+    return (int(windowCorners) >> ((v.x > 0.0 ? 1 : 0) + (v.y > 0.0 ? 2 : 0)) & 1) == 1;
+#else
+    return false;
+#endif
+}
+float cornerRadius(vec2 v) {
+    float r = min(shape1.x, min(shape0.z, shape0.w));
+#if LG_CUT
+    return windowCorners > 0.0 && !windowCorner(v) ? 0.0 : r;
+#else
+    return r;
+#endif
+}
 
 // Length of v >= 0 in the card's corner norm, and its gradient.
 float lpNorm(vec2 v, out vec2 grad) {
@@ -187,7 +233,7 @@ vec2 ovalizeNormal(vec2 px, vec2 grad) {
 
 float elementDistance(vec2 px) {
     vec2 halfSize = shape0.zw;
-    float r = min(shape1.x, min(halfSize.x, halfSize.y));
+    float r = cornerRadius(px);
     vec2 q = abs(px) - halfSize + r;
     float d = max(q.x, q.y) - r;
     if (min(q.x, q.y) > 0.0) {
@@ -215,8 +261,8 @@ float gaussianShadowFalloff(float z) {
 
 // ---- Glass.glsl -----------------------------------------------------------
 
-vec2 projectNormalToUV(vec2 normal, vec2 halfTexSize) {
-    return normal * frame.w * sourceMap.zw / halfTexSize;
+vec2 projectNormalToUV(vec2 normal, vec2 fineTexSize) {
+    return normal * frame.w * sourceMap.zw / fineTexSize;
 }
 
 float bevelDisplacement(float depth, float offset, float amount, float height) {
@@ -239,8 +285,7 @@ float hermiteRamp(float x, float edge0, float edge1) {
     return t * t * (3.0 - 2.0 * t);
 }
 
-// Sigma and LOD count from the half level. The base is IPR's 1 for a capture at half
-// scale and grows with a coarser one.
+// Sigma and LOD count from the fine level, a capture of every pixel, where the base is IPR's 1.
 float blurSigmaToLod(float sigma) {
     if (sigma <= 0.0)
         return max(0.0, 0.5 * log2(faceAndClamp.z));
@@ -272,9 +317,9 @@ vec3 sampleBackdrop(vec2 uv, float lod) {
     if (frame.z < 0.0)
         return vec3(faceAndClamp.w);
     if (lod >= 1.0)
-        return textureLod(quarterLevel, uv, lod - 1.0).rgb;
-    vec3 fine = textureLod(halfLevel, uv, 0.0).rgb;
-    return lod > 0.0 ? mix(fine, textureLod(quarterLevel, uv, 0.0).rgb, lod) : fine;
+        return textureLod(coarseLevel, uv, lod - 1.0).rgb;
+    vec3 fine = textureLod(fineLevel, uv, 0.0).rgb;
+    return lod > 0.0 ? mix(fine, textureLod(coarseLevel, uv, 0.0).rgb, lod) : fine;
 }
 
 vec3 applyColorMatrix3x4(vec3 rgb, vec4 row0, vec4 row1, vec4 row2) {
@@ -311,17 +356,17 @@ vec3 sampleSpectralDispersion(vec2 center, vec2 offset, float lod) {
     if (lod >= 1.0) {
         float qlod = lod - 1.0;
         for (int i = 0; i < 5; ++i)
-            accumRGB += textureLod(quarterLevel, center + taps[i] * offset, qlod).rgb * weights[i];
+            accumRGB += textureLod(coarseLevel, center + taps[i] * offset, qlod).rgb * weights[i];
         return accumRGB;
     }
     if (lod <= 0.0) {
         for (int i = 0; i < 5; ++i)
-            accumRGB += textureLod(halfLevel, center + taps[i] * offset, 0.0).rgb * weights[i];
+            accumRGB += textureLod(fineLevel, center + taps[i] * offset, 0.0).rgb * weights[i];
         return accumRGB;
     }
     for (int i = 0; i < 5; ++i) {
         vec2 uv = center + taps[i] * offset;
-        accumRGB += mix(textureLod(halfLevel, uv, 0.0).rgb, textureLod(quarterLevel, uv, 0.0).rgb, lod) * weights[i];
+        accumRGB += mix(textureLod(fineLevel, uv, 0.0).rgb, textureLod(coarseLevel, uv, 0.0).rgb, lod) * weights[i];
     }
     return accumRGB;
 }
@@ -502,7 +547,7 @@ void main() {
 #endif
     vec2 v = p - shape0.xy;
     vec2 halfSize = shape0.zw;
-    float r = min(shape1.x, min(halfSize.x, halfSize.y));
+    float r = cornerRadius(v);
     vec2 q = abs(v) - halfSize + r;
     vec2 grad = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
     float dPx = max(q.x, q.y) - r;
@@ -517,8 +562,8 @@ void main() {
     float dist = dPx / frame.w;
     float depth = -dist;
     float fw = (abs(grad.x) + abs(grad.y)) / frame.w;
-    vec2 halfTexSize = vec2(textureSize(halfLevel, 0));
-    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) / halfTexSize;
+    vec2 fineTexSize = vec2(textureSize(fineLevel, 0));
+    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) / fineTexSize;
 
     float lightReach = max(catchlight.x > 0.0 ? 16.0 * catchlight.w / frame.w : 0.0,
                            max(max(keyLight.x, diffuseLight.x), max(0.0, rimGeometry.x + rimGeometry.y)) + 0.5 * fw);
@@ -531,6 +576,10 @@ void main() {
     }
 
     float coverage = depth >= 0.5 * fw ? 1.0 : saturate(depth / fw + 0.5);
+#if LG_CUT
+    if (min(q.x, q.y) > 0.0 && windowCorner(v))
+        coverage = 1.0; // the window ends here, and that is cut off below
+#endif
     bool flatInterior = depth > lightReach && ringFree;
 
     // Evaluate face layer once (shared between interior fast path and bevel/rim path).
@@ -544,12 +593,12 @@ void main() {
         float lod = blurSigmaToLod(evaluateLayeredBlurSigma(dist));
         if (innerShift != 0.0 || amp != 0.0) {
             normal = ovalizeNormal(v, grad);
-            uvAxis = projectNormalToUV(normal, halfTexSize);
+            uvAxis = projectNormalToUV(normal, fineTexSize);
             haveNormal = true;
             vec2 refractedUV = sourceUV + innerShift * uvAxis;
             if (amp != 0.0) {
                 vec2 tangent = vec2(-normal.y, normal.x);
-                vec2 dispAxis = projectNormalToUV(tangent * directions.x + normal * directions.y, halfTexSize);
+                vec2 dispAxis = projectNormalToUV(tangent * directions.x + normal * directions.y, fineTexSize);
                 face = sampleSpectralDispersion(refractedUV, amp * dispAxis, lod);
             } else {
                 face = sampleBackdrop(refractedUV, lod);
@@ -576,7 +625,7 @@ void main() {
             if (mixFactor > 0.0) {
                 if (!haveNormal) {
                     normal = ovalizeNormal(v, grad);
-                    uvAxis = projectNormalToUV(normal, halfTexSize);
+                    uvAxis = projectNormalToUV(normal, fineTexSize);
                     haveNormal = true;
                 }
                 float outerShift = bevelDisplacement(depth, 0.0, refraction.z, refraction.w);
@@ -596,7 +645,7 @@ void main() {
                 if (bleedShift != 0.0) {
                     if (!haveNormal) {
                         normal = ovalizeNormal(v, grad);
-                        uvAxis = projectNormalToUV(normal, halfTexSize);
+                        uvAxis = projectNormalToUV(normal, fineTexSize);
                         haveNormal = true;
                     }
                     bleedUV = sourceUV + bleedShift * uvAxis;
@@ -658,8 +707,8 @@ void main() {
 // results to `finish`.
 inline constexpr char interior[] = R"(
 precision highp float;
-uniform sampler2D halfLevel;
-uniform sampler2D quarterLevel;
+uniform sampler2D fineLevel;
+uniform sampler2D coarseLevel;
 uniform highp vec2 extent;
 uniform vec4 u[31];
 uniform vec4 aux; // fillLod, bleedLod, invHalfTex.x, invHalfTex.y
@@ -715,15 +764,15 @@ float evaluateLayeredBlurSigma(float d) {
 }
 
 vec3 sampleBackdrop(vec2 uv, float lod) {
-#if LG_QUARTER_ONLY
-    return textureLod(quarterLevel, uv, lod - 1.0).rgb;
+#if LG_COARSE_ONLY
+    return textureLod(coarseLevel, uv, lod - 1.0).rgb;
 #else
     if (frame.z < 0.0)
         return vec3(faceAndClamp.w);
     if (lod >= 1.0)
-        return textureLod(quarterLevel, uv, lod - 1.0).rgb;
-    vec3 fine = textureLod(halfLevel, uv, 0.0).rgb;
-    return lod > 0.0 ? mix(fine, textureLod(quarterLevel, uv, 0.0).rgb, lod) : fine;
+        return textureLod(coarseLevel, uv, lod - 1.0).rgb;
+    vec3 fine = textureLod(fineLevel, uv, 0.0).rgb;
+    return lod > 0.0 ? mix(fine, textureLod(coarseLevel, uv, 0.0).rgb, lod) : fine;
 #endif
 }
 
@@ -996,8 +1045,11 @@ vec3 readable(vec3 c) {
 
 void main() {
     vec2 px = gl_FragCoord.xy;
-    float dist = outline(px - card.xy, card.zw, shape.x, shape.y);
-    if (dist >= 0.5)
+    vec2 v = px - card.xy;
+    int corners = int(style.z), corner = (v.x > 0.0 ? 1 : 0) + (v.y > 0.0 ? 2 : 0); // as `windowCorners` of the glass
+    bool windows = (corners >> corner & 1) == 1;
+    float dist = outline(v, card.zw, corners > 0 && !windows ? 0.0 : shape.x, shape.y);
+    if (dist >= 0.5 && !windows)
         discard;
     vec4 glass = texelFetch(glassTexture, ivec2(px - glassAt.xy), 0); // its alpha is the coverage of the card
     vec2 perPx = (uvBox.zw - uvBox.xy) / content.zw, uv = uvBox.xy + perPx * (px - content.xy);

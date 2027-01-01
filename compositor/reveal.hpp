@@ -38,7 +38,7 @@ struct Pose {
     double scale{1.0};
     double alpha{1.0};
     double blur{1.0};
-    double defocus{0.0}; // of everything, in points (sigma)
+    double defocus{0.0}; // of everything but the wallpaper, in points (sigma)
 };
 
 // What is left of the way: 1 at first, soon at speed, slower ever after, 0 at
@@ -71,8 +71,8 @@ struct Pose {
 // kLockSink), and the lock screen settles in front of them (os-lock): one movement
 // into the depth, in which the one fades into the other. They fade as one, and all the
 // time they still get smaller: what stood still before it is gone would seem wiped
-// out. With the fade the desktop goes out of focus, the bar as well, as whatever is
-// that far behind the lock screen. Time counts from the moment os-lock hangs its cover.
+// out. With the fade they go out of focus, the bar as well, as whatever is that far
+// behind the lock screen. The wallpaper does not: there it stays in focus. Time counts from the moment os-lock hangs its cover.
 // The lock's own surface comes after `gone`, so nothing of the desktop may be left then.
 namespace leaving {
 inline constexpr double smallest = 0.74; // further back, not thrown away
