@@ -97,13 +97,15 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     void release(Pyramid&) noexcept override;
     Result finish(const Target&, const Island&, const Pyramid&) noexcept override; // no lease: plate
     Result finishWithBlock(const Target&, const Island&, const Pyramid&, FinishBlock) noexcept;
-    // What is drawn over a picture out of focus, and the picture itself not. layer() begins it: from there on the alpha of the
-    // target counts what covers `below`, which is the target as it is then. Result::unavailable if it has none. fade() lays
-    // `below` over what came since, and with `first` that covers so much less. defocus() takes all of it off, blurs it by so
-    // many pixels (sigma) and puts it back. All of the target has to be drawn in this frame.
-    Result layer(const Target&) noexcept;
-    Result fade(const Target&, u32 below, float over, bool first) noexcept;
-    Result defocus(const Target&, u32 below, float sigma) noexcept;
+    // What is drawn over a picture out of focus, and the picture itself not. It is drawn on a layer of its own, since the
+    // screen may have no alpha, or two bits of it. layer() makes `layer` the picture `below` with an alpha of nothing: from
+    // there on that alpha counts what covers it. Result::unavailable if it has less than eight bits. fade() lays `below` over
+    // what came since, and with `first` that covers so much less. defocus() puts what is on the layer over `screen`, which
+    // still is the picture, blurred by so many pixels (sigma). Without the memory for that, and at 0, it is there as sharp as
+    // it was drawn. All of both has to be drawn in this frame.
+    Result layer(const Target& layer, u32 below) noexcept;
+    Result fade(const Target& layer, u32 below, float over, bool first) noexcept;
+    Result defocus(const Target& screen, u32 layer, float sigma) noexcept;
     void loseContext() noexcept override;
 
     // Window accents. prepareAccent() compiles, never from a draw. renderAccent() finishes the glass of an island into a
@@ -140,7 +142,7 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     bool objects() noexcept;
     bool build(Program&, const char* fragment, const std::string& defines, const char* vertex = nullptr) noexcept;
     void draw(const Program&, u32 texture, u32 width, u32 height) noexcept;
-    void cover(float alpha) noexcept; // of the bound target, all of it
+    void paste(const Target&, u32 picture, float over) noexcept; // how it blends is up to the caller
     Result check() noexcept;  // always asks
     Result passed() noexcept { return auditErrors ? check() : Result::ok; }
 

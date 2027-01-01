@@ -28,20 +28,37 @@ constexpr i32 W = 640, H = 400;
 
 struct Canvas { // stands in for the compositor's work buffer
     u32 texture{}, fbo{};
-    explicit Canvas(const std::function<Pixel(int, int)>& f) {
+    explicit Canvas(const std::function<Pixel(int, int)>& f, GLenum format = GL_RGBA8) {
         std::vector<Pixel> pixels(W * H);
         for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x)
                 pixels[static_cast<std::size_t>(y * W + x)] = f(x, y);
         glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D, texture);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        if (format == GL_RGB8) {
+            std::vector<std::array<unsigned char, 3>> opaque;
+            for (const auto& p : pixels)
+                opaque.push_back({p[0], p[1], p[2]});
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, W, H, 0, GL_RGB, GL_UNSIGNED_BYTE, opaque.data());
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        } else {
+            glTexStorage2D(GL_TEXTURE_2D, 1, format, W, H);
+            if (format == GL_RGBA8)
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        }
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     }
     ~Canvas() { glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &texture); }
+    GLint alphaBits() const {
+        GLint bits = -1;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &bits);
+        return bits;
+    }
     std::vector<Pixel> read() const {
         std::vector<Pixel> out(W * H);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -1639,15 +1656,18 @@ void windowAccent(GlesPipeline& gl) {
 } // namespace
 
 // What lies over a picture goes out of focus by what is asked for, evenly from nothing on. The picture itself never does.
-void defocus(GlesPipeline& gl) {
+void defocus(GlesPipeline& gl, GLenum format) { // of the screen
     CHECK(gl.prepare(0));
+    const Canvas sample([](int, int) { return Pixel{}; }, format);
+    std::printf("  a screen with %d bits of alpha\n", sample.alphaBits());
+    CHECK(sample.alphaBits() == (format == GL_RGB8 ? 0 : 8));
     constexpr std::array sigmas{0.5F, 1.0F, 1.95F, 3.0F, 4.0F, 6.0F, 8.0F, 11.0F, 15.0F};
-    // `over` is the screen with what was drawn on it, and its alpha how much of that there is
+    // `over` is the picture `below` with what was drawn on it, and its alpha how much of that there is
     const auto blurred = [&](const std::function<Pixel(int, int)>& over, const std::function<Pixel(int, int)>& below, float sigma) {
-        Canvas canvas(over), picture(below);
+        Canvas layer(over), screen(below, format);
         StateGuard guard;
-        CHECK(gl.defocus({canvas.fbo, canvas.texture, W, H, everything, everything}, picture.texture, sigma) == Result::ok);
-        return canvas.read();
+        CHECK(gl.defocus({screen.fbo, screen.texture, W, H, everything, everything}, layer.texture, sigma) == Result::ok);
+        return screen.read();
     };
     const auto noise = [](int x, int y) {
         const auto n = static_cast<unsigned char>((x * 7919 + y * 104729 + x * y * 31) % 251);
@@ -1707,18 +1727,76 @@ void defocus(GlesPipeline& gl) {
     }
 
     // The alpha begins at nothing, and fades with what was drawn
-    Canvas screen(noise), picture([](int, int) { return Pixel{200, 100, 0, 255}; });
+    const auto flat = [](int, int) { return Pixel{200, 100, 0, 255}; };
+    Canvas screen([](int, int) { return Pixel{1, 2, 3, 4}; }), ground(noise, format), picture(flat);
     const Target target{screen.fbo, screen.texture, W, H, everything, everything};
     StateGuard guard;
-    CHECK(gl.layer(target) == Result::ok);
-    CHECK(at(screen.read(), 7, 9) == bare(7, 9));
+    CHECK(gl.layer(target, ground.texture) == Result::ok);
+    const auto begun = screen.read();
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            CHECK(at(begun, x, y) == bare(x, y));
+    for (const GLenum poor : {GL_RGB8, GL_RGB10_A2}) { // two bits do not do
+        const Canvas none(noise, poor);
+        CHECK(gl.layer({none.fbo, none.texture, W, H, everything, everything}, ground.texture) == Result::unavailable);
+    }
     const std::array<float, 4> drawn{0, 1, 0, 1};
+    glBindFramebuffer(GL_FRAMEBUFFER, screen.fbo);
     glClearBufferfv(GL_COLOR, 0, drawn.data());
     CHECK(gl.fade(target, picture.texture, 0.25F, true) == Result::ok);
     const auto once = at(screen.read(), 7, 9);
     CHECK(std::abs(once[0] - 50) <= 1 && std::abs(once[1] - 216) <= 1 && once[2] == 0 && std::abs(once[3] - 191) <= 1);
     CHECK(gl.fade(target, picture.texture, 0.5F, false) == Result::ok);
     CHECK(std::abs(at(screen.read(), 7, 9)[0] - 125) <= 1 && at(screen.read(), 7, 9)[3] == once[3]);
+    // All of it, as on the way into the lock: the picture, a window on it that is half gone, and the blur. Without the memory for
+    // one the window is there all the same.
+    const auto locked = [&](float sigma) {
+        Canvas output(noise, format), over([](int, int) { return Pixel{}; });
+        const Target layer{over.fbo, over.texture, W, H, everything, everything};
+        CHECK(gl.layer(layer, output.texture) == Result::ok);
+        const std::array<float, 4> white{1, 1, 1, 1};
+        glBindFramebuffer(GL_FRAMEBUFFER, over.fbo);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(100, 100, 300, 200);
+        glClearBufferfv(GL_COLOR, 0, white.data());
+        glDisable(GL_SCISSOR_TEST);
+        CHECK(gl.fade(layer, output.texture, 0.5F, true) == Result::ok);
+        const auto result = gl.defocus({output.fbo, output.texture, W, H, everything, everything}, over.texture, sigma);
+        return std::pair{result, output.read()};
+    };
+    const auto limit = gl.pool.limit();
+    const auto [sharpened, sharp] = locked(0);
+    const auto [softened, soft] = locked(6);
+    gl.pool.beginFrame(); // what the last one had may go
+    gl.pool.setLimit(1);
+    const auto [refused, same] = locked(6);
+    gl.pool.setLimit(limit);
+    CHECK(sharpened == Result::ok && softened == Result::ok && refused == Result::overBudget && same == sharp);
+    int far = 0, inner = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const bool off = x < 70 || x >= 430 || y < 70 || y >= 330, in = x >= 130 && x < 370 && y >= 130 && y < 270;
+            for (std::size_t c = 0; c < 3; ++c) {
+                const int want = in ? (noise(x, y)[c] + 255) / 2 : noise(x, y)[c];
+                if (off || in)
+                    (off ? far : inner) = std::max(off ? far : inner, std::abs(at(soft, x, y)[c] - want));
+            }
+        }
+    const auto rise = [&](const std::vector<Pixel>& p) { // of the window, from two pixels before its rim to two behind it
+        std::array<double, 2> sum{}, most{};
+        for (int y = 130; y < 270; ++y)
+            for (std::size_t side = 0; side < 2; ++side) {
+                const int x = side ? 102 : 97;
+                sum[side] += at(p, x, y)[1] - noise(x, y)[1];
+                most[side] += 255 - noise(x, y)[1];
+            }
+        return sum[1] / most[1] - sum[0] / most[0];
+    };
+    const double wanted = 0.5 * std::erf(2.5 / (6 * std::numbers::sqrt2)); // half of it is left, and that is what a sigma of 6 makes of it
+    std::printf("  into the lock: the picture is off by %d, below the window by %d, whose rim rises by %.3f, and sharp by %.3f (wanted %.3f and 0.5)\n", far, inner,
+                rise(soft), rise(sharp), wanted);
+    CHECK(far == 0 && inner <= 2 && std::abs(rise(sharp) - 0.5) < 0.01 && std::abs(rise(soft) - wanted) < 0.15 * wanted);
+
     // And nothing of it is left for whoever draws next
     std::array<GLint, 4> blend{};
     glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
@@ -1767,7 +1845,8 @@ int main(int argc, char** argv) {
         perCardOpacityFade(gl);
         lightToDark(gl);
         backdropLuma(gl);
-        defocus(gl);
+        defocus(gl, GL_RGBA8);
+        defocus(gl, GL_RGB8);
         belowWindow(gl);
         rimInCorner(gl);
         windowAccent(gl);

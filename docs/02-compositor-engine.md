@@ -206,6 +206,8 @@ White ink and glass need a ground that is not too bright. The engine lays black 
 
 A lock screen paints its own wallpaper, where the engine draws nothing. It takes the number from `stats().wallpaper_shade` (`"DP-1=140 HDMI-A-1=0"`, thousandths). `wallpaper_shades` counts the changes.
 
+On the way into a lock the windows and the bar go out of focus and the wallpaper does not. For those frames they are drawn on a work buffer with an alpha of its own (`ARGB8888`, or half floats on a deeper screen), since a ten-bit screen has only two bits of it. `stats().defocus_frames` counts the frames blurred that way, about ten for a lock with windows at 60 Hz, and `defocus_unblurred` those that should have been and were not. It stays 0.
+
 ## 6. ABI guard, Lua and rebuilds
 
 Keep [DESIGN.hpp](/home/naen/Projects/liquid-glass-engine/compositor/DESIGN.hpp) C++20. Compile every translation unit that includes Hyprland headers as **C++23** with matching GCC, libstdc++ and dependency flags. C++20 fails on this installation's `std::expected` and `std::print`. The [pkg-config file](/usr/share/pkgconfig/hyprland.pc) supplies headers and dependencies. It does not provide a stable `libhyprland`. Use `pkg-config lua` only after confirming that its major/minor matches the host's Lua 5.5.

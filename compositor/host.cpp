@@ -280,7 +280,7 @@ struct Reveal {
     struct Backdrop {
         SP<Render::IFramebuffer> picture; // the screen before its first window, for the time of one frame
         double over{};                    // how much of it still lies over the windows
-        bool layered{};                   // what comes on top goes out of focus, until Defocus: the screen's alpha says where it is
+        bool layered{};                   // what comes on top goes out of focus: until Defocus it is drawn on a layer, and `picture` is the screen itself
         bool first{true};                 // no other such pass of this frame below it, as for a special workspace
     };
     PHLMONITORREF monitor;
@@ -318,7 +318,7 @@ constexpr char curtainName[] = "os-lock-curtain";
 struct Counts {
     u64 frames{}, framesRequested{}, hits{}, misses{}, unknownDamage{}, ownDamage{}, frameMarkers{}, plainCommits{},
         coverageFailures{}, fillFailures{}, lightEvents{}, lightTurns{}, blurSuppressed{}, replays{}, prepared{}, activated{}, rejected{}, revoked{},
-        adaptiveFlips{}, wakeups{}, lookedAhead{}, shades{};
+        adaptiveFlips{}, wakeups{}, lookedAhead{}, shades{}, defocused{}, undefocused{};
 };
 
 class Host {
@@ -500,6 +500,7 @@ class Host {
     void stack(const Event::SRenderStageEvent&);
     bool seen(IPassElement&) const;
     UP<IPassElement> defocus(IPassElement&) const;
+    void refocus(const Event::SRenderStageEvent&) const;
 
     // control
     Result configure(const OptionsV1&);
@@ -574,6 +575,41 @@ std::unique_ptr<Drawn> targetOf(Render::CRenderContext& ctx) {
     return out;
 }
 
+// From here on everything is drawn on a picture of the screen with an alpha of its own, until backOn(). The screen's may
+// have two bits, or none. Hyprland draws to m_data.currentFB and to nothing else before the end of the frame.
+bool ontoLayer(Render::CRenderContext& ctx) {
+    const auto screen = ctx.m_data.currentFB;
+    const auto m = ctx.m_data.pMonitor.lock();
+    if (!host || !m)
+        return false;
+    const auto format = screen->m_drmFormat;
+    const bool eight = format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888 || format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_ABGR8888;
+    const auto layer = m->resources()->getUnusedWorkBuffer(eight ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_ABGR16161616F, screen->imageDescription());
+    if (!layer || !layer->getTexture() || layer->m_size != screen->m_size)
+        return false;
+    g_pHyprRenderer->bindFB(ctx, layer);
+    if (const auto target = targetOf(ctx)) {
+        StateGuard guard;
+        if (host->gl.layer(*target, screen->getTexture()->m_texID) == Result::ok)
+            return true;
+    }
+    g_pHyprRenderer->bindFB(ctx, screen);
+    return false;
+}
+
+// Ends it. Whatever comes of the rest, the screen is what is drawn to again.
+void backOn(Render::CRenderContext& ctx, const SP<Render::IFramebuffer>& screen, float sigma) {
+    const auto layer = ctx.m_data.currentFB;
+    g_pHyprRenderer->bindFB(ctx, screen);
+    const auto target = targetOf(ctx);
+    if (!host || !target || !layer || !layer->getTexture())
+        return;
+    StateGuard guard;
+    const bool done = host->gl.defocus(*target, layer->getTexture()->m_texID, sigma) == Result::ok;
+    ++(done && sigma > 0.0F ? host->counts.defocused : host->counts.undefocused);
+    host->counts.fillFailures += !done;
+}
+
 // Stands below and above all windows of a monitor. Below, it keeps the screen as
 // it is. Above, it lays that over the windows, which are drawn as they will stay:
 // together a cross-fade from the bare screen to the finished one, in which
@@ -600,6 +636,15 @@ class Fade final : public IPassElement {
         const auto from = ctx.m_data.currentFB;
         if (!from || !from->getTexture() || ctx.m_data.damage.empty())
             return;
+        if (backdrop_->layered && backdrop_->first) {
+            if (ontoLayer(ctx)) {
+                backdrop_->picture = from;
+                return;
+            }
+            backdrop_->layered = false; // they only fade
+            if (host)
+                ++host->counts.undefocused;
+        }
         const auto picture = g_pHyprRenderer->getWorkBuffer(ctx);
         if (!picture)
             return; // then the windows are simply there
@@ -616,11 +661,6 @@ class Fade final : public IPassElement {
         }
         g_pHyprOpenGL->blend(blended);
         backdrop_->picture = picture;
-        if (backdrop_->layered && backdrop_->first)
-            if (const auto target = targetOf(ctx)) {
-                StateGuard guard;
-                backdrop_->layered = host && host->gl.layer(*target) == Result::ok;
-            }
     }
 
     void lay(Render::CRenderContext& ctx) const {
@@ -649,19 +689,14 @@ class Fade final : public IPassElement {
     }
 };
 
-// Right below os-lock's cover: the windows and the bar out of focus on their way back. The wallpaper stays as it is. It is the
-// lock screen's, too, and going out of focus and back again it would only waver.
+// Right below os-lock's cover, or at the end of a frame that has none: the windows and the bar out of focus on their way
+// back. The wallpaper stays as it is. It is the lock screen's, too, and going out of focus and back again it would only waver.
 class Defocus final : public IPassElement {
   public:
     Defocus(std::shared_ptr<Reveal::Backdrop> behind, float sigma) : behind_(std::move(behind)), sigma_(sigma) {}
     std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
-        const auto picture = std::exchange(behind_->picture, nullptr);
-        const auto target = picture && behind_->layered ? targetOf(ctx) : nullptr;
-        if (!host || !target)
-            return {};
-        StateGuard guard;
-        if (host->gl.defocus(*target, picture->getTexture()->m_texID, sigma_) != Result::ok)
-            ++host->counts.fillFailures;
+        if (const auto screen = std::exchange(behind_->picture, nullptr); screen && behind_->layered)
+            backOn(ctx, screen, sigma_);
         return {};
     }
     bool needsLiveBlur(Render::CRenderContext&) override { return false; }
@@ -1830,6 +1865,7 @@ void Host::stage(const Event::SRenderStageEvent& event) {
         case RENDER_PRE_WINDOWS: // once more for every special workspace
         case RENDER_POST_WINDOWS: stack(event); break;
         case RENDER_LAST_MOMENT:
+            refocus(event);
             if (frame.open && event.context)
                 lastMoment(event.context->get());
             frame.open = false;
@@ -2802,7 +2838,8 @@ void Host::gather(const PHLMONITOR& m, bool leaving) {
             if (leaving) {
                 reveal->rehearsed = true;
                 reveal->pose = {};
-            } else if (const auto curtain = curtainOn(m))
+            }
+            if (const auto curtain = curtainOn(m))
                 if (const auto surface = curtain->m_layerSurface->m_surface.lock()) {
                     reveal->curtain = curtain;
                     reveal->lifting = surface->m_events.commit.listen([reveal] { reveal->lifted = true; });
@@ -2854,7 +2891,7 @@ void Host::advance(Reveal& r, const PHLMONITOR& m) {
         return;
     const double before = r.pose.alpha;
     r.pose = r.leaving ? reveal::leaving::pose(seconds) : reveal::pose(seconds, r.out);
-    if (std::min(before, r.pose.alpha) < 1.0) // the fade covers whatever comes with the windows, up to a dimmed screen
+    if (std::min(before, r.pose.alpha) < 1.0 || r.pose.defocus > 0.0) // the fade or defocus covers the whole monitor
         g_pHyprRenderer->damageMonitor(m);
     for (const auto& ref : r.windows) {
         const auto w = ref.lock();
@@ -2898,7 +2935,7 @@ void Host::stack(const Event::SRenderStageEvent& event) {
     };
     if (event.stage == RENDER_PRE_WINDOWS && !reveal->stacking) {
         reveal->stacking = true;
-        if (reveal->pose.alpha < 1.0 && reveal->drawn()) {
+        if ((reveal->pose.alpha < 1.0 || (reveal->leaving && reveal->pose.defocus > 0.0)) && reveal->drawn()) {
             // Only if the curtain comes as well, which ends it
             const bool layered = reveal->leaving && reveal->pose.defocus > 0.0 && curtainOn(event.monitor);
             reveal->backdrop = std::make_shared<Reveal::Backdrop>(nullptr, 1.0 - reveal->pose.alpha, layered, !reveal->behind);
@@ -2965,6 +3002,16 @@ UP<IPassElement> Host::defocus(IPassElement& element) const {
     // Hyprland's own blur takes the alpha below it along, which is not a picture's now. Nobody sees that it is missing.
     static_cast<CSurfacePassElement&>(element).m_data.blur = false;
     return {};
+}
+
+// The cover did not come after all. What was queued ends up on the screen all the same, as sharp as it is.
+void Host::refocus(const Event::SRenderStageEvent& event) const {
+    auto* const reveal = revealOn(event.monitor);
+    auto& ctx = g_pHyprRenderer->context();
+    if (!reveal || !reveal->behind || !event.context || &event.context->get() != &ctx)
+        return;
+    UP<IPassElement> element = makeUnique<Defocus>(std::exchange(reveal->behind, nullptr), 0.0F);
+    hooks::add.original<hooks::AddFn>()(&ctx.m_pass, std::move(element));
 }
 
 // ---- control -------------------------------------------------------------
@@ -3068,6 +3115,8 @@ void Host::stats(Stats& out) {
     n("damage_own", counts.ownDamage);
     n("coverage_failures", counts.coverageFailures);
     n("fill_failures", counts.fillFailures);
+    n("defocus_frames", counts.defocused);       // on the way into a lock, with the windows and the bar out of focus
+    n("defocus_unblurred", counts.undefocused); // that should have been, and were not
     n("replays", counts.replays);
     n("light_events", counts.lightEvents);
     n("light_turns", counts.lightTurns);

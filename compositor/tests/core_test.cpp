@@ -583,7 +583,7 @@ void windowLeave() {
         const auto now = leaving::pose(t);
         CHECK(now.scale <= before.scale && now.alpha <= before.alpha && now.blur <= before.blur && now.scale >= leaving::smallest && now.alpha >= 0);
         CHECK(now.alpha == 1 || now.scale < 1); // nothing fades before it moves
-        CHECK(now.defocus >= before.defocus && now.defocus <= leaving::farthest && (now.alpha < 1 || now.defocus < 1e-9)); // only while all is redrawn
+        CHECK(now.defocus >= before.defocus && now.defocus <= leaving::farthest && (now.scale < 1 || now.defocus < 1e-9)); // only while moving
         CHECK(t + 0.02 > gone || now.scale - leaving::pose(t + 0.02).scale > 0.002); // and stands still only once it is gone
         CHECK(leaving::scale(t, 1) >= now.scale && leaving::scale(t, 2) >= leaving::scale(t, 1) && leaving::scale(t, 9) == leaving::scale(t, 2)); // in front goes first
         CHECK(now.alpha == 1 || leaving::scale(t, 9) < 1); // and the last of them has set out as well

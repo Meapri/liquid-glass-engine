@@ -98,14 +98,14 @@ layout(location = 0) out vec4 fragColor;
 void main() { fragColor = vec4(texelFetch(source, ivec2(gl_FragCoord.xy), 0).rgb * lod, lod); }
 )";
 
-// What lies over `below` out of focus, from the levels D1 and D2 made of it, and `below` as it is. A level spreads 1.95 pixels times two for each one
-// further down; between two of them the variances mix, and below the first one it lies over the sharp picture. The levels
-// are coarse, so they are read with a cubic B-spline, in four taps.
+// What the levels D1 and D2 were made of, out of focus, to be blended over the picture it was drawn on. A level spreads
+// 1.95 pixels times two for each one further down; between two of them the variances mix, and below the first one it lies
+// over the sharp picture. The levels are coarse, so they are read with a cubic B-spline, in four taps.
 inline constexpr char defocus[] = R"(
 precision highp float;
 uniform sampler2D fineLevel;
 uniform sampler2D coarseLevel;
-uniform sampler2D below;
+uniform sampler2D sharp;   // the same before, and with the picture below it
 uniform highp vec2 extent; // the target, read by the vertex stage
 uniform vec4 window;       // pixels under the levels, and the last mip of the coarse level
 uniform float lod;         // the variance, in that of the fine level, which is half as large as the screen here
@@ -125,10 +125,9 @@ void main() {
     vec4 fine = level < 0.5 ? cubic(fineLevel, 0.0, uv) : cubic(coarseLevel, level - 1.0, uv);
     vec4 layer = next > 0.0 ? mix(fine, cubic(coarseLevel, min(level, window.z), uv), next) : fine;
     // The target may have eight bits, and a dark wallpaper would band
-    vec3 color = layer.rgb + (1.0 - layer.a) * texelFetch(below, ivec2(gl_FragCoord.xy), 0).rgb;
-    color += layer.a * (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    vec3 color = layer.rgb + layer.a * (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
     float over = min(lod, 1.0);
-    fragColor = vec4(clamp(color, 0.0, 1.0) * over, over);
+    fragColor = vec4(mix(texelFetch(sharp, ivec2(gl_FragCoord.xy), 0).rgb, color, over), 1.0 - over * (1.0 - layer.a));
 }
 )";
 

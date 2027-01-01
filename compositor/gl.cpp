@@ -243,7 +243,7 @@ bool GlesPipeline::build(Program& out, const char* fragment, const std::string& 
     glUniform1i(glGetUniformLocation(p.id, "coarseLevel"), 1);
     glUniform1i(glGetUniformLocation(p.id, "glassTexture"), 1);
     glUniform1i(glGetUniformLocation(p.id, "covered"), 1);
-    glUniform1i(glGetUniformLocation(p.id, "below"), 2);
+    glUniform1i(glGetUniformLocation(p.id, "sharp"), 2);
     out = p;
     return true;
 } catch (...) {
@@ -434,35 +434,13 @@ Result GlesPipeline::reduce(const Level& fine, const Level& coarse) noexcept {
     return passed();
 }
 
-void GlesPipeline::cover(float alpha) noexcept {
-    const std::array<float, 4> value{0, 0, 0, alpha};
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
-    glClearBufferfv(GL_COLOR, 0, value.data());
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-}
-
-Result GlesPipeline::layer(const Target& target) noexcept {
-    if (!defocus_.id || !fade_.id || !captureLayer_.id || !target.fbo)
-        return Result::unavailable;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
-    GLint bits = 0;
-    glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &bits);
-    if (bits < 1)
-        return Result::unavailable;
-    cover(0.0F);
-    return passed();
-}
-
-Result GlesPipeline::fade(const Target& target, u32 below, float over, bool first) noexcept {
-    if (!fade_.id || !target.fbo || !below || below == target.texture)
-        return Result::unavailable;
+void GlesPipeline::paste(const Target& target, u32 picture, float over) noexcept {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
     glViewport(0, 0, target.width, target.height);
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
-    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, first ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, below);
+    glBindTexture(GL_TEXTURE_2D, picture);
     glBindSampler(0, linear_);
     glBindVertexArray(vao_);
     glUseProgram(fade_.id);
@@ -473,16 +451,37 @@ Result GlesPipeline::fade(const Target& target, u32 below, float over, bool firs
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); // what a StateGuard expects to find
+}
+
+Result GlesPipeline::layer(const Target& layer, u32 below) noexcept {
+    if (!defocus_.id || !fade_.id || !captureLayer_.id || !layer.fbo || !below || below == layer.texture)
+        return Result::unavailable;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, layer.fbo);
+    GLint bits = 0;
+    glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &bits);
+    if (bits < 8)
+        return Result::unavailable;
+    glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ZERO);
+    paste(layer, below, 1.0F);
     return passed();
 }
 
-Result GlesPipeline::defocus(const Target& target, u32 below, float sigma) noexcept {
+Result GlesPipeline::fade(const Target& layer, u32 below, float over, bool first) noexcept {
+    if (!fade_.id || !layer.fbo || !below || below == layer.texture)
+        return Result::unavailable;
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, first ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
+    paste(layer, below, over);
+    return passed();
+}
+
+Result GlesPipeline::defocus(const Target& screen, u32 layer, float sigma) noexcept {
     constexpr float fineLevel = 1.95F * 1.95F; // variance
     constexpr i32 step = 64;                   // so that every level is half of the one above
-    if (!defocus_.id || !captureLayer_.id || !target.fbo || !target.texture || !below || target.width <= 0 || target.height <= 0)
+    if (!defocus_.id || !fade_.id || !captureLayer_.id || !screen.fbo || !screen.texture || !layer || layer == screen.texture || screen.width <= 0 ||
+        screen.height <= 0)
         return Result::unavailable;
-    const Rect all{0, 0, target.width, target.height};
-    const i32 width = (target.width + step - 1) / step * step, height = (target.height + step - 1) / step * step;
+    const Rect all{0, 0, screen.width, screen.height};
+    const i32 width = (screen.width + step - 1) / step * step, height = (screen.height + step - 1) / step * step;
     Pyramid levels;
     // What is out of focus needs no single pixels: it starts at half the size
     auto result = sigma > 0.0F ? pool.reserve(static_cast<u32>(width / 2), static_cast<u32>(height / 2), levels, true) : Result::ok;
@@ -490,10 +489,10 @@ Result GlesPipeline::defocus(const Target& target, u32 below, float sigma) noexc
         ++counters.d1;
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, levels.fine.fbo);
         glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, below);
+        glBindTexture(GL_TEXTURE_2D, screen.texture); // nothing was drawn on it since layer()
         glBindSampler(1, linear_);
         glBindSampler(0, linear_);
-        draw(captureLayer_, target.texture, levels.fine.width, levels.fine.height);
+        draw(captureLayer_, layer, levels.fine.width, levels.fine.height);
         glUniform4f(captureLayer_.window, static_cast<float>(all.x0), static_cast<float>(all.y0), static_cast<float>(all.x1), static_cast<float>(all.y1));
         glUniform2f(captureLayer_.origin, 0, 0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -505,12 +504,12 @@ Result GlesPipeline::defocus(const Target& target, u32 below, float sigma) noexc
         glActiveTexture(GL_TEXTURE2);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
         glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
-        glViewport(0, 0, target.width, target.height);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen.fbo);
+        glViewport(0, 0, screen.width, screen.height);
         glEnable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        const std::array<u32, 3> textures{levels.fine.texture, levels.coarse.texture, below};
+        const std::array<u32, 3> textures{levels.fine.texture, levels.coarse.texture, layer};
         for (u32 i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, textures[i]);
@@ -518,11 +517,11 @@ Result GlesPipeline::defocus(const Target& target, u32 below, float sigma) noexc
         }
         glBindVertexArray(vao_);
         glUseProgram(defocus_.id);
-        glUniform2f(defocus_.extent, static_cast<float>(target.width), static_cast<float>(target.height));
+        glUniform2f(defocus_.extent, static_cast<float>(screen.width), static_cast<float>(screen.height));
         glUniform4f(defocus_.window, static_cast<float>(width), static_cast<float>(height),
                     static_cast<float>(Pool::coarseMips(levels.fine.width, levels.fine.height) - 1), 0);
         glUniform1f(defocus_.lod, sigma * sigma / fineLevel);
-        for (const auto& r : target.repaint) {
+        for (const auto& r : screen.repaint) {
             glUniform4f(defocus_.rect, static_cast<float>(r.x0), static_cast<float>(r.y0), static_cast<float>(r.x1), static_cast<float>(r.y1));
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
@@ -530,10 +529,13 @@ Result GlesPipeline::defocus(const Target& target, u32 below, float sigma) noexc
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
         glBindSampler(2, static_cast<GLuint>(sampler));
         result = passed();
+    } else {
+        glBlendFunc(GL_ONE, GL_ZERO);
+        paste(screen, layer, 1.0F);
+        if (const auto pasted = passed(); result == Result::ok)
+            result = pasted;
     }
     release(levels);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
-    cover(1.0F); // the screen is opaque again, whatever happened
     return result;
 }
 
