@@ -22,6 +22,9 @@ hyprctl plugin unload "$plugin"; sleep .5
 expect_event glass "global removed" "manual unload withdraws the global" 3
 kill $pid_glass; sleep .3 # client dies while its resources are inert
 hyprctl plugin load "$plugin"; sleep 1
+for rules in no some; do
+[ $rules = some ] && nobody; rm -f /tmp/late.in
 start late glass dark; say late prepare; say late activate; expect_event late "active 2" "a new client works after that"
-kill -9 $pid_late; sleep .4; snap; expect "a killed client leaves nothing behind" "${S[bindings]} == 0 && ${S[pool_bytes]} == 0"
+kill -9 $pid_late; sleep .4; snap; expect "a killed client leaves nothing behind, with $rules rules" "${S[bindings]} == 0 && ${S[pool_leases]} == 0 && ${S[pool_bytes]} == 0 && ${S[window_rules]} == $([ $rules = some ]; echo $((!$?)))"
+done
 finish

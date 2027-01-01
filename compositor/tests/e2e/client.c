@@ -271,7 +271,7 @@ static void replace(uint32_t phase) {
 static void prepared(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo) {
     (void)d; (void)hi;
     printf("prepared %u\n", lo);
-    if (late && g == glass) { replace(1); paint_glass(); attach(NULL); wl_surface_commit(surface); }
+    if (late && g == glass && strcmp(getenv("GLASS_LATE"), "hold")) { replace(1); paint_glass(); attach(NULL); wl_surface_commit(surface); }
 }
 static void active(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo) { (void)d; (void)g; (void)hi; printf("active %u\n", lo); }
 static void rejected(void* d, struct lumen_glass_surface_v1* g, uint32_t hi, uint32_t lo, uint32_t r) { (void)d; (void)g; (void)hi; printf("rejected %u reason %u\n", lo, r); }
@@ -542,6 +542,8 @@ int main(int argc, char** argv) {
     for (;;) {
         while (wl_display_prepare_read(display)) wl_display_dispatch_pending(display);
         wl_display_flush(display);
+        fds[1].fd = image || locking ? 0 : -1; // no command before there is something to draw on, however busy the machine is
+        fds[1].revents = 0;
         poll(fds, 2, -1);
         if (fds[0].revents & POLLIN) wl_display_read_events(display); else wl_display_cancel_read(display);
         if (wl_display_dispatch_pending(display) < 0 || fds[0].revents & (POLLHUP | POLLERR)) {

@@ -372,28 +372,43 @@ class Host {
     std::unordered_map<const Desktop::View::CWindow*, std::pair<PHLWINDOWREF, const WindowRule*>> verdicts;
     std::shared_ptr<Plane> laying; // waits for the surface that carries its bar
 
-    // Damage recorded while one owner commits, see hkCommit.
-    struct Scope {
-        std::array<std::pair<Output*, CRegion>, 2> inlineDamage;
-        std::size_t count{};
-        std::vector<std::pair<Output*, CRegion>> overflow;
-        void push(Output* o, const CRegion& r) {
-            if (count < inlineDamage.size())
-                inlineDamage[count++] = {o, r};
+    // While it lives, damage goes to it instead of a journal, until it is known whose that is. It names the rings and not
+    // the outputs: what runs meanwhile may take the last glass away, and the outputs with it.
+    class Recording {
+      public:
+        explicit Recording(Host& host) : host_(host), outer_(std::exchange(host.recording, this)) {}
+        ~Recording() { host_.recording = outer_; }
+        Recording(const Recording&) = delete;
+        Recording& operator=(const Recording&) = delete;
+        void push(const Monitor::CDamageRing* ring, const CRegion& region) {
+            if (count_ < few_.size())
+                few_[count_++] = {ring, region};
             else
-                overflow.emplace_back(o, r);
+                more_.emplace_back(ring, region);
         }
-        template <class Fn>
-        void forEach(Fn&& fn) const {
-            for (std::size_t i = 0; i < count; ++i)
-                fn(inlineDamage[i].first, inlineDamage[i].second);
-            for (const auto& [o, r] : overflow)
-                fn(o, r);
+        void attribute(u64 producer) const {
+            const auto record = [&](const auto& taken) {
+                if (auto* const output = host_.find(taken.first))
+                    output->record(producer, taken.second);
+            };
+            std::ranges::for_each(few_ | std::views::take(count_), record);
+            std::ranges::for_each(more_, record);
         }
+
+      private:
+        using Taken = std::pair<const Monitor::CDamageRing*, CRegion>;
+        Host& host_;
+        Recording* outer_;
+        std::array<Taken, 2> few_; // no allocation for these
+        std::size_t count_{};
+        std::vector<Taken> more_;
     };
-    Scope* scope{};
+    Recording* recording{};
 
     [[nodiscard]] bool journaling() const { return !bySurface.empty() || accenting; }
+    // Any glass at all. Rules alone are none, as long as no window matches one.
+    [[nodiscard]] bool glazed() const { return !bySurface.empty() || !accents.empty(); }
+    void trim(); // with the last glass
     Binding* find(u64 id) const;
     Accent* accentOf(u64 id) const;
     template <class Fn>
@@ -436,7 +451,7 @@ class Host {
     bool speaks(const PHLWINDOW&) const; // the application places its glass itself
     static bool concealed(const PHLWINDOW&);
     void conceal(const PHLWINDOW&);
-    static u64 held(const Binding&);
+    static u64 held(const Binding&, std::optional<MONITORID> except = {}); // bytes of its pyramids
     void followContent();
 
     // damage and frames
@@ -509,6 +524,8 @@ class Host {
     Result configure(const OptionsV1&);
     Result setPalette(Palette&&);
     void stats(Stats&);
+    void forget(const PHLMONITOR&); // it is gone, or off
+    void forgetClosed();            // windows
     void shutdown();
 };
 
@@ -518,6 +535,8 @@ std::unique_ptr<Host> host;
 
 constexpr char underlayName[] = "LumenGlassUnderlay";
 constexpr char overlayName[] = "LumenGlassWindowAccent";
+constexpr char fadeName[] = "LumenGlassFade";
+constexpr char defocusName[] = "LumenGlassDefocus";
 
 // Fills and finishes one plane right before its foreground surface draws.
 class Underlay final : public IPassElement {
@@ -626,7 +645,7 @@ class Fade final : public IPassElement {
     }
     bool needsLiveBlur(Render::CRenderContext&) override { return false; }
     bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
-    const char* passName() override { return "LumenGlassFade"; }
+    const char* passName() override { return fadeName; }
     ePassElementType type() override { return EK_CUSTOM; }
     bool undiscardable(Render::CRenderContext&) override { return true; }
     bool disableSimplification(Render::CRenderContext&) override { return true; } // what a window covers is needed too
@@ -704,7 +723,7 @@ class Defocus final : public IPassElement {
     }
     bool needsLiveBlur(Render::CRenderContext&) override { return false; }
     bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
-    const char* passName() override { return "LumenGlassDefocus"; }
+    const char* passName() override { return defocusName; }
     ePassElementType type() override { return EK_CUSTOM; }
     bool undiscardable(Render::CRenderContext&) override { return true; }
     bool disableSimplification(Render::CRenderContext&) override { return true; }
@@ -883,7 +902,7 @@ void hkAdd(Render::CRenderPass* pass, UP<IPassElement>&& element) {
 // input for its glass, unless the commit also moved or restacked the layer.
 void hkCommit(Desktop::View::CLayerSurface* layer) {
     const auto original = commit.original<CommitFn>();
-    const auto shell = host && host->journaling() && !host->scope && layer ? layer->m_layerSurface.lock() : nullptr;
+    const auto shell = host && host->journaling() && !host->recording && layer ? layer->m_layerSurface.lock() : nullptr;
     const auto surface = shell && layer->mapped() ? shell->m_surface.lock() : nullptr;
     const auto it = surface ? host->bySurface.find(surface.get()) : decltype(host->bySurface.end()){};
     if (!surface || it == host->bySurface.end()) {
@@ -893,22 +912,18 @@ void hkCommit(Desktop::View::CLayerSurface* layer) {
     const u64 owner = it->second->id;
     const auto before = std::tuple{layer->m_geometry.x, layer->m_geometry.y, layer->m_geometry.w, layer->m_geometry.h, layer->m_layer};
     bool stationary = shell->m_current.committed == 0;
-    Host::Scope scope;
-    host->scope = &scope;
+    Host::Recording taken{*host};
     original(layer);
-    host->scope = nullptr;
     stationary = stationary &&
         before == std::tuple{layer->m_geometry.x, layer->m_geometry.y, layer->m_geometry.w, layer->m_geometry.h, layer->m_layer};
-    scope.forEach([&](Output* output, const CRegion& region) {
-        output->record(stationary ? owner : unknown, region);
-    });
+    taken.attribute(stationary ? owner : unknown);
 }
 
 bool hkDamage(Monitor::CDamageRing* ring, const CRegion& region) {
     if (host && host->journaling())
         if (auto* output = host->find(ring)) {
-            if (host->scope)
-                host->scope->push(output, region);
+            if (host->recording)
+                host->recording->push(ring, region);
             else
                 output->record(unknown, region);
         }
@@ -918,16 +933,14 @@ bool hkDamage(Monitor::CDamageRing* ring, const CRegion& region) {
 // What a window draws is no news for glass below it, and none for the glass on its own bar.
 void hkContent(Render::IHyprRenderer* renderer, SP<CWLSurfaceResource> surface, double x, double y, double scale) {
     const auto original = content.original<ContentFn>();
-    if (!host || !host->journaling() || host->scope || !surface) {
+    if (!host || !host->journaling() || host->recording || !surface) {
         original(renderer, surface, x, y, scale);
         return;
     }
     const u64 producer = contentOf(surface.get());
-    Host::Scope scope;
-    host->scope = &scope;
+    Host::Recording taken{*host};
     original(renderer, surface, x, y, scale);
-    host->scope = nullptr;
-    scope.forEach([&](Output* output, const CRegion& region) { output->record(producer, region); });
+    taken.attribute(producer);
 }
 
 Monitor::CDamageRing::CTransaction hkTransaction(Monitor::CDamageRing* ring) {
@@ -1021,13 +1034,10 @@ void Host::damage(const PHLMONITOR& m, u64 producer, const CRegion& region) {
     if (!m || region.empty())
         return;
     // Attributed to its owner: our repaints are never input for our own glass.
-    Scope own;
-    auto* const outer = scope;
-    scope = &own;
+    Recording own{*this};
     ++counts.framesRequested;
     m->addDamage(region);
-    scope = outer;
-    own.forEach([&](Output* output, const CRegion& r) { output->record(producer, r); });
+    own.attribute(producer);
 }
 
 void Host::damageCards(Binding& b) {
@@ -1081,7 +1091,7 @@ void Host::pointerMoved(const Vector2D& position) {
 }
 
 void Host::followPointer() {
-    if (bySurface.empty() && accents.empty())
+    if (!glazed())
         pointer.reset();
     else if (!pointer)
         pointer = Event::bus()->m_events.input.mouse.move.listen([](const Vector2D& position, Event::SCallbackInfo&) {
@@ -1352,6 +1362,10 @@ void Host::destroyed(u64 id) {
     registry.destroy({id});
     const bool guest = b.guest;
     bindings.erase(it);
+    if (!glazed() && gl.pool.bytes() && g_pHyprOpenGL) { // it looked ahead and never showed its glass
+        g_pHyprOpenGL->makeEGLCurrent();
+        trim();
+    }
     if (guest)
         followContent();
     if (w && w->mapped()) // a rule may take over
@@ -1444,10 +1458,11 @@ void Host::conceal(const PHLWINDOW& w) {
         }
 }
 
-u64 Host::held(const Binding& b) {
+u64 Host::held(const Binding& b, std::optional<MONITORID> except) {
     u64 bytes = 0;
     for (const auto& [key, state] : b.cards)
-        bytes += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
+        if (key.first != except)
+            bytes += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
     return bytes;
 }
 
@@ -1588,6 +1603,8 @@ void Host::queued(Binding& b, WP<SSurfaceState> state) {
         if (!state->updated.all)
             state->updated.bits.damage = true;
     }
+    // Hyprland drops a commit of nothing without a word, and committed() would never come for it.
+    std::erase_if(b.queue, [](const auto& q) { return !q.staged && q.state.expired(); });
     b.queue.push_back({state, std::exchange(b.pending, std::nullopt)});
 }
 
@@ -1709,6 +1726,13 @@ void Host::apply(Binding& b, const Binding::Staged& staged) {
     shim->active(b.id, staged.serial);
 }
 
+// Idle textures wait for the next rebuild and age by frames. Without glass there is neither, and they would stay for good.
+// The context is current.
+void Host::trim() {
+    if (!glazed())
+        gl.pool.trim();
+}
+
 // Drops ownership and every staged list. Idempotent.
 void Host::clear(Binding& b, std::optional<u32> revokeReason) {
     b.pending.reset();
@@ -1735,8 +1759,7 @@ void Host::clear(Binding& b, std::optional<u32> revokeReason) {
         for (auto& [key, state] : b.cards)
             gl.release(state.entry.levels);
         b.cards.clear();
-        if (!journaling()) // nothing left to swap with
-            gl.pool.trim();
+        trim();
     }
     if (!journaling())
         outputs.clear();
@@ -2295,6 +2318,8 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             continue;
         auto island = p.islands[i];
         gl.view = p.views[i];
+        auto block = p.blocks[i];
+        Rect tile = island.key.tile;
         Pyramid levels; // none: an opaque, readable plate
         if (!p.plate) {
             // Snapshots and captures reuse the last live backdrop and never fill.
@@ -2303,15 +2328,21 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
                 entry = island.entry;
             else if (const auto state = b.cards.find({p.monitor, island.key.card}); state != b.cards.end())
                 entry = &state->second.entry;
-            if (entry && gl.pool.valid(entry->levels.lease) && entry->key.tile == island.key.tile && (!live || !entry->dirty))
+            // A card may have moved since the last frame, and its layer be gone before the next one. Its last picture then
+            // shows what was captured, as long as that reaches under all of it: a plate would flash up in the fade.
+            const auto under = cardBox(island.lens, island.paint); // its shadow samples nothing
+            const bool reaches = entry && (entry->key.tile == tile || (!live && entry->key.outputEpoch == island.key.outputEpoch && under.clip(entry->key.tile) == under));
+            if (reaches && gl.pool.valid(entry->levels.lease) && (!live || !entry->dirty)) {
                 levels = entry->levels;
+                tile = entry->key.tile;
+                block = sampledFrom(block, island.paint, tile);
+            }
         }
         if (accent && !levels.lease) // it did not ask for glass, so it does not get a plate either
             continue;
         if (shift) {
             const auto dx = static_cast<i32>(shift->x), dy = static_cast<i32>(shift->y);
             island.paint = {island.paint.x0 + dx, island.paint.y0 + dy, island.paint.x1 + dx, island.paint.y1 + dy};
-            auto block = p.blocks[i];
             block.v[FinishBlock::frame][0] += static_cast<float>(dx);
             block.v[FinishBlock::frame][1] += static_cast<float>(dy);
             (void)gl.finishWithBlock(to, island, levels, block);
@@ -2337,11 +2368,11 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
                 shape->radius *= scale;
                 island.paint = island.paint.clip(shape->box);
             }
-            const auto block = p.darkMix ? finishBlock(lens, island.paint, island.key.tile, gl.view, *p.darkMix)
-                                         : finishBlock(lens, palettes.get(lens.paletteRevision), island.paint, island.key.tile, gl.view);
+            block = p.darkMix ? finishBlock(lens, island.paint, tile, gl.view, *p.darkMix)
+                              : finishBlock(lens, palettes.get(lens.paletteRevision), island.paint, tile, gl.view);
             (void)gl.finishWithBlock(to, island, levels, shape ? cutTo(block, island.paint, *shape) : block);
         } else {
-            (void)gl.finishWithBlock(to, island, levels, p.blocks[i]);
+            (void)gl.finishWithBlock(to, island, levels, block);
         }
     }
 }
@@ -2365,8 +2396,7 @@ Accent* Host::accentOf(u64 id) const {
 u64 Host::accentBytes() const {
     u64 bytes = 0;
     for (const auto& [window, a] : accents) {
-        for (const auto& [key, state] : a->b.cards)
-            bytes += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
+        bytes += held(a->b);
         for (const auto& [key, glass] : a->glass)
             bytes += glass.texture.bytes();
     }
@@ -2383,14 +2413,10 @@ void Host::grant(MONITORID monitor) {
     for (const auto& [id, b] : bindings) {
         shell += b->claim;
         if (b->guest)
-            for (const auto& [key, state] : b->cards)
-                if (key.first != monitor) // on the other monitors
-                    windows += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
+            windows += held(*b, monitor); // on the other monitors
     }
     for (const auto& [window, a] : accents) {
-        for (const auto& [key, state] : a->b.cards)
-            if (key.first != monitor)
-                accented += Pool::cost(state.entry.levels.fine.width, state.entry.levels.fine.height);
+        accented += held(a->b, monitor);
         for (const auto& [key, glass] : a->glass)
             if (key.first != monitor)
                 accented += glass.texture.bytes();
@@ -2463,6 +2489,7 @@ void Host::drop(const Desktop::View::CWindow* window) {
     release(*it->second);
     gl.forgetLuma(it->second->b.id);
     accents.erase(it);
+    trim();
     followPointer();
 }
 
@@ -2496,11 +2523,10 @@ bool Host::followRules() {
     if (!on)
         dropAccents();
     followContent();
-    if (!journaling()) {
+    if (!journaling())
         outputs.clear();
-        g_pHyprOpenGL->makeEGLCurrent();
-        gl.pool.trim();
-    }
+    g_pHyprOpenGL->makeEGLCurrent();
+    trim();
     if (on || before)
         for (const auto& m : State::monitorState()->monitors())
             g_pHyprRenderer->damageMonitor(m);
@@ -2897,6 +2923,8 @@ Reveal* Host::revealOn(const PHLMONITOR& m) const {
 void Host::advance(Reveal& r, const PHLMONITOR& m) {
     m->m_solitaryClient.reset(); // a fullscreen window does not cover the screen yet
     r.behind.reset();
+    r.backdrop.reset(); // of a frame that was given up half way
+    r.stacking = false;
     const auto curtain = r.curtain.lock();
     if (!r.lifted && curtain && curtain->mapped())
         return;
@@ -3154,6 +3182,37 @@ void Host::stats(Stats& out) {
     out.push_back({"glass_tint", {Stat::Kind::real, 0, {}, tint}});
 }
 
+void Host::forget(const PHLMONITOR& m) {
+    if (auto* const reveal = revealOn(m))
+        settle(*reveal);
+    g_pHyprOpenGL->makeEGLCurrent();
+    for (auto& [id, b] : bindings)
+        std::erase_if(b->cards, [&](auto& kv) {
+            if (kv.first.first != m->m_id)
+                return false;
+            gl.release(kv.second.entry.levels);
+            return true;
+        });
+    for (auto& [window, a] : accents) {
+        for (auto& [key, state] : a->b.cards)
+            state.visible = state.visible && key.first != m->m_id;
+        release(*a, m->m_id);
+    }
+    std::erase(furnished, m->m_id); // it comes back under the same number, and empty
+    std::erase_if(wallpapers, [&](const auto& w) { return w->monitor == m; });
+    std::erase_if(outputs, [&](const auto& o) { return o->ring == &m->m_damage; });
+}
+
+void Host::forgetClosed() {
+    std::vector<const Desktop::View::CWindow*> gone;
+    for (const auto& [window, a] : accents)
+        if (!a->window.lock())
+            gone.push_back(window);
+    for (const auto* const window : gone)
+        drop(window);
+    std::erase_if(verdicts, [](const auto& kv) { return !kv.second.first.lock(); });
+}
+
 void Host::shutdown() {
     rules.clear();
     accenting = false;
@@ -3170,10 +3229,9 @@ void Host::shutdown() {
     wallpapers.clear();
     settleAll(); // Hyprland must not keep a transformer whose code goes away
     bindings.clear();
-    if (g_pHyprRenderer) {
-        g_pHyprRenderer->context().m_pass.removeAllOfType(underlayName);
-        g_pHyprRenderer->context().m_pass.removeAllOfType(overlayName);
-    }
+    if (g_pHyprRenderer)
+        for (const auto* const name : {underlayName, overlayName, fadeName, defocusName})
+            g_pHyprRenderer->context().m_pass.removeAllOfType(name);
     frame.planes.clear();
     if (g_pHyprOpenGL)
         g_pHyprOpenGL->makeEGLCurrent();
@@ -3310,39 +3368,16 @@ void start() {
             host->unlocked();
     }));
     const auto forget = [](PHLMONITOR m) {
-        if (!host || !m)
-            return;
-        if (auto* const reveal = host->revealOn(m))
-            host->settle(*reveal);
-        g_pHyprOpenGL->makeEGLCurrent();
-        for (auto& [id, b] : host->bindings)
-            std::erase_if(b->cards, [&](auto& kv) {
-                if (kv.first.first != m->m_id)
-                    return false;
-                host->gl.release(kv.second.entry.levels);
-                return true;
-            });
-        for (auto& [window, a] : host->accents) {
-            for (auto& [key, state] : a->b.cards)
-                state.visible = state.visible && key.first != m->m_id;
-            host->release(*a, m->m_id);
-        }
-        std::erase_if(host->outputs, [&](const auto& o) { return o->ring == &m->m_damage; });
+        if (host && m)
+            host->forget(m);
     };
     host->listeners.push_back(bus.monitor.removed.listen(forget));
     host->listeners.push_back(bus.monitor.destroyMon.listen(forget));
 
     // A window that closes is still drawn once, for the picture that fades out. The frame after that lets go of its glass.
     host->listeners.push_back(bus.window.destroy.listen([](const PHLWINDOWREF&) {
-        if (!host)
-            return;
-        std::vector<const Desktop::View::CWindow*> gone;
-        for (const auto& [window, a] : host->accents)
-            if (!a->window.lock())
-                gone.push_back(window);
-        for (const auto* const window : gone)
-            host->drop(window);
-        std::erase_if(host->verdicts, [](const auto& kv) { return !kv.second.first.lock(); });
+        if (host)
+            host->forgetClosed();
     }));
     host->listeners.push_back(bus.window.fullscreen.listen([](const PHLWINDOW& w) {
         if (host)

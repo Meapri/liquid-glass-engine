@@ -18,8 +18,9 @@ for round in 1 2 3; do
     echo "    $((D[finish_pixels] / (D[frames] ? D[frames] : 1))) of $all glass pixels a frame"
     say glass text .03; to $((200 * round)) 60; to $((300 * round)) 400; to 1270 $((250 * round)); sleep .3
     shot $THEME-$round-cached
+    snap; before=${S[d1]}
     hyprctl eval 'hl.plugin.lumen_glass.configure({ enabled = true, attribution = false }) hl.plugin.lumen_glass.configure({ enabled = true })' >/dev/null
-    snap; before=${S[d1]}; hyprctl dispatch 'hl.dsp.force_renderer_reload()' >/dev/null; sleep .6
+    hyprctl dispatch 'hl.dsp.force_renderer_reload()' >/dev/null; sleep .6
     snap; expect "round $round: everything was rebuilt" "${S[d1]} >= before + 3"
     shot $THEME-$round-full
 done

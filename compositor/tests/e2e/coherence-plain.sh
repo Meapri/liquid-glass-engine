@@ -16,8 +16,9 @@ for round in 1 2 3; do
     done
     sleep .3; shot $SCENE-$round-cached
     # forget every pyramid and repaint the whole output
+    snap; before=${S[d1]}
     hyprctl eval 'hl.plugin.lumen_glass.configure({ enabled = true, attribution = false }) hl.plugin.lumen_glass.configure({ enabled = true })' >/dev/null
-    snap; before=${S[d1]}; hyprctl dispatch 'hl.dsp.force_renderer_reload()' >/dev/null; sleep .6
+    hyprctl dispatch 'hl.dsp.force_renderer_reload()' >/dev/null; sleep .6
     snap; expect "round $round: everything was rebuilt" "${S[d1]} >= before + 3"
     shot $SCENE-$round-full
 done

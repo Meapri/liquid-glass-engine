@@ -524,6 +524,12 @@ FinishBlock cutTo(FinishBlock b, Rect paint, const WindowShape& w) noexcept {
     return b;
 }
 
+FinishBlock sampledFrom(FinishBlock b, Rect paint, Rect tile) noexcept {
+    b.v[b.sourceMap][0] = static_cast<float>(paint.x0 - tile.x0);
+    b.v[b.sourceMap][1] = static_cast<float>(paint.y0 - tile.y0);
+    return b;
+}
+
 FinishBlock plateBlock(FinishBlock b) noexcept {
     b.v[b.frame][2] = -1.0F;
     return b;

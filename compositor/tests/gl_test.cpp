@@ -669,6 +669,24 @@ void backdropLuma(GlesPipeline& gl) {
             CHECK(std::abs(read[0].cells[n].luma - static_cast<float>(n) / 15) < 0.01F);
     }
 
+    { // a measurement that failed leaves nothing in the atlas, neither for the next surface nor in the way of a picture
+        const auto i = island(Style::neutral, Profile::balancedOptical);
+        Canvas canvas(flat(255, 255, 255));
+        CacheEntry entry;
+        StateGuard guard;
+        CHECK(auditErrors && fill(gl, entry, i.key, {canvas.fbo, canvas.texture, W, H, everything, everything}) == Result::ok);
+        const u64 errors = gl.counters.errors;
+        glEnable(0xDEAD); // somebody's error
+        CHECK(!gl.sampleLuma(i.key, cardBox(i.lens, i.paint), entry.levels.coarse) && !gl.submitLuma(13, 0));
+        glEnable(0xDEAD);
+        CHECK(!gl.samplePicture(canvas.texture, 4) && !gl.submitLuma(13, 0) && gl.counters.errors == errors + 2);
+        CHECK(gl.samplePicture(canvas.texture, 4) && gl.submitLuma(13, 0));
+        const auto read = gl.collectLuma(2'000'000'000);
+        CHECK(read.size() == 1 && read[0].cells.size() == 16);
+        gl.counters.errors = errors; // none of them was ours
+        gl.release(entry.levels);
+    }
+
     // Many cards come back in one read, in order. A third request of one surface replaces its first. A forgotten one is nobody's.
     const auto i = island(Style::neutral, Profile::balancedOptical);
     Canvas canvas(flat(255, 255, 255));

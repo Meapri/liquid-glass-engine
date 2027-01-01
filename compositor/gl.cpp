@@ -152,13 +152,7 @@ GlesPipeline::~GlesPipeline() {
         discard(r);
         glDeleteBuffers(1, &r.buffer);
     }
-    if (atlasFbo_) {
-        glDeleteFramebuffers(1, &atlasFbo_);
-        if (deleted_)
-            deleted_(atlasFbo_);
-    }
-    if (atlas_)
-        glDeleteTextures(1, &atlas_);
+    dropAtlas();
     for (const auto& programs : {finish_, cut_})
         for (const auto& p : programs)
             if (p.id)
@@ -244,6 +238,8 @@ bool GlesPipeline::build(Program& out, const char* fragment, const std::string& 
     glUniform1i(glGetUniformLocation(p.id, "glassTexture"), 1);
     glUniform1i(glGetUniformLocation(p.id, "covered"), 1);
     glUniform1i(glGetUniformLocation(p.id, "sharp"), 2);
+    if (out.id) // compiled once more, after another one of its set had failed
+        glDeleteProgram(out.id);
     out = p;
     return true;
 } catch (...) {
@@ -286,7 +282,21 @@ bool GlesPipeline::lumaObjects() noexcept {
     glGenFramebuffers(1, &atlasFbo_);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, atlasFbo_);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, atlas_, 0);
-    return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+        return true;
+    dropAtlas(); // or the next call would take it for a good one
+    return false;
+}
+
+void GlesPipeline::dropAtlas() noexcept {
+    if (atlasFbo_) {
+        glDeleteFramebuffers(1, &atlasFbo_);
+        if (deleted_)
+            deleted_(atlasFbo_);
+    }
+    if (atlas_)
+        glDeleteTextures(1, &atlas_);
+    atlas_ = atlasFbo_ = 0;
 }
 
 bool GlesPipeline::prepare(u32 variant) noexcept {
@@ -551,6 +561,14 @@ std::optional<std::array<i32, 2>> GlesPipeline::lumaSlot(u32 card) noexcept try 
     return std::nullopt;
 }
 
+// Nobody submits a cell that failed. It would be read as a card of the next surface, and samplePicture() waits for an empty atlas.
+bool GlesPipeline::sampled() noexcept {
+    if (passed() == Result::ok)
+        return true;
+    cells_.pop_back();
+    return false;
+}
+
 bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& coarse) noexcept {
     const Rect under = paint.clip(key.read);
     if (!luma_.id || !coarse.texture || under.empty() || key.tile.empty())
@@ -582,7 +600,7 @@ bool GlesPipeline::sampleLuma(const SampleKey& key, Rect paint, const Level& coa
     glUniform4f(luma_.window, left / w, top / h, width / w, height / h);
     glUniform1f(luma_.lod, 1 + std::log2(std::max(texel, 1.0F)));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    return passed() == Result::ok;
+    return sampled();
 }
 
 bool GlesPipeline::samplePicture(u32 texture, u32 side) noexcept {
@@ -611,7 +629,10 @@ bool GlesPipeline::samplePicture(u32 texture, u32 side) noexcept {
         glUniform4f(luma_.window, static_cast<float>(i % side) * part, static_cast<float>(i / side) * part, part, part);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
-    return passed() == Result::ok;
+    if (passed() == Result::ok)
+        return true;
+    cells_.clear();
+    return false;
 }
 
 bool GlesPipeline::submitLuma(u64 owner, std::int64_t output) noexcept try {
@@ -986,7 +1007,7 @@ bool GlesPipeline::sampleAccent(u32 card, u32 window, const AccentBlock& block) 
     glUniform2f(accentTone_.extent, atlasWidth, atlasHeight);
     glUniform4fv(accentTone_.accent, static_cast<GLsizei>(block.v.size()), block.v[0].data());
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    return passed() == Result::ok;
+    return sampled();
 }
 
 } // namespace lumen::glass

@@ -167,6 +167,8 @@ void followWindow(Lens&, const WindowShape&) noexcept;
 [[nodiscard]] FinishBlock finishBlock(const Lens&, const Palette&, Rect paint, Rect tile, const View&) noexcept;
 // 0 is light glass and 1 is dark glass, bit for bit what the static ones are. Recipe and rim fade in between.
 [[nodiscard]] FinishBlock finishBlock(const Lens&, Rect paint, Rect tile, const View&, float darkMix) noexcept;
+// The same glass over another capture, whose `tile` is not the one it was planned with.
+[[nodiscard]] FinishBlock sampledFrom(FinishBlock, Rect paint, Rect tile) noexcept;
 [[nodiscard]] FinishBlock plateBlock(FinishBlock) noexcept; // opaque, readable, samples nothing
 [[nodiscard]] u32 variantFor(const Lens&) noexcept;
 

@@ -28,4 +28,5 @@ cycle() { # four far repaints push earlier damage out of every swapchain buffer,
         for k in $(seq 20); do snap; (( ${S[frames]} > before )) && break; sleep .05; done
     done; sleep .1
 }
+nobody() { hyprctl eval 'hl.plugin.lumen_glass.set_window_rules({ { match = "^nobody$", regions = { { edge = "top", size = 84 } } } })' >/dev/null; } # a rule no window matches
 finish() { echo "$pass passed, $fail failed"; exit $((fail > 0)); }

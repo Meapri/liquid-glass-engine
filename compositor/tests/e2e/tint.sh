@@ -27,6 +27,7 @@ delta slide 0.0; expect "what lies over other glass shows it as it is now" "D[d1
 cycle; close; open light; sleep .6; look over-full
 hyprctl dispatch 'hl.dsp.window.move({ x = 840, y = 590, window = "class:chromium" })' >/dev/null; sleep .5
 # glass made afresh at this tint is the glass that got there
+slide 0.5; close; open light; sleep .6; look t50-full
 for t in 0 1; do slide $t.0; close; open light; sleep .6; look t$t-full; done
 hyprctl eval 'hl.plugin.lumen_glass.configure({ enabled = true })' >/dev/null; sleep .3; snap
 expect "a whole configuration without one means the middle" "$([[ ${S[glass_tint]} == 0.5 ]]; echo $((!$?)))"

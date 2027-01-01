@@ -153,6 +153,8 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
         LumaRead what;
     };
     bool lumaObjects() noexcept;
+    void dropAtlas() noexcept;
+    bool sampled() noexcept; // the cell lumaSlot() gave last
     void discard(Readback&) noexcept;
     [[nodiscard]] std::optional<std::array<i32, 2>> lumaSlot(u32 card) noexcept; // the corner of its cell in the atlas
 

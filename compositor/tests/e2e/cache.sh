@@ -44,7 +44,7 @@ expect "zero idle after pure fade" "D[d1] == 0 && D[d2] == 0 && D[finish] == 0 &
 echo "move card 3"; cycle; delta say glass "move 3 690 150"
 expect "moving one card rebuilds one card" "D[d1] >= 1 && D[d1] <= 2"
 expect "no failed fill, no plate, no GL error so far" "${S[coverage_failures]} + ${S[fill_failures]} + ${S[plates]} + ${S[gl_errors]} == 0"
-say glass clear; snap; expect "clear returns ownership" "${S[active_surfaces]} == 0 && ${S[pool_leases]} == 0 && ${S[pool_bytes]} == 0"
+nobody; say glass clear; snap; expect "clear returns ownership" "${S[active_surfaces]} == 0 && ${S[pool_leases]} == 0 && ${S[pool_bytes]} == 0"
 delta say back "damage 300 300 20 20 ff00ff"; expect "nothing runs without cards" "D[frames] == 0"
 say glass prepare; say glass activate; expect_event glass "active" "ownership can be taken again"
 say glass unmap; expect_event glass "revoked reason 6" "unmap revokes with revoked_surface"

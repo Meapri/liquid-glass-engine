@@ -601,6 +601,12 @@ void blocks() {
     const auto night = finishBlock(l, palette, f.paint, f.tile, {});
     CHECK(day.v[day.faceAndClamp][1] == 0.94F && night.v[day.faceAndClamp][1] == 0.35F); // by ink, not by palette mode
     CHECK(day.v[day.frame][2] == 1 && plateBlock(day).v[day.frame][2] == -1);
+    { // glass over a capture that was made for another place is the glass that would have been planned with it
+        const Rect paint{100, 80, 400, 260}, mine{60, 40, 440, 300}, other{20, 60, 420, 340};
+        CHECK(sampledFrom(finishBlock(l, paint, mine, {}, 1.0F), paint, other) == finishBlock(l, paint, other, {}, 1.0F));
+        CHECK(sampledFrom(finishBlock(l, paint, mine, {}, 1.0F), paint, mine) == finishBlock(l, paint, mine, {}, 1.0F));
+        CHECK(finishBlock(l, paint, mine, {}, 1.0F) != finishBlock(l, paint, other, {}, 1.0F));
+    }
     // Colorless: every matrix row keeps gray gray, and no palette color arrives.
     for (const auto& b : {day, night})
         for (const u32 m : {b.faceMatrix, b.bleedMatrix})

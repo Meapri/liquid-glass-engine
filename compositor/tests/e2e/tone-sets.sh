@@ -7,14 +7,14 @@ both() { [[ "$(of glass) $(of menu)" == "$1 $1" ]]; echo $((!$?)); }
 theme dark; hyprctl dispatch 'hl.dsp.cursor.move({ x = 1279, y = 799 })' >/dev/null
 sets ''; start back paper white; export GLASS_OVER=1; open dark; unset GLASS_OVER
 expect "over white the bar is light" "$(is light)"
-say back "pattern gray" 1.6; expect "and over gray it stays so" "$(is light)"
-menu; expect "alone, the menu over gray has white ink" "$([[ $(of menu) == dark ]]; echo $((!$?)))"
+say back "pattern pale" 1.6; expect "and over pale gray it stays so" "$(is light)"
+menu; expect "alone, the menu over pale gray has white ink" "$([[ $(of menu) == dark ]]; echo $((!$?)))"
 delta sets '["menu"] = "lumen-e2e"'; expect "as one set it is as the bar, turned once" "$(both light) && D[adaptive_flips] == 1"
 rest "one set"
 say menu quit .4; rm /tmp/menu.in; menu; expect "opened anew it is so from the start" "$(both light)"
 delta say back "pattern black" 1.8; expect "over black both turn, each once" "$(both dark) && D[adaptive_flips] == 2"
 delta say back "pattern white" 1.8; expect "and back" "$(both light) && D[adaptive_flips] == 2"
-say back "pattern gray" 1.6; expect "gray: both stay" "$(both light)"
+say back "pattern pale" 1.6; expect "pale gray: both stay" "$(both light)"
 delta sets ''; expect "taken apart, the menu has white ink again" "$([[ "$(of glass) $(of menu)" == "light dark" ]]; echo $((!$?))) && D[adaptive_flips] == 1"
 sets '["menu"] = "nobody"'; expect "nobody to follow: white ink" "$([[ $(of menu) == dark ]]; echo $((!$?)))"
 sets '["menu"] = "lumen-e2e", ["lumen-e2e"] = "menu"'; expect "two that follow each other settle" "$([[ $(of glass) == $(of menu) ]]; echo $((!$?)))"; rest "in a circle"
