@@ -34,29 +34,31 @@ uniform sampler2D covered;
 #else
 #define TEXEL vec3
 #endif
-TEXEL tap(vec2 p, vec2 lo, vec2 hi, vec2 texSize) {
+TEXEL tap(vec2 p, vec2 lo, vec2 hi, vec2 invTexSize) {
     p = mix(p, 2.0 * lo - p, lessThan(p, lo));
     p = mix(p, 2.0 * hi - p, greaterThan(p, hi));
     p = clamp(p, lo, hi);
+    vec2 uv = p * invTexSize;
 #if LG_CAPTURE == 2
-    vec4 all = clamp(textureLod(source, p / texSize, 0.0), 0.0, 1.0);
-    return vec4(max(all.rgb - (1.0 - all.a) * textureLod(covered, p / texSize, 0.0).rgb, 0.0), all.a);
+    vec4 all = clamp(textureLod(source, uv, 0.0), 0.0, 1.0);
+    vec3 rgb = all.a < 1.0 ? max(all.rgb - (1.0 - all.a) * textureLod(covered, uv, 0.0).rgb, 0.0) : all.rgb;
+    return vec4(rgb, all.a);
 #else
-    return clamp(textureLod(source, p / texSize, 0.0).rgb, 0.0, 1.0);
+    return clamp(textureLod(source, uv, 0.0).rgb, 0.0, 1.0);
 #endif
 }
 void main() {
     vec2 lo = window.xy + 0.5, hi = window.zw - 0.5;
-    vec2 texSize = vec2(textureSize(source, 0));
+    vec2 invTexSize = 1.0 / vec2(textureSize(source, 0));
 #if LG_CAPTURE == 1
-    fragColor = vec4(tap(origin + gl_FragCoord.xy, lo, hi, texSize), 1.0);
+    fragColor = vec4(tap(origin + gl_FragCoord.xy, lo, hi, invTexSize), 1.0);
 #else
     vec2 p = origin + 2.0 * gl_FragCoord.xy;
-    fragColor = 0.125 * (4.0 * tap(p, lo, hi, texSize)
-                            + tap(p + vec2(-1.0, -1.0), lo, hi, texSize)
-                            + tap(p + vec2( 1.0, -1.0), lo, hi, texSize)
-                            + tap(p + vec2(-1.0,  1.0), lo, hi, texSize)
-                            + tap(p + vec2( 1.0,  1.0), lo, hi, texSize));
+    fragColor = 0.125 * (4.0 * tap(p, lo, hi, invTexSize)
+                            + tap(p + vec2(-1.0, -1.0), lo, hi, invTexSize)
+                            + tap(p + vec2( 1.0, -1.0), lo, hi, invTexSize)
+                            + tap(p + vec2(-1.0,  1.0), lo, hi, invTexSize)
+                            + tap(p + vec2( 1.0,  1.0), lo, hi, invTexSize));
 #endif
 }
 #else
@@ -107,27 +109,29 @@ uniform sampler2D fineLevel;
 uniform sampler2D coarseLevel;
 uniform sampler2D sharp;   // the same before, and with the picture below it
 uniform highp vec2 extent; // the target, read by the vertex stage
-uniform vec4 window;       // pixels under the levels, and the last mip of the coarse level
-uniform float lod;         // the variance, in that of the fine level, which is half as large as the screen here
+uniform vec4 window;       // 1 / pixels under the levels (xy), level (z), next mix (w)
+uniform vec4 aux;          // fine tap mip size (xy), next tap mip size (zw)
+uniform float lod;         // over = min(variance / fineLevel, 1.0)
 layout(location = 0) out vec4 fragColor;
-vec4 cubic(sampler2D level, float mip, vec2 uv) {
-    vec2 size = vec2(textureSize(level, int(mip))), p = uv * size - 0.5, f = fract(p), g = 1.0 - f;
+vec4 cubic(sampler2D level, float mip, vec2 uv, vec2 size) {
+    vec2 invSize = 1.0 / size;
+    vec2 p = uv * size - 0.5, f = fract(p), g = 1.0 - f;
     p -= f;
     vec2 w0 = g * g * g / 6.0, w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f), w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3;
-    vec2 a = w0 + w1, b = w2 + w3, lo = (p - 0.5 + w1 / a) / size, hi = (p + 1.5 + w3 / b) / size;
+    vec2 a = w0 + w1, b = w2 + w3, lo = (p - 0.5 + w1 / a) * invSize, hi = (p + 1.5 + w3 / b) * invSize;
     return a.y * (a.x * textureLod(level, lo, mip) + b.x * textureLod(level, vec2(hi.x, lo.y), mip))
          + b.y * (a.x * textureLod(level, vec2(lo.x, hi.y), mip) + b.x * textureLod(level, hi, mip));
 }
 void main() {
-    vec2 uv = gl_FragCoord.xy / window.xy;
-    float level = min(floor(0.5 * log2(max(lod, 1.0))), window.z);                // 0: half, 1: quarter, then its mips
-    float next = clamp((lod / exp2(2.0 * level) - 1.0) / 3.0, 0.0, 1.0);
-    vec4 fine = level < 0.5 ? cubic(fineLevel, 0.0, uv) : cubic(coarseLevel, level - 1.0, uv);
-    vec4 layer = next > 0.0 ? mix(fine, cubic(coarseLevel, min(level, window.z), uv), next) : fine;
+    vec2 uv = gl_FragCoord.xy * window.xy;
+    float level = window.z;
+    float next = window.w;
+    vec4 fine = level < 0.5 ? cubic(fineLevel, 0.0, uv, aux.xy) : cubic(coarseLevel, level - 1.0, uv, aux.xy);
+    vec4 layer = next > 0.0 ? mix(fine, cubic(coarseLevel, level, uv, aux.zw), next) : fine;
     // The target may have eight bits, and a dark wallpaper would band
     vec3 color = layer.rgb + layer.a * (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
-    float over = min(lod, 1.0);
-    fragColor = vec4(mix(texelFetch(sharp, ivec2(gl_FragCoord.xy), 0).rgb, color, over), 1.0 - over * (1.0 - layer.a));
+    vec3 rgb = lod < 1.0 ? mix(texelFetch(sharp, ivec2(gl_FragCoord.xy), 0).rgb, color, lod) : color;
+    fragColor = vec4(rgb, 1.0 - lod * (1.0 - layer.a));
 }
 )";
 
@@ -138,6 +142,7 @@ uniform sampler2D fineLevel;
 uniform sampler2D coarseLevel; // with mips
 uniform highp vec2 extent;      // the monitor, also read by the vertex stage
 uniform vec4 u[31];
+uniform vec4 aux; // fillLod, bleedLod, invFineW, invFineH
 // Lengths are points unless a name says px. Distances are negative inside.
 #define frame         u[0]  // paint origin px, backdrop (-1 = opaque plate), px per point
 #define shape0        u[1]  // center and half extents px, relative to the paint origin
@@ -245,23 +250,19 @@ float elementDistance(vec2 px) {
 
 // ---- Common.glsl ----------------------------------------------------------
 
-float complementaryErrorApprox(float x) {
-    float ax = abs(x);
-    float t = 1.0 / (1.0 + 0.3275911 * ax);
-    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-    float tail = poly * exp(-ax * ax);
-    return x >= 0.0 ? tail : 2.0 - tail;
-}
 float gaussianShadowFalloff(float z) {
     float clamped = clamp(z, -2.0, 2.0);
-    float erfMag = 1.0 - complementaryErrorApprox(abs(clamped));
+    float ax = abs(clamped);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float erfMag = 1.0 - poly * exp(-ax * ax);
     return saturate(0.5 - 0.5023498 * (clamped >= 0.0 ? erfMag : -erfMag));
 }
 
 // ---- Glass.glsl -----------------------------------------------------------
 
-vec2 projectNormalToUV(vec2 normal, vec2 fineTexSize) {
-    return normal * frame.w * sourceMap.zw / fineTexSize;
+vec2 projectNormalToUV(vec2 normal, vec2 invFineTex) {
+    return normal * (frame.w * sourceMap.zw * invFineTex);
 }
 
 float bevelDisplacement(float depth, float offset, float amount, float height) {
@@ -561,8 +562,8 @@ void main() {
     float dist = dPx / frame.w;
     float depth = -dist;
     float fw = (abs(grad.x) + abs(grad.y)) / frame.w;
-    vec2 fineTexSize = vec2(textureSize(fineLevel, 0));
-    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) / fineTexSize;
+    vec2 invFineTex = aux.zw;
+    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) * invFineTex;
 
     float lightReach = max(catchlight.x > 0.0 ? 16.0 * catchlight.w / frame.w : 0.0,
                            max(max(keyLight.x, diffuseLight.x), max(0.0, rimGeometry.x + rimGeometry.y)) + 0.5 * fw);
@@ -590,14 +591,15 @@ void main() {
         float innerShift = bevelDisplacement(depth, 0.0, refraction.x, refraction.y);
         float amp = bevelDisplacement(depth, dispersion.z, dispersion.x, dispersion.y);
         float lod = blurSigmaToLod(evaluateLayeredBlurSigma(dist));
+        vec2 refractedUV = sourceUV;
         if (innerShift != 0.0 || amp != 0.0) {
             normal = ovalizeNormal(v, grad);
-            uvAxis = projectNormalToUV(normal, fineTexSize);
+            uvAxis = projectNormalToUV(normal, invFineTex);
             haveNormal = true;
-            vec2 refractedUV = sourceUV + innerShift * uvAxis;
+            refractedUV = sourceUV + innerShift * uvAxis;
             if (amp != 0.0) {
                 vec2 tangent = vec2(-normal.y, normal.x);
-                vec2 dispAxis = projectNormalToUV(tangent * directions.x + normal * directions.y, fineTexSize);
+                vec2 dispAxis = projectNormalToUV(tangent * directions.x + normal * directions.y, invFineTex);
                 face = sampleSpectralDispersion(refractedUV, amp * dispAxis, lod);
             } else {
                 face = sampleBackdrop(refractedUV, lod);
@@ -611,10 +613,15 @@ void main() {
         if (darken + lighten + blurFill.w > 0.0) {
             // Bent like the face, and at the outline as sharp as it: one picture that only grows softer. A second,
             // straight one below it would show where the lens ends.
-            float deep = saturate(depth / fillRamp.y);
-            deep = deep * deep * deep * (deep * (deep * 6.0 - 15.0) + 10.0);
-            vec2 fillUV = innerShift != 0.0 ? sourceUV + innerShift * uvAxis : sourceUV;
-            vec3 fillRGB = sampleBackdrop(fillUV, blurSigmaToLod(mix(fillRamp.x, blurFill.x, deep)));
+            float fillLod;
+            if (depth >= fillRamp.y) {
+                fillLod = aux.x;
+            } else {
+                float deep = saturate(depth / fillRamp.y);
+                deep = deep * deep * deep * (deep * (deep * 6.0 - 15.0) + 10.0);
+                fillLod = blurSigmaToLod(mix(fillRamp.x, blurFill.x, deep));
+            }
+            vec3 fillRGB = sampleBackdrop(refractedUV, fillLod);
             vec3 blended = lighten * max(face, fillRGB) + darken * min(face, fillRGB) + (1.0 - darken - lighten) * face;
             face = mix(blended, fillRGB, blurFill.w);
         }
@@ -624,7 +631,7 @@ void main() {
             if (mixFactor > 0.0) {
                 if (!haveNormal) {
                     normal = ovalizeNormal(v, grad);
-                    uvAxis = projectNormalToUV(normal, fineTexSize);
+                    uvAxis = projectNormalToUV(normal, invFineTex);
                     haveNormal = true;
                 }
                 float outerShift = bevelDisplacement(depth, 0.0, refraction.z, refraction.w);
@@ -644,12 +651,12 @@ void main() {
                 if (bleedShift != 0.0) {
                     if (!haveNormal) {
                         normal = ovalizeNormal(v, grad);
-                        uvAxis = projectNormalToUV(normal, fineTexSize);
+                        uvAxis = projectNormalToUV(normal, invFineTex);
                         haveNormal = true;
                     }
                     bleedUV = sourceUV + bleedShift * uvAxis;
                 }
-                vec3 bleedSrc = sampleBackdrop(bleedUV, blurSigmaToLod(bleedParams.z));
+                vec3 bleedSrc = sampleBackdrop(bleedUV, aux.y);
                 vec3 bleedRGB = applyColorMatrix3x4(bleedSrc, bleedMatrix0, bleedMatrix1, bleedMatrix2);
                 float luma = saturate(dot(face, kRec709Luma));
                 float tone = bleedBand.z >= 1.0 ? luma : bleedBand.z <= 0.0 ? (1.0 - luma) : mix(1.0 - luma, luma, bleedBand.z);
@@ -672,12 +679,15 @@ void main() {
         normal = ovalizeNormal(v, grad);
 
     float lit = 0.0, along = 0.0;
-    if (catchlight.x > 0.0 && depth <= lightReach) {
-        vec2 at = v / frame.w, halfPt = halfSize / frame.w;
+    if (catchlight.x > 0.0 && depth <= lightReach && spot.w < 200.0) {
+        vec2 at = v / frame.w;
         lit = pointLight(at);
-        // From the point of the card nearest to the light: seen from the light itself the
-        // turn of a corner would sweep over all of the tint at once.
-        along = dot(at - clamp(spot.xy, -halfPt, halfPt), vec2(-grad.y, grad.x));
+        if (contour.z > 0.0 && spot.w < 180.0) {
+            vec2 halfPt = halfSize / frame.w;
+            // From the point of the card nearest to the light: seen from the light itself the
+            // turn of a corner would sweep over all of the tint at once.
+            along = dot(at - clamp(spot.xy, -halfPt, halfPt), vec2(-grad.y, grad.x));
+        }
     }
 
     float highlight = evaluateRimHighlight(dist, fw, coverage, normal, lit);
@@ -737,9 +747,13 @@ const vec3 kRec709Luma = vec3(0.2126, 0.7152, 0.0722);
 float saturate(float v) { return clamp(v, 0.0, 1.0); }
 
 float blurSigmaToLod(float sigma) {
+#if LG_COARSE_ONLY
+    return 0.5 * log2(0.25 * faceAndClamp.z + (3.0 / 11.0) * sigma * sigma);
+#else
     if (sigma <= 0.0)
         return max(0.0, 0.5 * log2(faceAndClamp.z));
     return 0.5 * log2(max(1.0, faceAndClamp.z + (12.0 / 11.0) * sigma * sigma));
+#endif
 }
 
 float evaluateLayeredBlurSigma(float d) {
@@ -764,7 +778,7 @@ float evaluateLayeredBlurSigma(float d) {
 
 vec3 sampleBackdrop(vec2 uv, float lod) {
 #if LG_COARSE_ONLY
-    return textureLod(coarseLevel, uv, lod - 1.0).rgb;
+    return textureLod(coarseLevel, uv, lod).rgb;
 #else
     if (frame.z < 0.0)
         return vec3(faceAndClamp.w);
@@ -791,12 +805,11 @@ void main() {
     vec2 p = gl_FragCoord.xy - frame.xy;
     vec2 v = p - shape0.xy;
     vec2 halfSize = shape0.zw;
-    float r = min(shape1.x, min(halfSize.x, halfSize.y));
-    vec2 q = abs(v) - halfSize + r;
+    vec2 q = abs(v) - halfSize;
     bool useX = q.x > q.y;
-    float dist = ((useX ? q.x : q.y) - r) / frame.w;
+    float dist = (useX ? q.x : q.y) / frame.w;
     float depth = -dist;
-    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) / aux.zw;
+    vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) * aux.zw;
 
     float lod = blurSigmaToLod(evaluateLayeredBlurSigma(dist));
     vec3 face = sampleBackdrop(sourceUV, lod);
@@ -805,7 +818,7 @@ void main() {
     float darken = blurFill.y;
     float lighten = blurFill.z;
     if (darken + lighten + blurFill.w > 0.0) {
-        vec3 fillRGB = sampleBackdrop(sourceUV, blurSigmaToLod(blurFill.x));
+        vec3 fillRGB = sampleBackdrop(sourceUV, aux.x);
         vec3 blended = lighten * max(face, fillRGB) + darken * min(face, fillRGB) + (1.0 - darken - lighten) * face;
         face = mix(blended, fillRGB, blurFill.w);
     }
@@ -838,9 +851,9 @@ void main() {
                     float mixedSquared = dot(mixed, mixed);
                     normal = mixedSquared > kEps ? mixed * inversesqrt(mixedSquared) : grad;
                 }
-                bleedUV = sourceUV + bleedShift * (normal * frame.w * sourceMap.zw / aux.zw);
+                bleedUV = sourceUV + bleedShift * (normal * (frame.w * sourceMap.zw * aux.zw));
             }
-            vec3 bleedSrc = sampleBackdrop(bleedUV, blurSigmaToLod(bleedParams.z));
+            vec3 bleedSrc = sampleBackdrop(bleedUV, aux.y);
             vec3 bleedRGB = applyColorMatrix3x4(bleedSrc, bleedMatrix0, bleedMatrix1, bleedMatrix2);
             float luma = saturate(dot(face, kRec709Luma));
             float tone = bleedBand.z >= 1.0 ? luma : bleedBand.z <= 0.0 ? (1.0 - luma) : mix(1.0 - luma, luma, bleedBand.z);
@@ -861,7 +874,7 @@ void main() {
 // corner of a quad. Seven places along each of two bands, and at each of them the calmest of three. The color most
 // of them agree on is the band's. A tab, a label or an icon under some of them does not change that.
 // Shared by both programs below. The quads differ, the uniforms are the same.
-inline constexpr char accentVertex[] = R"(#version 320 es
+inline constexpr char accentVertex[] = R"(
 precision highp float;
 precision highp int;
 uniform highp vec4 rect;   // pixels in the target
@@ -875,55 +888,69 @@ uniform highp sampler2D source; // the picture of the window
 #define style     a[6] // 1 or 2: the strip runs down the left or right side, 1: no alpha in the picture, unused, points in px
 flat out vec4 band0; // a: 1 when it is a background at all
 flat out vec4 band1;
+#if !LG_ACCENT_TONE
 flat out vec4 band2;
+flat out vec3 bandInv; // 1/dot(v01,v01), 1/dot(v12,v12), 1/apart(band0,band2)
+#endif
 
 const vec3 kRec709Luma = vec3(0.2126, 0.7152, 0.0722);
 
-vec3 at(vec2 px) {
-    vec4 c = textureLod(source, uvBox.xy + (uvBox.zw - uvBox.xy) * (px - content.xy) / content.zw, 0.0);
+vec3 at(vec2 px, vec2 uvScale) {
+    vec4 c = textureLod(source, uvBox.xy + uvScale * (px - content.xy), 0.0);
     return style.y > 0.5 ? c.rgb : c.rgb / max(c.a, 1.0 / 255.0);
 }
-float apart(vec3 p, vec3 q) {
+float apart2(vec3 p, vec3 q) {
     vec3 d = p - q;
-    return sqrt(dot(kRec709Luma, d * d));
+    return dot(kRec709Luma, d * d);
+}
+float apart(vec3 p, vec3 q) {
+    return sqrt(apart2(p, q));
 }
 
-vec4 band(float across) {
-    bool side = style.x > 0.5;
-    vec2 lo = card.xy - card.zw, size = 2.0 * card.zw;
+vec4 band(float across, bool side, vec2 lo, vec2 size, vec2 stepVec, vec2 uvScale) {
     const float places[7] = float[7](0.03, 0.17, 0.34, 0.5, 0.67, 0.84, 0.97);
     vec3 color[7];
     float calm[7];
+    vec2 loClamp = lo + 3.0, hiClamp = lo + size - 3.0;
     for (int i = 0; i < 7; ++i) {
         calm[i] = 9.0;
+        float along = places[i];
+        vec2 baseP = floor(lo + size * (side ? vec2(across, along) : vec2(along, across))) + 0.5;
         for (int k = -1; k <= 1; ++k) {
-            float along = places[i];
-            vec2 p = floor(lo + size * (side ? vec2(across, along) : vec2(along, across))) + 0.5;
-            p += (side ? vec2(0.0, 1.0) : vec2(1.0, 0.0)) * float(k) * floor(5.0 * style.w);
-            p = clamp(p, lo + 3.0, lo + size - 3.0);
-            vec3 c = at(p);
-            float g = max(max(apart(c, at(p + vec2(2.0, 0.0))), apart(c, at(p - vec2(2.0, 0.0)))),
-                          max(apart(c, at(p + vec2(0.0, 2.0))), apart(c, at(p - vec2(0.0, 2.0)))));
+            vec2 p = clamp(baseP + stepVec * float(k), loClamp, hiClamp);
+            vec3 c = at(p, uvScale);
+            float g2 = max(max(apart2(c, at(p + vec2(2.0, 0.0), uvScale)), apart2(c, at(p - vec2(2.0, 0.0), uvScale))),
+                           max(apart2(c, at(p + vec2(0.0, 2.0), uvScale)), apart2(c, at(p - vec2(0.0, 2.0), uvScale))));
+            float g = sqrt(g2);
             if (g < calm[i] - 0.004) {
                 calm[i] = g;
                 color[i] = c;
             }
         }
     }
+    float costs[7];
+    for (int i = 0; i < 7; ++i)
+        costs[i] = 6.0 * calm[i];
+    for (int i = 0; i < 6; ++i) {
+        for (int j = i + 1; j < 7; ++j) {
+            float d = min(apart(color[i], color[j]), 0.25);
+            costs[i] += d;
+            costs[j] += d;
+        }
+    }
     float best = 1e9;
     int winner = 0;
     for (int i = 0; i < 7; ++i) {
-        float cost = 6.0 * calm[i];
-        for (int j = 0; j < 7; ++j)
-            cost += min(apart(color[i], color[j]), 0.25);
-        if (cost < best - 1e-4) {
-            best = cost;
+        if (costs[i] < best - 1e-4) {
+            best = costs[i];
             winner = i;
         }
     }
+    float thresh = 0.7 * shape.z;
+    float thresh2 = thresh * thresh;
     int agree = 0;
     for (int j = 0; j < 7; ++j)
-        agree += apart(color[winner], color[j]) < 0.7 * shape.z ? 1 : 0;
+        agree += apart2(color[winner], color[j]) < thresh2 ? 1 : 0;
     return vec4(color[winner], agree >= 4 && calm[winner] < 0.03 ? 1.0 : 0.0);
 }
 
@@ -931,20 +958,56 @@ void main() {
     highp vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
     gl_Position = vec4(mix(rect.xy, rect.zw, corner) / extent * 2.0 - 1.0, 0.0, 1.0);
     bool side = style.x > 0.5;
-    // A browser's bar has its tabs on top, the toolbar as a thin seam below the address, and the address field in it.
+    vec2 lo = card.xy - card.zw, size = 2.0 * card.zw;
+    vec2 stepVec = (side ? vec2(0.0, 1.0) : vec2(1.0, 0.0)) * floor(5.0 * style.w);
+    vec2 uvScale = (uvBox.zw - uvBox.xy) / content.zw;
+#if LG_ACCENT_TONE
+    float pos[2];
+    int count;
     if (!side) {
-        band0 = band(0.15);
-        band1 = band(0.965);
-        band2 = band(0.78);
-        return;
+        pos[0] = 0.15; pos[1] = 0.965;
+        count = 2;
+    } else {
+        pos[0] = style.x > 1.5 ? 0.95 : 0.04;
+        count = 1;
     }
+    vec4 res[2];
+    res[1] = vec4(0.0);
+    for (int b = 0; b < count; ++b)
+        res[b] = band(pos[b], side, lo, size, stepVec, uvScale);
+    band0 = res[0];
+    band1 = res[1];
+#else
+    float pos[3];
+    int count;
+    // A browser's bar has its tabs on top, the toolbar as a thin seam below the address, and the address field in it.
     // A sidebar has its color along the edge of the window. Where the inner margin has another one the strip is wider than
     // the sidebar is right now, and that is the content: it is told apart, not turned into glass.
-    band0 = band(style.x > 1.5 ? 0.95 : 0.04);
-    band1 = vec4(0.0);
-    band2 = band(style.x > 1.5 ? 0.04 : 0.95);
-    if (apart(band0.rgb, band2.rgb) < 0.012)
-        band2 = vec4(0.0);
+    if (!side) {
+        pos[0] = 0.15; pos[1] = 0.965; pos[2] = 0.78;
+        count = 3;
+    } else {
+        pos[0] = style.x > 1.5 ? 0.95 : 0.04;
+        pos[1] = style.x > 1.5 ? 0.04 : 0.95;
+        count = 2;
+    }
+    vec4 res[3];
+    for (int b = 0; b < count; ++b)
+        res[b] = band(pos[b], side, lo, size, stepVec, uvScale);
+    band0 = res[0];
+    if (!side) {
+        band1 = res[1];
+        band2 = res[2];
+    } else {
+        band1 = vec4(0.0);
+        band2 = apart2(res[0].rgb, res[1].rgb) < 0.012 * 0.012 ? vec4(0.0) : res[1];
+    }
+    vec3 v01 = band1.rgb - band0.rgb;
+    vec3 v12 = band2.rgb - band1.rgb;
+    bandInv = vec3(1.0 / max(dot(v01, v01), 1e-5),
+                   1.0 / max(dot(v12, v12), 1e-5),
+                   side && band2.a > 0.5 ? 1.0 / apart(band0.rgb, band2.rgb) : 0.0);
+#endif
 }
 )";
 
@@ -980,6 +1043,7 @@ uniform highp sampler2D glassTexture; // the finished glass of this card, premul
 flat in vec4 band0;
 flat in vec4 band1;
 flat in vec4 band2;
+flat in vec3 bandInv;
 layout(location = 0) out vec4 fragColor;
 
 const vec3 kRec709Luma = vec3(0.2126, 0.7152, 0.0722);
@@ -988,35 +1052,38 @@ vec4 at(vec2 uv) {
     vec4 c = textureLod(source, uv, 0.0);
     return style.y > 0.5 ? vec4(c.rgb, 1.0) : c;
 }
+vec3 atRgb(vec2 uv) {
+    vec4 c = textureLod(source, uv, 0.0);
+    return style.y > 0.5 ? c.rgb : c.rgb / max(c.a, 1.0 / 255.0);
+}
 float apart(vec3 p, vec3 q) {
     vec3 d = p - q;
     return sqrt(dot(kRec709Luma, d * d));
 }
 // Between two flat colors of the bar, both ends included: the edge of a tab is a mixture of what it separates.
 // The nearest of them, and how much of a background `c` is with it.
-void between(vec3 c, vec4 p, float pLayer, vec4 q, float qLayer, inout vec4 best, inout float layer) {
-    vec3 v = q.rgb - p.rgb;
-    float t = p.a < 0.5 ? 1.0 : q.a < 0.5 ? 0.0 : clamp(dot(c - p.rgb, v) / max(dot(v, v), 1e-5), 0.0, 1.0);
+void between(vec3 c, vec4 p, float pLayer, vec4 q, float qLayer, vec3 v, float invVV, float tolLo, float tolHi, inout vec4 best, inout float layer) {
+    float t = p.a < 0.5 ? 1.0 : q.a < 0.5 ? 0.0 : clamp(dot(c - p.rgb, v) * invVV, 0.0, 1.0);
     vec3 on = p.rgb + v * t;
-    float flatness = max(p.a, q.a) * (1.0 - smoothstep(0.55 * shape.z, 1.45 * shape.z, apart(c, on)));
+    float flatness = max(p.a, q.a) * (1.0 - smoothstep(tolLo, tolHi, apart(c, on)));
     if (flatness > best.a) {
         best = vec4(on, flatness);
         layer = mix(pLayer, qLayer, t);
     }
 }
 // Layers keep their order: the bar is the clearest, the toolbar and the open tab lie on it, and a field in it is denser still.
-vec4 background(vec3 c, out float layer) {
+vec4 background(vec3 c, vec3 v01, float invVV01, vec3 v12, float invVV12, float invApart02, float tolLo, float tolHi, out float layer) {
     vec4 best = vec4(c, 0.0);
     layer = 0.0;
     if (style.x > 0.5) {
-        between(c, band0, 1.0, band1, 1.0, best, layer);
+        between(c, band0, 1.0, band1, 1.0, v01, invVV01, tolLo, tolHi, best, layer);
         if (band2.a > 0.5) // a gradient on the bar may come near the color of the content, but not to it
-            best.a *= smoothstep(0.12, 0.4, apart(c, band2.rgb) / apart(band0.rgb, band2.rgb));
+            best.a *= smoothstep(0.12, 0.4, apart(c, band2.rgb) * invApart02);
         return best;
     }
-    between(c, band0, 1.0, band1, 0.82, best, layer);
+    between(c, band0, 1.0, band1, 0.82, v01, invVV01, tolLo, tolHi, best, layer);
     if (best.a < 0.99 && band2.a > 0.5)
-        between(c, band1, 0.82, band2, 0.55, best, layer);
+        between(c, band1, 0.82, band2, 0.55, v12, invVV12, tolLo, tolHi, best, layer);
     return best;
 }
 // To the outline of a box with corners of the norm `power`, negative inside.
@@ -1024,21 +1091,38 @@ float outline(vec2 v, vec2 halfSize, float radius, float power) {
     vec2 q = abs(v) - halfSize + radius;
     if (min(q.x, q.y) <= 0.0)
         return max(q.x, q.y) - radius;
+    if (power == 2.0)
+        return length(q) - radius;
+    if (power == 4.0) {
+        vec2 q2 = q * q;
+        return sqrt(sqrt(dot(q2, q2))) - radius;
+    }
     float big = max(q.x, q.y);
-    vec2 n = q / big;
-    return big * pow(pow(n.x, power) + pow(n.y, power), 1.0 / power) - radius;
+    float small = min(q.x, q.y) / big;
+    return big * pow(1.0 + pow(small, power), 1.0 / power) - radius;
 }
 
 // The ink on the bar is the application's and stays as it is, whatever lies behind the window. So dark glass keeps below
 // a luminance and light glass above one, in a soft bend that leaves the hue. Primary ink has 5.5 : 1 on either.
 vec3 readable(vec3 c) {
-    const float darkest = 0.40, brightest = 0.095;
-    vec3 linear = pow(max(c, vec3(0.0)), vec3(2.2));
+    const float darkest4 = 0.40 * 0.40 * 0.40 * 0.40;
+    const float invBrightest = 1.0 / 0.095;
+    vec3 cPos = max(c, vec3(0.0));
+    vec3 linear = pow(cPos, vec3(2.2));
     float light = max(dot(kRec709Luma, linear), 1e-4);
-    float below = light / pow(1.0 + pow(light / brightest, 4.0), 0.25);
-    float above = pow(pow(light, 4.0) + pow(darkest, 4.0), 0.25);
-    vec3 onDark = pow(linear * (below / light), vec3(1.0 / 2.2));
+    if (ink.x >= 1.0) {
+        float t = light * invBrightest;
+        float t2 = t * t;
+        return cPos * pow(1.0 + t2 * t2, -0.25 / 2.2);
+    }
+    float l2 = light * light;
+    float above = sqrt(sqrt(l2 * l2 + darkest4));
     vec3 onLight = pow(mix(linear, vec3(1.0), clamp((min(above, 1.0) - light) / max(1.0 - light, 1e-3), 0.0, 1.0)), vec3(1.0 / 2.2));
+    if (ink.x <= 0.0)
+        return onLight;
+    float t = light * invBrightest;
+    float t2 = t * t;
+    vec3 onDark = cPos * pow(1.0 + t2 * t2, -0.25 / 2.2);
     return mix(onLight, onDark, ink.x);
 }
 
@@ -1058,13 +1142,19 @@ void main() {
     float inside = clamp(0.5 - outline(px - windowBox.xy - 0.5 * windowBox.zw, 0.5 * windowBox.zw, cut.x, cut.y), 0.0, 1.0);
     float rim = 1.0 - smoothstep(glassAt.z, glassAt.z + 1.0, -dist);
     // Not the light on the rim: there is no ink.
-    glass.rgb = mix(glass.rgb, readable(glass.rgb / max(glass.a, 1.0 / 255.0)) * glass.a, smoothstep(glassAt.z, glassAt.z + 3.0, -dist));
+    float readMix = smoothstep(glassAt.z, glassAt.z + 3.0, -dist);
+    if (readMix > 0.0)
+        glass.rgb = mix(glass.rgb, readable(glass.rgb / max(glass.a, 1.0 / 255.0)) * glass.a, readMix);
     vec3 lit = min(glass.rgb + rim * glassAt.w * (vec3(glass.a) - glass.rgb), vec3(glass.a)) * cut.w;
 
     // own = bar + detail. The glass takes the place of the bar and the detail stays, so not even a faint line is lost.
-    vec3 own = window.rgb / max(window.a, 1.0 / 255.0);
+    vec3 own = style.y > 0.5 ? window.rgb : window.rgb / max(window.a, 1.0 / 255.0);
+    vec3 v01 = band1.rgb - band0.rgb;
+    vec3 v12 = band2.rgb - band1.rgb;
+    float invVV01 = bandInv.x, invVV12 = bandInv.y, invApart02 = bandInv.z;
+    float tolLo = 0.55 * shape.z, tolHi = 1.45 * shape.z;
     float layer;
-    vec4 bar = background(own, layer);
+    vec4 bar = background(own, v01, invVV01, v12, invVV12, invApart02, tolLo, tolHi, layer);
     float mask = bar.a * layer;
     vec3 detail = own - bar.rgb;
 
@@ -1074,33 +1164,37 @@ void main() {
         vec2 texel = 1.0 / vec2(textureSize(source, 0));
         const vec2 around[8] = vec2[8](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0),
                                        vec2(2.0, 0.0), vec2(-2.0, 0.0), vec2(0.0, 2.0), vec2(0.0, -2.0));
-        vec3 seen[8];
+        vec3 seen[4];
         vec4 beside = vec4(0.0);
         float besideLayer = 0.0;
         for (int i = 0; i < 8; ++i) {
-            vec4 c = at(uv + around[i] * texel);
-            seen[i] = c.rgb / max(c.a, 1.0 / 255.0);
+            vec3 rgb = atRgb(uv + around[i] * texel);
+            if (i < 4)
+                seen[i] = rgb;
             float l;
-            vec4 b = background(seen[i], l);
+            vec4 b = background(rgb, v01, invVV01, v12, invVV12, invApart02, tolLo, tolHi, l);
             if (b.a > beside.a) {
                 beside = b;
                 besideLayer = l;
             }
         }
-        vec3 v = own - beside.rgb;
-        float far = dot(v, v);
-        for (int i = 0; i < 4; ++i) {
-            vec3 w = seen[i] - beside.rgb;
-            if (dot(w, w) > far) {
-                v = w;
-                far = dot(w, w);
+        if (beside.a > 0.0) {
+            vec3 dv = own - beside.rgb;
+            float far = dot(dv, dv);
+            for (int i = 0; i < 4; ++i) {
+                vec3 w = seen[i] - beside.rgb;
+                float dw = dot(w, w);
+                if (dw > far) {
+                    dv = w;
+                    far = dw;
+                }
             }
-        }
-        float inked = clamp(dot(own - beside.rgb, v) / max(far, 1e-5), 0.0, 1.0);
-        float part = (1.0 - inked) * beside.a * besideLayer * (1.0 - smoothstep(0.04, 0.12, apart(own - beside.rgb, inked * v)));
-        if (part > mask) {
-            mask = part;
-            detail = own - beside.rgb;
+            float inked = clamp(dot(own - beside.rgb, dv) / max(far, 1e-5), 0.0, 1.0);
+            float part = (1.0 - inked) * beside.a * besideLayer * (1.0 - smoothstep(0.04, 0.12, apart(own - beside.rgb, inked * dv)));
+            if (part > mask) {
+                mask = part;
+                detail = own - beside.rgb;
+            }
         }
     }
     mask *= mix(shape.w, 1.0, rim) * window.a * inside * cut.z;

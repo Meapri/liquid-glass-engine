@@ -280,7 +280,13 @@ double outlineDistance(double x, double y, double w, double h, double r, double 
         return std::abs(std::max(x, y) - r);
     if (power == 2)
         return std::abs(std::hypot(x, y) - r);
-    const auto away = [&](double t) { return std::hypot(x - r * std::pow(std::cos(t), 2 / power), y - r * std::pow(std::sin(t), 2 / power)); };
+    const double exp2p = 2.0 / power;
+    const auto away = [&](double t) {
+        const double cs = std::cos(t), sn = std::sin(t);
+        const double px = power == 4 ? std::sqrt(cs) : std::pow(cs, exp2p);
+        const double py = power == 4 ? std::sqrt(sn) : std::pow(sn, exp2p);
+        return std::hypot(x - r * px, y - r * py);
+    };
     constexpr int parts = 12;
     constexpr double step = std::numbers::pi / 2 / parts;
     int best = 0;
@@ -881,9 +887,11 @@ void Pool::release(Pyramid& levels) noexcept {
 
 void Pool::beginFrame() noexcept {
     ++frame_;
-    for (std::size_t i = slots_.size(); i-- > 0;)
-        if (!slots_[i].lease && frame_ - slots_[i].frame > idleFrames)
+    for (std::size_t i = slots_.size(); i-- > 0;) {
+        const u64 maxIdle = slots_[i].levels.layer ? idleLayerFrames : idleFrames;
+        if (!slots_[i].lease && frame_ - slots_[i].frame > maxIdle)
             drop(i);
+    }
 }
 
 void Pool::drop(std::size_t i) noexcept {

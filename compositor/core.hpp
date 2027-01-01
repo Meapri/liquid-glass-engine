@@ -107,6 +107,7 @@ struct View {
     Direction light{restingLight};
     float catchlight{1.0F}; // 0 leaves IPR's own rim, which the parity test compares
     double tint{standardTint};
+    bool operator==(const View&) const = default;
 };
 // The light a pointer casts on a card, all in points. Up to half of `lightReach` off its box
 // the light is where the pointer is. Beyond, it nears `lightReach` ever more slowly, so far
@@ -159,6 +160,7 @@ struct WindowShape {
     float radius{};  // px
     float power{2.0F};
     float light{1.0F}; // left by the dimming of the window
+    bool operator==(const WindowShape&) const = default;
 };
 // A square card that fills a corner of its window is as round there as the window, or its rim would run past the corner.
 void followWindow(Lens&, const WindowShape&) noexcept;
@@ -354,10 +356,12 @@ struct Admission {
     const u64 windows = shell ? h.windows : 0;
     return {true, h.accents && prior + windows + h.accents > h.limit, windows && prior + windows > h.limit};
 }
-inline constexpr u64 poolSteady = 48ULL << 20;
+inline constexpr u64 poolSteady = 32ULL << 20;
 // Rendered frames an unused slot survives. Long enough for a panel to close and open again: its
-// scale animation runs through the same few tile sizes, and finds them here.
-inline constexpr u64 idleFrames = 600;
+// scale animation runs through the same few tile sizes, and finds them here. Half-float defocus
+// layers are only used during the brief lock animation and age out promptly afterwards.
+inline constexpr u64 idleFrames = 180;
+inline constexpr u64 idleLayerFrames = 16;
 
 // Every private texture is counted here, whether leased, staged or idle.
 class Pool {

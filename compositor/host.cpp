@@ -122,9 +122,21 @@ struct Scene { // immutable once applied, queued draws share it
     i32 width{}, height{};
 };
 
+struct BlockKey {
+    Lens lens;
+    Rect paint, tile;
+    View view;
+    std::optional<float> darkMix;
+    bool paletteLight{true};
+    std::optional<WindowShape> shape;
+    bool valid{};
+    bool operator==(const BlockKey&) const = default;
+};
+
 struct CardState {
     CacheEntry entry;
     FinishBlock shown;
+    BlockKey blockKey;
     Rect paint;
     Lens lens;   // as last planned
     u64 frame{}; // last frame it was planned in
@@ -227,6 +239,7 @@ struct Plane {
     std::shared_ptr<const Scene> scene;
     std::vector<Island> islands;
     std::vector<FinishBlock> blocks;
+    std::vector<BlockKey> blockKeys;
     std::vector<View> views;
     MONITORID monitor{};
     bool plate{};    // colors the optics cannot handle
@@ -361,6 +374,7 @@ class Host {
         std::vector<Rect> repairRects;
         std::vector<Rect> hiddenRects;
         std::vector<Rect> damageRects;
+        std::vector<Rect> clippedRects;
         std::vector<std::pair<std::size_t, CRegion>> changedGlass;
         std::vector<Rect> coverRects;
     } scratch;
@@ -2035,6 +2049,7 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
     }
     p->views.reserve(cardCount);
     p->blocks.reserve(cardCount);
+    p->blockKeys.reserve(cardCount);
     p->islands.reserve(cardCount);
     for (std::size_t i = 0; i < cardCount; ++i) {
         const auto& card = b.scene->cards[i];
@@ -2053,11 +2068,18 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
             view.light = *state->second.light;
         else if (strict)
             view.light = lightFor(m, island.lens, restingLight);
+        const auto& palette = palettes.get(island.lens.paletteRevision);
+        const BlockKey bk{island.lens, island.paint, f.tile, view, p->darkMix, palette.isLight, p->shape, true};
         p->views.push_back(view);
-        p->blocks.push_back(p->darkMix ? finishBlock(island.lens, island.paint, f.tile, view, *p->darkMix)
-                                    : finishBlock(island.lens, palettes.get(island.lens.paletteRevision), island.paint, f.tile, view));
-        if (p->shape)
-            p->blocks.back() = cutTo(p->blocks.back(), island.paint, *p->shape);
+        p->blockKeys.push_back(bk);
+        if (state != b.cards.end() && state->second.blockKey.valid && state->second.blockKey == bk) {
+            p->blocks.push_back(state->second.shown);
+        } else {
+            p->blocks.push_back(p->darkMix ? finishBlock(island.lens, island.paint, f.tile, view, *p->darkMix)
+                                           : finishBlock(island.lens, palette, island.paint, f.tile, view));
+            if (p->shape)
+                p->blocks.back() = cutTo(p->blocks.back(), island.paint, *p->shape);
+        }
         p->islands.push_back(island);
     }
     return p;
@@ -2093,8 +2115,12 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
     const bool optical = ctx.m_data.currentFB && opticalFormat(ctx.m_data.currentFB, format);
 
     CRegion base = ctx.m_data.damage.copy().intersect(screen);
+    bool hadExtras = false;
     for (const auto& extra : o.extras)
-        base.add(extra);
+        if (!extra.empty()) {
+            base.add(extra);
+            hadExtras = true;
+        }
     CRegion added;
     scratch.changedGlass.clear();
     counts.frames += !frame.planes.empty();
@@ -2147,8 +2173,12 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
         fillRects(base, scratch.repairRects);
         CRegion hidden;
         for (std::size_t j = p.order; j < frame.items.size(); ++j)
-            hidden.add(frame.items[j].opaque);
-        fillRects(hidden, scratch.hiddenRects);
+            if (!frame.items[j].opaque.empty())
+                hidden.add(frame.items[j].opaque);
+        if (hidden.empty())
+            scratch.hiddenRects.clear();
+        else
+            fillRects(hidden, scratch.hiddenRects);
         for (std::size_t i = 0; i < p.islands.size(); ++i) {
             auto& island = p.islands[i];
             auto& state = b->cards[{p.monitor, island.key.card}];
@@ -2212,6 +2242,7 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
                 }
             }
             state.shown = p.blocks[i];
+            state.blockKey = p.blockKeys[i];
             state.paint = island.paint;
             state.lens = island.lens;
             state.light = p.views[i].light;
@@ -2250,9 +2281,11 @@ void Host::lastMoment(Render::CRenderContext& ctx) {
     if (o.extras.size() > Monitor::DAMAGE_RING_PREVIOUS_LEN)
         o.extras.pop_back();
 
-    base.intersect(screen);
-    ctx.m_data.damage.add(base);
-    ctx.m_data.finalDamage.add(base);
+    if (!added.empty() || hadExtras) {
+        base.intersect(screen);
+        ctx.m_data.damage.add(base);
+        ctx.m_data.finalDamage.add(base);
+    }
 }
 
 void Host::draw(Render::CRenderContext& ctx, Plane& p) {
@@ -2274,9 +2307,10 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
     counts.replays += !live;
     if (still) {
         bool anyWork = false;
-        for (const auto& island : p.islands) {
+        for (std::size_t i = 0; i < p.islands.size(); ++i) {
+            const auto& island = p.islands[i];
             if ((live && !p.plate && island.scheduled.work == Work::rebuildAndFinish && island.entry) ||
-                touches(scratch.damageRects, island.paint)) {
+                (p.below(i) && !(live && p.window && p.grants[i] == Plane::Grant::unseen) && touches(scratch.damageRects, island.paint))) {
                 anyWork = true;
                 break;
             }
@@ -2306,10 +2340,9 @@ void Host::draw(Render::CRenderContext& ctx, Plane& p) {
             rearm();
     }
     auto to = target;
-    std::vector<Rect> clipped;
     if (p.clip.w > 0 && p.clip.h > 0 && !ctx.m_data.renderingTransformedSource) {
-        fillRects(ctx.m_data.damage.copy().intersect(p.clip), clipped);
-        to.repaint = clipped;
+        fillRects(ctx.m_data.damage.copy().intersect(p.clip), scratch.clippedRects);
+        to.repaint = scratch.clippedRects;
     }
     for (std::size_t i = 0; i < p.islands.size(); ++i) {
         if (!p.below(i)) // waits for the window, see overlay()
@@ -2661,6 +2694,11 @@ std::shared_ptr<Plane> Host::accentPlane(CSurfacePassElement& first, const Rende
         p->darkMix = a->b.tone.darkMix(milliseconds());
         p->fading = live && *p->darkMix != a->b.tone.target();
     }
+    p->views.reserve(cards.size());
+    p->blocks.reserve(cards.size());
+    p->blockKeys.reserve(cards.size());
+    p->islands.reserve(cards.size());
+    const auto& activePalette = palettes.active();
     for (std::size_t i = 0; i < cards.size(); ++i) {
         const auto& [id, r] = cards[i];
         const auto fixed = [](float v) { return static_cast<Fixed>(std::lround(double{v} * unit)); };
@@ -2680,13 +2718,18 @@ std::shared_ptr<Plane> Host::accentPlane(CSurfacePassElement& first, const Rende
             view.light = *state->second.light;
         else if (strict)
             view.light = lightFor(m, island.lens, restingLight);
+        const std::optional<WindowShape> blockShape = p->below(i) ? p->shape : (island.lens.windowCorners ? std::optional{WindowShape{island.paint}} : std::nullopt);
+        const BlockKey bk{island.lens, island.paint, f.tile, view, p->darkMix, activePalette.isLight, blockShape, true};
         p->views.push_back(view);
-        p->blocks.push_back(p->darkMix ? finishBlock(island.lens, island.paint, f.tile, view, *p->darkMix)
-                                       : finishBlock(island.lens, palettes.active(), island.paint, f.tile, view));
-        if (p->below(i))
-            p->blocks.back() = cutTo(p->blocks.back(), island.paint, *p->shape);
-        else if (island.lens.windowCorners) // drawAccent() cuts it, but only this shader knows these corners
-            p->blocks.back() = cutTo(p->blocks.back(), island.paint, {island.paint});
+        p->blockKeys.push_back(bk);
+        if (state != a->b.cards.end() && state->second.blockKey.valid && state->second.blockKey == bk) {
+            p->blocks.push_back(state->second.shown);
+        } else {
+            p->blocks.push_back(p->darkMix ? finishBlock(island.lens, island.paint, f.tile, view, *p->darkMix)
+                                           : finishBlock(island.lens, activePalette, island.paint, f.tile, view));
+            if (blockShape)
+                p->blocks.back() = cutTo(p->blocks.back(), island.paint, *blockShape);
+        }
         p->islands.push_back(island);
     }
     return p;
@@ -2728,7 +2771,11 @@ void Host::overlay(Render::CRenderContext& ctx, Plane& p) {
     CRegion open = ctx.m_data.damage.copy();
     if (!ctx.m_data.renderingTransformedSource && data.clipBox.w > 0 && data.clipBox.h > 0)
         open.intersect(data.clipBox);
-    StateGuard guard;
+    std::optional<StateGuard> guard;
+    const auto ensureGuard = [&] {
+        if (!guard)
+            guard.emplace();
+    };
     bool measured = false, keyed = false;
     for (std::size_t i = 0; i < p.islands.size(); ++i) {
         if (p.below(i))
@@ -2741,6 +2788,7 @@ void Host::overlay(Render::CRenderContext& ctx, Plane& p) {
             continue;
         auto& glass = it->second;
         if (live && glass.stale != Accent::Stale::none && island.entry && !island.entry->dirty && gl.pool.valid(island.entry->levels.lease)) {
+            ensureGuard();
             const Rect whole{0, 0, island.paint.x1 - island.paint.x0, island.paint.y1 - island.paint.y0};
             auto turned = rimRegion(p.blocks[i], island.paint);
             for (auto& r : turned)
@@ -2758,6 +2806,17 @@ void Host::overlay(Render::CRenderContext& ctx, Plane& p) {
         const auto state = a->b.cards.find(key);
         if (state == a->b.cards.end())
             continue;
+        const bool needProbe = live && a->probe;
+        const bool canDraw = glass.ready && state->second.paint == island.paint && (!a->b.tone.active() || a->b.tone.resolved() || a->blind);
+        const Rect at{island.paint.x0 + static_cast<i32>(shift.x), island.paint.y0 + static_cast<i32>(shift.y),
+                      island.paint.x1 + static_cast<i32>(shift.x), island.paint.y1 + static_cast<i32>(shift.y)};
+        CRegion part;
+        if (canDraw) {
+            part = open.copy().intersect(box(at));
+            open.subtract(box(at)); // where two of them meet the first one stays
+        }
+        if (!needProbe && part.empty())
+            continue;
         const auto x = [&](double v) { return f(v + shift.x); };
         const auto y = [&](double v) { return f(v + shift.y); };
         const auto& l = island.lens;
@@ -2772,17 +2831,14 @@ void Host::overlay(Render::CRenderContext& ctx, Plane& p) {
                                        picture->m_type == Render::TEXTURE_RGBX || picture->m_opaque ? 1.0F : 0.0F, static_cast<float>(l.windowCorners), m->m_scale};
         block.v[AccentBlock::glassAt] = {x(island.paint.x0), y(island.paint.y0), 1.5F, 0.12F};
         block.v[AccentBlock::ink] = {p.darkMix ? *p.darkMix : palettes.active().isLight ? 0.0F : 1.0F, data.fadeAlpha > 0 ? opacity / data.fadeAlpha : 0.0F, data.fadeAlpha, 0};
-        if (live && a->probe) {
+        if (needProbe) {
+            ensureGuard();
             keyed = true;
             measured = gl.sampleAccent(island.key.card, picture->m_texID, block) || measured;
         }
-        // Finished for this very place and size, and in the right tone
-        if (!glass.ready || state->second.paint != island.paint || (a->b.tone.active() && !a->b.tone.resolved() && !a->blind))
+        if (part.empty())
             continue;
-        const Rect at{island.paint.x0 + static_cast<i32>(shift.x), island.paint.y0 + static_cast<i32>(shift.y),
-                      island.paint.x1 + static_cast<i32>(shift.x), island.paint.y1 + static_cast<i32>(shift.y)};
-        CRegion part = open.copy().intersect(box(at));
-        open.subtract(box(at)); // where two of them meet the first one stays
+        ensureGuard();
         fillRects(part, scratch.damageRects);
         auto to = target;
         to.repaint = scratch.damageRects;

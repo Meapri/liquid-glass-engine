@@ -4,7 +4,14 @@
 
 #include <GLES3/gl32.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace lumen::glass {
@@ -16,6 +23,159 @@ std::string powerOf(u32 variant) { return "#define LG_POWER " + std::to_string(v
 
 void drainErrors() noexcept { // bounded: a lost context reports forever
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
+}
+
+struct BinaryHeader {
+    u32 magic{0x4C474243u}; // "LGBC"
+    u32 version{1};
+    u32 format{};
+    u32 size{};
+    u64 keyHi{};
+    u64 keyLo{};
+};
+static_assert(sizeof(BinaryHeader) == 32);
+
+constexpr std::size_t maxProgramBinaryBytes = 16u << 20;
+
+std::pair<u64, u64> hashShaderKey(std::string_view prefix, std::string_view vs, std::string_view fs) noexcept {
+    const auto splitmix = [](u64 x) noexcept {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+    u64 h1 = 0xcbf29ce484222325ULL, h2 = 0x84222325cbf29ce4ULL;
+    const auto feed = [&](std::string_view s) noexcept {
+        for (const unsigned char ch : s) {
+            h1 = (h1 ^ ch) * 0x100000001b3ULL;
+            h2 = (h2 ^ (ch + 0x9eu)) * 0x100000001b3ULL;
+        }
+        h1 ^= 0xffULL;
+        h2 ^= 0xa5ULL;
+    };
+    feed("lgbin-v1");
+    feed(prefix);
+    feed(vs);
+    feed(fs);
+    return {splitmix(h1 ^ (h2 >> 17)), splitmix(h2 ^ (h1 >> 23))};
+}
+
+std::string hexKey(u64 hi, u64 lo) {
+    std::array<char, 33> buf{};
+    std::snprintf(buf.data(), buf.size(), "%016llx%016llx", static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo));
+    return std::string(buf.data(), 32);
+}
+
+bool ensureDir(const std::string& path) noexcept {
+    if (path.empty())
+        return false;
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0)
+        return S_ISDIR(st.st_mode);
+    std::string cur;
+    cur.reserve(path.size());
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if ((path[i] == '/' && i > 0) || i + 1 == path.size())
+            (void)mkdir(cur.c_str(), 0700);
+    }
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool loadProgramBinary(const std::string& path, u64 keyHi, u64 keyLo, GLuint& programOut) noexcept try {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= static_cast<off_t>(sizeof(BinaryHeader))) {
+        close(fd);
+        return false;
+    }
+    BinaryHeader hdr{};
+    if (read(fd, &hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr)) ||
+        hdr.magic != 0x4C474243u || hdr.version != 1 || hdr.keyHi != keyHi || hdr.keyLo != keyLo ||
+        hdr.size == 0 || hdr.size > maxProgramBinaryBytes ||
+        static_cast<std::size_t>(st.st_size) != sizeof(BinaryHeader) + hdr.size) {
+        close(fd);
+        return false;
+    }
+    std::vector<unsigned char> payload(hdr.size);
+    std::size_t done = 0;
+    while (done < hdr.size) {
+        const ssize_t n = read(fd, payload.data() + done, hdr.size - done);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        done += static_cast<std::size_t>(n);
+    }
+    close(fd);
+    const GLuint id = glCreateProgram();
+    if (!id)
+        return false;
+    glProgramBinary(id, static_cast<GLenum>(hdr.format), payload.data(), static_cast<GLsizei>(hdr.size));
+    GLint ok = 0;
+    glGetProgramiv(id, GL_LINK_STATUS, &ok);
+    const GLenum err = glGetError();
+    if (!ok || err != GL_NO_ERROR) {
+        drainErrors();
+        glDeleteProgram(id);
+        return false;
+    }
+    programOut = id;
+    return true;
+} catch (...) {
+    return false;
+}
+
+void saveProgramBinary(const std::string& dir, const std::string& path, u64 keyHi, u64 keyLo, GLuint program) noexcept try {
+    GLint len = 0;
+    glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &len);
+    if (len <= 0 || static_cast<std::size_t>(len) > maxProgramBinaryBytes) {
+        drainErrors();
+        return;
+    }
+    std::vector<unsigned char> payload(static_cast<std::size_t>(len));
+    GLsizei written = 0;
+    GLenum format = 0;
+    glGetProgramBinary(program, len, &written, &format, payload.data());
+    if (written <= 0 || glGetError() != GL_NO_ERROR) {
+        drainErrors();
+        return;
+    }
+    if (!ensureDir(dir))
+        return;
+    static u64 seq = 0;
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid())) + "." + std::to_string(++seq);
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return;
+    BinaryHeader hdr{};
+    hdr.format = static_cast<u32>(format);
+    hdr.size = static_cast<u32>(written);
+    hdr.keyHi = keyHi;
+    hdr.keyLo = keyLo;
+    const auto writeAll = [fd](const void* data, std::size_t bytes) noexcept {
+        const auto* p = static_cast<const unsigned char*>(data);
+        std::size_t done = 0;
+        while (done < bytes) {
+            const ssize_t n = write(fd, p + done, bytes - done);
+            if (n <= 0)
+                return false;
+            done += static_cast<std::size_t>(n);
+        }
+        return true;
+    };
+    const bool ok = writeAll(&hdr, sizeof(hdr)) && writeAll(payload.data(), static_cast<std::size_t>(written));
+    const int closed = close(fd);
+    if (!ok || closed != 0 || rename(tmp.c_str(), path.c_str()) != 0)
+        (void)unlink(tmp.c_str());
+} catch (...) {}
+
+float blurSigmaToLodCpu(float sigma, float blurBase) noexcept {
+    if (sigma <= 0.0F)
+        return std::max(0.0F, 0.5F * std::log2(blurBase));
+    return 0.5F * std::log2(std::max(1.0F, blurBase + (12.0F / 11.0F) * sigma * sigma));
 }
 
 // Conservative integer rectangle strictly deeper than corner radii, inner/outer refraction, the ramp of
@@ -172,8 +332,46 @@ void GlesPipeline::loseContext() noexcept {
     finish_ = cut_ = {};
     interior_ = interiorCoarse_ = interiorPlain_ = capture_ = captureLayer_ = binomial_ = luma_ = defocus_ = fade_ = accent_ = accentTone_ = {};
     vao_ = linear_ = trilinear_ = atlas_ = atlasFbo_ = 0;
+    binaryCacheInit_ = binaryCacheReady_ = false;
+    binaryCacheDir_.clear();
+    binaryCacheKeyPrefix_.clear();
     cells_.clear();
     readbacks_.clear();
+}
+
+void GlesPipeline::initBinaryCache() noexcept try {
+    if (binaryCacheInit_)
+        return;
+    binaryCacheInit_ = true;
+    binaryCacheReady_ = false;
+    const char* disabled = std::getenv("LUMEN_GLASS_NO_SHADER_CACHE");
+    if (disabled && disabled[0] != '\0' && std::strcmp(disabled, "0") != 0)
+        return;
+    GLint numFormats = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &numFormats);
+    if (numFormats <= 0)
+        return;
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    if (xdg && xdg[0] != '\0')
+        binaryCacheDir_ = std::string(xdg) + "/lumen-glass/shaders";
+    else if (home && home[0] != '\0')
+        binaryCacheDir_ = std::string(home) + "/.cache/lumen-glass/shaders";
+    else
+        return;
+    const auto glStr = [](GLenum name) -> std::string_view {
+        const auto* s = reinterpret_cast<const char*>(glGetString(name));
+        return s ? std::string_view(s) : std::string_view{};
+    };
+    binaryCacheKeyPrefix_.clear();
+    binaryCacheKeyPrefix_.append(glStr(GL_VENDOR));
+    binaryCacheKeyPrefix_.push_back('\0');
+    binaryCacheKeyPrefix_.append(glStr(GL_RENDERER));
+    binaryCacheKeyPrefix_.push_back('\0');
+    binaryCacheKeyPrefix_.append(glStr(GL_VERSION));
+    binaryCacheReady_ = !binaryCacheKeyPrefix_.empty();
+} catch (...) {
+    binaryCacheReady_ = false;
 }
 
 Result GlesPipeline::check() noexcept {
@@ -186,43 +384,64 @@ Result GlesPipeline::check() noexcept {
 }
 
 bool GlesPipeline::build(Program& out, const char* fragment, const std::string& defines, const char* vertex) noexcept try {
-    const auto compile = [&](GLenum type, const std::string& text) -> GLuint {
-        const GLuint shader = glCreateShader(type);
-        const char* source = text.c_str();
-        glShaderSource(shader, 1, &source, nullptr);
-        glCompileShader(shader);
-        GLint ok = 0;
-        glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-        if (ok)
-            return shader;
-        std::array<char, 1024> log{};
-        glGetShaderInfoLog(shader, log.size(), nullptr, log.data());
-        error_ = log.data();
-        glDeleteShader(shader);
-        return 0;
-    };
-    const GLuint vs = compile(GL_VERTEX_SHADER, vertex ? vertex : shaders::vertex);
-    const GLuint fs = vs ? compile(GL_FRAGMENT_SHADER, "#version 320 es\n" + defines + fragment) : 0;
+    initBinaryCache();
+    const std::string vsSrc = vertex ? ("#version 320 es\n" + defines + vertex) : std::string(shaders::vertex);
+    const std::string fsSrc = "#version 320 es\n" + defines + fragment;
     Program p;
-    if (fs) {
-        p.id = glCreateProgram();
-        glAttachShader(p.id, vs);
-        glAttachShader(p.id, fs);
-        glLinkProgram(p.id);
-        GLint ok = 0;
-        glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
-        if (!ok) {
-            std::array<char, 1024> log{};
-            glGetProgramInfoLog(p.id, log.size(), nullptr, log.data());
-            error_ = log.data();
-            glDeleteProgram(p.id);
-            p.id = 0;
+    std::string cachePath;
+    u64 keyHi = 0, keyLo = 0;
+    bool loadedFromCache = false;
+    if (binaryCacheReady_) {
+        std::tie(keyHi, keyLo) = hashShaderKey(binaryCacheKeyPrefix_, vsSrc, fsSrc);
+        cachePath = binaryCacheDir_ + "/" + hexKey(keyHi, keyLo) + ".bin";
+        GLuint cachedId = 0;
+        if (loadProgramBinary(cachePath, keyHi, keyLo, cachedId)) {
+            p.id = cachedId;
+            loadedFromCache = true;
         }
     }
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    if (!p.id)
-        return false;
+    if (!loadedFromCache) {
+        const auto compile = [&](GLenum type, const std::string& text) -> GLuint {
+            const GLuint shader = glCreateShader(type);
+            const char* source = text.c_str();
+            glShaderSource(shader, 1, &source, nullptr);
+            glCompileShader(shader);
+            GLint ok = 0;
+            glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+            if (ok)
+                return shader;
+            std::array<char, 1024> log{};
+            glGetShaderInfoLog(shader, log.size(), nullptr, log.data());
+            error_ = log.data();
+            glDeleteShader(shader);
+            return 0;
+        };
+        const GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+        const GLuint fs = vs ? compile(GL_FRAGMENT_SHADER, fsSrc) : 0;
+        if (fs) {
+            p.id = glCreateProgram();
+            if (binaryCacheReady_)
+                glProgramParameteri(p.id, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+            glAttachShader(p.id, vs);
+            glAttachShader(p.id, fs);
+            glLinkProgram(p.id);
+            GLint ok = 0;
+            glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
+            if (!ok) {
+                std::array<char, 1024> log{};
+                glGetProgramInfoLog(p.id, log.size(), nullptr, log.data());
+                error_ = log.data();
+                glDeleteProgram(p.id);
+                p.id = 0;
+            }
+        }
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        if (!p.id)
+            return false;
+        if (binaryCacheReady_)
+            saveProgramBinary(binaryCacheDir_, cachePath, keyHi, keyLo, p.id);
+    }
     p.rect = glGetUniformLocation(p.id, "rect");
     p.extent = glGetUniformLocation(p.id, "extent");
     p.window = glGetUniformLocation(p.id, "window");
@@ -412,15 +631,22 @@ Result GlesPipeline::capture(const Target& target, const SampleKey& key, const L
 
 // The coarse level and then its own mips, each from the level above it.
 Result GlesPipeline::reduce(const Level& fine, const Level& coarse) noexcept {
+    return reduceTo(fine, coarse, Pool::coarseMips(fine.width, fine.height));
+}
+
+Result GlesPipeline::reduceTo(const Level& fine, const Level& coarse, u32 needMips) noexcept {
     if (!binomial_.id || !fine.texture || !coarse.fbo)
         return Result::unavailable;
+    if (needMips == 0)
+        return passed();
     ++counters.d2;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, coarse.fbo);
     glBindSampler(0, linear_);
     draw(binomial_, fine.texture, coarse.width, coarse.height);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    const u32 mips = Pool::coarseMips(fine.width, fine.height);
+    const u32 totalMips = Pool::coarseMips(fine.width, fine.height);
+    const u32 mips = std::min(needMips, totalMips);
     if (mips > 1) {
         const GLenum attachment = GL_COLOR_ATTACHMENT0;
         glBindTexture(GL_TEXTURE_2D, coarse.texture);
@@ -439,7 +665,7 @@ Result GlesPipeline::reduce(const Level& fine, const Level& coarse) noexcept {
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mips - 1));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(totalMips - 1));
     }
     return passed();
 }
@@ -495,7 +721,17 @@ Result GlesPipeline::defocus(const Target& screen, u32 layer, float sigma) noexc
     Pyramid levels;
     // What is out of focus needs no single pixels: it starts at half the size
     auto result = sigma > 0.0F ? pool.reserve(static_cast<u32>(width / 2), static_cast<u32>(height / 2), levels, true) : Result::ok;
+    const float vLod = sigma * sigma / fineLevel;
+    float level = 0.0F, next = 0.0F;
+    u32 totalMips = 1, lastMip = 0, needMips = 0;
     if (levels.lease) {
+        totalMips = Pool::coarseMips(levels.fine.width, levels.fine.height);
+        lastMip = totalMips - 1;
+        level = std::min(std::floor(0.5F * std::log2(std::max(vLod, 1.0F))), static_cast<float>(lastMip));
+        next = std::clamp((vLod / std::exp2(2.0F * level) - 1.0F) / 3.0F, 0.0F, 1.0F);
+        const u32 lvl = static_cast<u32>(level);
+        needMips = (lvl == 0 && next <= 0.0F) ? 0u : std::min(lvl + (next > 0.0F ? 1u : 0u), totalMips);
+
         ++counters.d1;
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, levels.fine.fbo);
         glActiveTexture(GL_TEXTURE1);
@@ -506,7 +742,7 @@ Result GlesPipeline::defocus(const Target& screen, u32 layer, float sigma) noexc
         glUniform4f(captureLayer_.window, static_cast<float>(all.x0), static_cast<float>(all.y0), static_cast<float>(all.x1), static_cast<float>(all.y1));
         glUniform2f(captureLayer_.origin, 0, 0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        result = reduce(levels.fine, levels.coarse);
+        result = reduceTo(levels.fine, levels.coarse, needMips);
     }
     if (levels.lease && result == Result::ok) {
         // One unit more than a StateGuard keeps, for the few frames that need it
@@ -525,12 +761,18 @@ Result GlesPipeline::defocus(const Target& screen, u32 layer, float sigma) noexc
             glBindTexture(GL_TEXTURE_2D, textures[i]);
             glBindSampler(i, i == 1 ? trilinear_ : linear_);
         }
+        const u32 lvl = static_cast<u32>(level);
+        const u32 w0 = lvl == 0 ? levels.fine.width : std::max(1u, levels.coarse.width >> (lvl - 1));
+        const u32 h0 = lvl == 0 ? levels.fine.height : std::max(1u, levels.coarse.height >> (lvl - 1));
+        const u32 mip1 = std::min(lvl, lastMip);
+        const u32 w1 = std::max(1u, levels.coarse.width >> mip1);
+        const u32 h1 = std::max(1u, levels.coarse.height >> mip1);
         glBindVertexArray(vao_);
         glUseProgram(defocus_.id);
         glUniform2f(defocus_.extent, static_cast<float>(screen.width), static_cast<float>(screen.height));
-        glUniform4f(defocus_.window, static_cast<float>(width), static_cast<float>(height),
-                    static_cast<float>(Pool::coarseMips(levels.fine.width, levels.fine.height) - 1), 0);
-        glUniform1f(defocus_.lod, sigma * sigma / fineLevel);
+        glUniform4f(defocus_.window, 1.0F / static_cast<float>(width), 1.0F / static_cast<float>(height), level, next);
+        glUniform4f(defocus_.aux, static_cast<float>(w0), static_cast<float>(h0), static_cast<float>(w1), static_cast<float>(h1));
+        glUniform1f(defocus_.lod, std::min(vLod, 1.0F));
         for (const auto& r : screen.repaint) {
             glUniform4f(defocus_.rect, static_cast<float>(r.x0), static_cast<float>(r.y0), static_cast<float>(r.x1), static_cast<float>(r.y1));
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -745,6 +987,10 @@ Result GlesPipeline::finish(const Target& target, const Island& island, const Py
 }
 
 Result GlesPipeline::finishWithBlock(const Target& target, const Island& island, const Pyramid& levels, FinishBlock block) noexcept {
+    return finishImpl(target, island, levels, std::move(block), false, false);
+}
+
+Result GlesPipeline::finishImpl(const Target& target, const Island& island, const Pyramid& levels, FinishBlock block, bool replace, bool invalidateWhole) noexcept {
     const auto& shape = block.v[FinishBlock::windowBox];
     const auto& cut = block.v[FinishBlock::windowCut];
     const bool ofWindow = cut[3] > 0;
@@ -764,10 +1010,18 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
         block = plateBlock(block);
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+    if (invalidateWhole) {
+        const GLenum attachment = GL_COLOR_ATTACHMENT0;
+        glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &attachment);
+    }
     glViewport(0, 0, target.width, target.height);
-    glEnable(GL_BLEND);
-    glBlendEquation(GL_FUNC_ADD);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    if (replace) {
+        glDisable(GL_BLEND);
+    } else {
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
     const std::array<u32, 2> textures{plate ? 0 : levels.fine.texture, plate ? 0 : levels.coarse.texture};
     for (u32 i = 0; i < textures.size(); ++i) {
         glActiveTexture(GL_TEXTURE0 + i);
@@ -775,6 +1029,12 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
         glBindSampler(i, i ? trilinear_ : linear_);
     }
     glBindVertexArray(vao_);
+
+    const float blurBase = block.v[FinishBlock::faceAndClamp][2];
+    const float fillLod = blurSigmaToLodCpu(block.v[FinishBlock::blurFill][0], blurBase);
+    const float bleedLod = blurSigmaToLodCpu(block.v[FinishBlock::bleedParams][2], blurBase);
+    const float invFineW = !plate && levels.fine.width > 0 ? 1.0F / static_cast<float>(levels.fine.width) : 1.0F;
+    const float invFineH = !plate && levels.fine.height > 0 ? 1.0F / static_cast<float>(levels.fine.height) : 1.0F;
 
     Rect inner = interior_.id && (!plate ? (levels.fine.width > 0 && levels.fine.height > 0) : true)
         ? interiorRect(block, island.paint)
@@ -807,6 +1067,7 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
         glUseProgram(p.id);
         glUniform2f(p.extent, static_cast<float>(target.width), static_cast<float>(target.height));
         glUniform4fv(p.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
+        glUniform4f(p.aux, fillLod, bleedLod, invFineW, invFineH);
         for (const auto& r : target.repaint) {
             const Rect b = r.clip(island.paint);
             if (b.empty())
@@ -825,6 +1086,7 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
                 glUseProgram(p.id);
                 glUniform2f(p.extent, static_cast<float>(target.width), static_cast<float>(target.height));
                 glUniform4fv(p.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
+                glUniform4f(p.aux, fillLod, bleedLod, invFineW, invFineH);
                 boundFinish = true;
             }
             emitQuad(p, s);
@@ -846,7 +1108,6 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
             }
         }
         // Pass 2: flat interior rectangles with the slim interior shader.
-        const float blurBase = block.v[FinishBlock::faceAndClamp][2];
         const auto lodAtLeast1 = [blurBase](float sigma) noexcept {
             if (sigma <= 0.0F)
                 return blurBase >= 4.0F;
@@ -862,12 +1123,10 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
             (!hasFill || lodAtLeast1(block.v[FinishBlock::blurFill][0])) &&
             (!hasBleed || lodAtLeast1(block.v[FinishBlock::bleedParams][2]));
         const auto& ip = plain ? interiorPlain_ : coarseOnly ? interiorCoarse_ : interior_;
-        const float fineW = static_cast<float>(levels.fine.width);
-        const float fineH = static_cast<float>(levels.fine.height);
         glUseProgram(ip.id);
         glUniform2f(ip.extent, static_cast<float>(target.width), static_cast<float>(target.height));
         glUniform4fv(ip.block, static_cast<GLsizei>(block.v.size()), block.v[0].data());
-        glUniform4f(ip.aux, 0.0F, 0.0F, fineW, fineH);
+        glUniform4f(ip.aux, coarseOnly ? fillLod - 1.0F : fillLod, coarseOnly ? bleedLod - 1.0F : bleedLod, invFineW, invFineH);
         for (const auto& r : target.repaint) {
             const Rect ic = r.clip(island.paint).clip(inner);
             if (ic.area() < 4096)
@@ -890,7 +1149,8 @@ bool GlesPipeline::prepareAccent() noexcept {
     if (!prepare(1))
         return false;
     drainErrors();
-    return build(accent_, shaders::windowAccent, "", shaders::accentVertex) && build(accentTone_, shaders::accentTone, "", shaders::accentVertex) &&
+    return build(accent_, shaders::windowAccent, "#define LG_ACCENT_TONE 0\n", shaders::accentVertex) &&
+        build(accentTone_, shaders::accentTone, "#define LG_ACCENT_TONE 1\n", shaders::accentVertex) &&
         check() == Result::ok;
 }
 
@@ -936,19 +1196,25 @@ Result GlesPipeline::renderAccent(AccentGlass& glass, const Island& island, cons
         }
         parts = std::span{&whole, 1};
     }
-    // The corners are thinner than one: they must not lie over what was there.
-    std::array<i32, 4> scissor{};
-    glGetIntegerv(GL_SCISSOR_BOX, scissor.data());
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, glass.fbo);
-    glEnable(GL_SCISSOR_TEST);
-    constexpr std::array<float, 4> nothing{};
-    for (const auto& part : parts)
-        if (const auto r = part.clip(whole); !r.empty()) {
-            glScissor(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
-            glClearBufferfv(GL_COLOR, 0, nothing.data());
-        }
-    glDisable(GL_SCISSOR_TEST);
-    glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+    // Without window-corner discards, every pixel in `parts` is overwritten directly with blending disabled,
+    // avoiding scissor queries, clear passes, and read-modify-write blend bandwidth on the private texture.
+    const auto& cut = block.v[FinishBlock::windowCut];
+    const bool canReplace = !(cut[3] > 0.0F && cut[0] > 0.0F);
+    if (!canReplace) {
+        std::array<i32, 4> scissor{};
+        glGetIntegerv(GL_SCISSOR_BOX, scissor.data());
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, glass.fbo);
+        glEnable(GL_SCISSOR_TEST);
+        constexpr std::array<float, 4> nothing{};
+        for (const auto& part : parts)
+            if (const auto r = part.clip(whole); !r.empty()) {
+                glScissor(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+                glClearBufferfv(GL_COLOR, 0, nothing.data());
+            }
+        glDisable(GL_SCISSOR_TEST);
+        glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+    }
+    const bool coversWhole = parts.size() == 1 && parts[0].clip(whole) == whole;
 
     auto here = block;
     here.v[FinishBlock::frame][0] -= static_cast<float>(at.x0);
@@ -956,12 +1222,24 @@ Result GlesPipeline::renderAccent(AccentGlass& glass, const Island& island, cons
     Island moved = island;
     moved.paint = whole;
     ++counters.glasses;
-    return finishWithBlock({glass.fbo, glass.texture, width, height, {}, parts}, moved, levels, here);
+    return finishImpl({glass.fbo, glass.texture, width, height, {}, parts}, moved, levels, here, canReplace, canReplace && coversWhole);
 }
 
 Result GlesPipeline::drawAccent(const Target& target, Region parts, u32 window, const AccentGlass& glass, const AccentBlock& block) noexcept {
     if (!accent_.id || !target.fbo || !window || !glass.texture || target.width <= 0 || target.height <= 0)
         return Result::unavailable;
+    bool any = false;
+    for (const auto& part : parts) {
+        for (const auto& r : target.repaint)
+            if (!r.clip(part).empty()) {
+                any = true;
+                break;
+            }
+        if (any)
+            break;
+    }
+    if (!any)
+        return passed();
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
     glViewport(0, 0, target.width, target.height);
     glEnable(GL_BLEND);

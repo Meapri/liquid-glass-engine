@@ -4,7 +4,8 @@ HYPRLAND ?= /usr/bin/Hyprland
 PREFIX   ?= $(HOME)/.local/lib
 XML      := ../protocol/lumen-glass-v1.xml
 WARN     := -Wall -Wextra -Wpedantic
-COMMON   := -O2 -g1 -fPIC -fvisibility=hidden $(WARN)
+COMMON   := -O2 -g1 -fPIC -fvisibility=hidden -fno-semantic-interposition -ffunction-sections -fdata-sections $(WARN)
+CXXFLAGS := -fvisibility-inlines-hidden
 HOSTFLAGS = $(shell pkg-config --cflags hyprland lua | sed 's/-I/-isystem /g')
 BUILD_ID  = $(shell readelf -n $(HYPRLAND) | sed -n 's/.*Build ID: //p')
 CORE     := $(B)/core.o $(B)/gl.o $(B)/lua_config.o
@@ -28,15 +29,15 @@ $(B)/shim_blob.o: shim_blob.S $(B)/shim.so
 # -fno-gnu-unique: one unique symbol (std::regex has some) and dlclose never lets the plugin go, so the
 # next load gets the old code again.
 $(CORE): $(B)/%.o: %.cpp DESIGN.hpp core.hpp gl.hpp lua_config.hpp shaders.hpp | $(B)
-	$(CXX) -std=c++20 $(COMMON) -fno-gnu-unique -c $< -o $@
+	$(CXX) -std=c++20 $(COMMON) $(CXXFLAGS) -fno-gnu-unique -c $< -o $@
 # Relinks nothing by itself: a new Hyprland needs `make clean all`.
 $(B)/host.o: host.cpp DESIGN.hpp core.hpp gl.hpp lua_config.hpp protocol_shim.h reveal.hpp $(HYPRLAND) | $(B)
 	test -n "$(BUILD_ID)"
-	$(CXX) -std=c++23 $(COMMON) -fno-gnu-unique $(HOSTFLAGS) -DLUMEN_HOST_BUILD_ID='"$(BUILD_ID)"' -c $< -o $@
+	$(CXX) -std=c++23 $(COMMON) $(CXXFLAGS) -fno-gnu-unique $(HOSTFLAGS) -DLUMEN_HOST_BUILD_ID='"$(BUILD_ID)"' -c $< -o $@
 
 # Hyprland itself provides the GLES, EGL, Lua and wayland-server symbols.
 $(B)/lumen-glass.so: $(CORE) $(B)/host.o $(B)/shim_blob.o
-	$(CXX) -shared -fPIC -Wl,-z,relro,-z,now $^ -o $@
+	$(CXX) -shared -fPIC -Wl,-z,relro,-z,now,--gc-sections $^ -o $@
 
 install: $(B)/lumen-glass.so
 	mkdir -p $(PREFIX)

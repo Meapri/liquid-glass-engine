@@ -140,7 +140,10 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     bool create(u32 width, u32 height, Pyramid& out) noexcept override;
     void destroy(Pyramid&) noexcept override;
     bool objects() noexcept;
+    void initBinaryCache() noexcept;
     bool build(Program&, const char* fragment, const std::string& defines, const char* vertex = nullptr) noexcept;
+    Result reduceTo(const Level& fine, const Level& coarse, u32 needMips) noexcept;
+    Result finishImpl(const Target&, const Island&, const Pyramid&, FinishBlock, bool replace, bool invalidateWhole) noexcept;
     void draw(const Program&, u32 texture, u32 width, u32 height) noexcept;
     void paste(const Target&, u32 picture, float over) noexcept; // how it blends is up to the caller
     Result check() noexcept;  // always asks
@@ -161,6 +164,8 @@ class GlesPipeline final : public Pipeline, private Pool::Backend {
     const PaletteBook& palettes_;
     Deleted deleted_{};
     std::string error_;
+    bool binaryCacheInit_{}, binaryCacheReady_{};
+    std::string binaryCacheDir_, binaryCacheKeyPrefix_;
     std::array<Program, variantCount> finish_{}, cut_{};
     Program interior_{}, interiorCoarse_{}, interiorPlain_{}, capture_{}, captureLayer_{}, binomial_{}, luma_{}, defocus_{}, fade_{}, accent_{}, accentTone_{};
     u32 vao_{}, linear_{}, trilinear_{};

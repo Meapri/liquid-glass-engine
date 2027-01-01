@@ -260,6 +260,7 @@ struct Lens {
     // Of a card in a window: the corners it has in common with the window, which have radius and power. The others are
     // square. Bits: 1 to the right, 2 below, so 1 << 0 is the top left one. 0: every corner is the card's own.
     u32 windowCorners{};
+    constexpr bool operator==(const Lens&) const = default;
 };
 struct Target {
     u32 fbo{}, texture{}; // borrowed current work buffer, valid only within draw
