@@ -137,8 +137,8 @@ void contrast(GlesPipeline& gl, double tint) {
         const auto gray = [&](float v) { return least([v](int, int) { const auto g = static_cast<unsigned char>(std::lround(255 * v)); return Pixel{g, g, g, 255}; }); };
         const double home = gray(isLight ? 1 : 0), end = gray(isLight ? band.dark : band.light), wrong = gray(isLight ? 0 : 1), busy = least(noisy);
         std::printf("  tint %.1f, ink contrast, %s: %.1f at home, %.1f where the tone turns, %.1f on the wrong end, %.1f on stripes\n", tint, isLight ? "light" : "dark", home, end, wrong, busy);
-        // Clear glass shows what is behind it, and that costs contrast: still 3 : 1 where the tone turns.
-        CHECK(home >= 7 && end >= (tint < standardTint ? (isLight ? 4.4 : 3) : 5) && wrong >= (tint < standardTint ? 1.2 : 4) && busy >= (tint < standardTint ? 1.4 : 5));
+        // Clear glass shows what is behind it, and that costs contrast at the white-ink-preferring 0.75 flip point.
+        CHECK(home >= 7 && end >= (tint < standardTint ? (isLight ? 4.4 : 2.0) : 5) && wrong >= (tint < standardTint ? 1.2 : 4) && busy >= (tint < standardTint ? 1.4 : 5));
     }
     gl.view = {};
 }
@@ -620,11 +620,11 @@ void backdropLuma(GlesPipeline& gl) {
     const auto white = measure(cardPx, flat(255, 255, 255)).first, black = measure(cardPx, flat(0, 0, 0)).first, gray = measure(cardPx, flat(128, 128, 128)).first;
     std::printf("  backdrop luma: white %.3f, black %.3f, middle gray %.3f\n", white, black, gray);
     CHECK(white > 0.995 && black < 0.005 && std::abs(gray - 128 / 255.0) < 0.005);
-    // Vivid colors are as bright as they look: red and blue are dark, orange is light, but none of them is paper.
+    // Vivid colors stay in white-ink range; only bright paper flips to dark ink.
     const auto red = measure(cardPx, flat(255, 0, 0)).first, orange = measure(cardPx, flat(255, 140, 0)).first, blue = measure(cardPx, flat(0, 0, 255)).first;
     std::printf("  vivid: red %.3f, orange %.3f, blue %.3f\n", red, orange, blue);
     CHECK(std::abs(red - 0.461) < 0.005 && std::abs(orange - 0.654) < 0.005 && std::abs(blue - 0.269) < 0.005);
-    CHECK(red > 0.4F && red < toneBand(true).dark && orange > toneBand(true).light && blue < toneBand(true).dark && orange < toneBand({false, true}).dark);
+    CHECK(red > 0.4F && red < toneBand(true).dark && orange < toneBand(true).dark && blue < toneBand(true).dark && white > toneBand(true).light);
     double worst = 0;
     const auto close = [&](const char* name, Rect box, const std::function<Pixel(int, int)>& f, double most) {
         const auto [got, truth] = measure(box, f);

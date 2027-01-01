@@ -633,8 +633,8 @@ void adaptiveTone() {
         CHECK(t.sample(std::nanf(""), 0) == C::none && !t.resolved());
     }
     // The first sample decides at once, and between the thresholds for the system theme.
-    for (const auto& [system, luma, light] : {std::tuple{false, 0.56F, true}, {false, 0.55F, false}, {false, 0.5F, false}, {false, 0.0F, false}, {false, 1.0F, true},
-                                              {true, 0.47F, false}, {true, 0.48F, true}, {true, 0.5F, true}, {true, 1.0F, true}, {true, 0.0F, false}}) {
+    for (const auto& [system, luma, light] : {std::tuple{false, 0.76F, true}, {false, 0.75F, false}, {false, 0.71F, false}, {false, 0.0F, false}, {false, 1.0F, true},
+                                              {true, 0.67F, false}, {true, 0.68F, true}, {true, 0.71F, true}, {true, 1.0F, true}, {true, 0.0F, false}}) {
         const auto [t, change] = open(system, luma);
         CHECK(t.light() == light && t.resolved() && change == (light == system ? C::resolved : C::flipped) && !t.deadline());
         CHECK(t.lumaFixed() == static_cast<u32>(std::lround(luma * 1000)));
@@ -648,13 +648,13 @@ void adaptiveTone() {
                     CHECK(t.sample(std::uniform_real_distribution<float>(toneBand(system).dark, toneBand(system).light)(rng), i * 7.0) == C::none && t.light() == light && !t.deadline());
             }
         auto t = open(true, 0.9F).first;
-        CHECK(t.sample(0.47F, 10) == C::none && t.light() && t.sample(0.47F, 20) == C::flipped && !t.light());
-        CHECK(t.sample(0.55F, 500) == C::none && !t.deadline() && t.sample(0.56F, 520) == C::none && t.sample(0.56F, 530) == C::flipped && t.light());
-        CHECK(t.sample(0.48F, 800) == C::none && !t.deadline() && t.light());
+        CHECK(t.sample(0.67F, 10) == C::none && t.light() && t.sample(0.67F, 20) == C::flipped && !t.light());
+        CHECK(t.sample(0.75F, 500) == C::none && !t.deadline() && t.sample(0.76F, 520) == C::none && t.sample(0.76F, 530) == C::flipped && t.light());
+        CHECK(t.sample(0.68F, 800) == C::none && !t.deadline() && t.light());
     }
     // A bar that is there before its wallpaper has the ink that it has after it, whatever it saw first
     for (const bool system : {true, false})
-        for (const float wallpaper : {0.2F, 0.47F, 0.56F, 0.6F, 0.9F})
+        for (const float wallpaper : {0.2F, 0.67F, 0.76F, 0.8F, 0.9F})
             for (const float before : {0.0F, 0.3F, 0.7F, 1.0F}) {
                 auto t = open(system, before).first;
                 t.sample(wallpaper, 50);
@@ -663,21 +663,21 @@ void adaptiveTone() {
             }
     { // one of a set has the ink of its set as long as that can be read
         const auto member = [](bool light) { return ToneHome{light, true}; };
-        for (const auto& [set, luma, light] : {std::tuple{true, 0.39F, true}, {true, 0.37F, false}, {true, 1.0F, true}, {false, 0.76F, false}, {false, 0.77F, true}, {false, 0.0F, false}})
+        for (const auto& [set, luma, light] : {std::tuple{true, 0.59F, true}, {true, 0.57F, false}, {true, 1.0F, true}, {false, 0.84F, false}, {false, 0.85F, true}, {false, 0.0F, false}})
             CHECK(AdaptiveTone::first(luma, member(set)).light == light);
         AdaptiveTone white; // the other one has white ink
         white.activate(member(false));
-        CHECK(!white.light() && white.darkMix(0) == 1 && white.sample(0.74F, 0) == C::resolved && !white.light());
-        CHECK(white.sample(0.77F, 10) == C::none && white.sample(0.77F, 20) == C::flipped && white.light());
-        CHECK(white.sample(0.73F, 400) == C::none && !white.deadline() && white.sample(0.71F, 410) == C::none && white.settle(510) == C::flipped && !white.light());
+        CHECK(!white.light() && white.darkMix(0) == 1 && white.sample(0.80F, 0) == C::resolved && !white.light());
+        CHECK(white.sample(0.85F, 10) == C::none && white.sample(0.85F, 20) == C::flipped && white.light());
+        CHECK(white.sample(0.79F, 400) == C::none && !white.deadline() && white.sample(0.77F, 410) == C::none && white.settle(510) == C::flipped && !white.light());
         AdaptiveTone t;
         t.activate(member(true));
-        CHECK(t.sample(0.42F, 0) == C::resolved && t.light());
-        CHECK(t.sample(0.3F, 10) == C::none && t.sample(0.3F, 20) == C::flipped && !t.light());
-        CHECK(t.sample(0.49F, 400) == C::none && !t.deadline() && t.sample(0.51F, 410) == C::none && t.settle(510) == C::flipped && t.light());
+        CHECK(t.sample(0.62F, 0) == C::resolved && t.light());
+        CHECK(t.sample(0.5F, 10) == C::none && t.sample(0.5F, 20) == C::flipped && !t.light());
+        CHECK(t.sample(0.67F, 400) == C::none && !t.deadline() && t.sample(0.69F, 410) == C::none && t.settle(510) == C::flipped && t.light());
         CHECK(t.follow(member(false), 800) == C::flipped && !t.light()); // the set turns, and takes it along
         CHECK(t.follow(member(true), 1200) == C::flipped && t.light());
-        CHECK(t.sample(0.9F, 1500) == C::none && t.follow(member(false), 1600) == C::none && t.light()); // but not over paper
+        CHECK(t.sample(0.95F, 1500) == C::none && t.follow(member(false), 1600) == C::none && t.light()); // but not over paper
         CHECK(t.follow(false, 1700) == C::none && t.light()); // on its own again
     }
     { // what the thresholds leave the ink, without its shadow
@@ -692,7 +692,7 @@ void adaptiveTone() {
         const auto own = toneBand(false);
         const ToneBand set{toneBand({true, true}).dark, toneBand({false, true}).light};
         std::printf("  white ink %.1f and black ink %.1f at the ends of the band, %.1f and %.1f in a set\n", white(own.light), black(own.dark), white(set.light), black(set.dark));
-        CHECK(white(own.light) >= 3.5 && black(own.dark) >= 6 && white(set.light) >= 2.5 && black(set.dark) >= 5.5);
+        CHECK(white(own.light) >= 2.5 && black(own.dark) >= 6 && white(set.light) >= 2.3 && black(set.dark) >= 5.5);
     }
     { // visible: one odd sample is not enough, two in a row are, and so is one that stays
         auto t = open(false, 0.2F).first;
@@ -719,17 +719,17 @@ void adaptiveTone() {
         CHECK(t.sample(0, 160) == C::flipped && t.darkMix(160) == middle && t.darkMix(170) > middle && t.darkMix(380) == 1);
     }
     { // a new theme decides in the dead band only, and is no news before the first sample
-        auto t = open(true, 0.5F).first;
+        auto t = open(true, 0.71F).first;
         CHECK(t.follow(true, 10) == C::none && t.follow(false, 10) == C::flipped && !t.light() && t.follow(true, 400) == C::flipped && t.light());
         auto bright = open(true, 0.9F).first;
         CHECK(bright.follow(false, 10) == C::none && bright.light());
         AdaptiveTone early;
         CHECK(early.follow(false, 0) == C::none);
         early.activate(true);
-        CHECK(early.follow(false, 0) == C::none && !early.light() && early.sample(0.5F, 5) == C::resolved && !early.light());
+        CHECK(early.follow(false, 0) == C::none && !early.light() && early.sample(0.71F, 5) == C::resolved && !early.light());
     }
     { // told before it was there: the first frame has it, without a fade, and the first sample is no news
-        for (const auto& [system, luma, light] : {std::tuple{false, 0.56F, true}, {false, 0.55F, false}, {false, 0.5F, false}, {true, 0.5F, true}, {true, 0.48F, true}, {true, 0.47F, false}}) {
+        for (const auto& [system, luma, light] : {std::tuple{false, 0.76F, true}, {false, 0.75F, false}, {false, 0.71F, false}, {true, 0.71F, true}, {true, 0.68F, true}, {true, 0.67F, false}}) {
             const auto known = AdaptiveTone::first(luma, system);
             CHECK(known == (AdaptiveTone::Known{light, luma}) && open(system, luma).first.known() == known);
             AdaptiveTone t;
@@ -739,15 +739,15 @@ void adaptiveTone() {
             CHECK(t.sample(luma, 5) == C::none && t.light() == light && t.darkMix(5) == t.target() && !t.deadline());
         }
         // The first sample is of another picture: it decides as if nothing had been told, and is seen to.
-        for (const auto& [system, told, luma, light] : {std::tuple{true, 0.0F, 0.5F, true}, {false, 1.0F, 0.5F, false}, {true, 0.0F, 0.9F, true}, {false, 1.0F, 0.1F, false}}) {
+        for (const auto& [system, told, luma, light] : {std::tuple{true, 0.0F, 0.71F, true}, {false, 1.0F, 0.71F, false}, {true, 0.0F, 0.9F, true}, {false, 1.0F, 0.1F, false}}) {
             AdaptiveTone t;
             t.activate(system, AdaptiveTone::first(told, system));
             CHECK(t.light() != light && t.sample(luma, 10) == C::flipped && t.light() == light && t.darkMix(10) == (light ? 1 : 0) && t.darkMix(230) == t.target());
         }
-        for (const float luma : {0.48F, 0.51F, 0.55F}) { // of the same, measured a little differently: no flip at the edge
+        for (const float luma : {0.68F, 0.71F, 0.75F}) { // of the same, measured a little differently: no flip at the edge
             AdaptiveTone t;
-            t.activate(true, AdaptiveTone::first(0.47F, true));
-            CHECK(!t.light() && t.sample(luma, 10) == C::none && t.sample(0.54F, 20) == C::none && !t.light());
+            t.activate(true, AdaptiveTone::first(0.67F, true));
+            CHECK(!t.light() && t.sample(luma, 10) == C::none && t.sample(0.74F, 20) == C::none && !t.light());
         }
         AdaptiveTone t; // later changes are seen: as any other they need two samples, and fade
         t.activate(false, AdaptiveTone::first(0.9F, false));
@@ -822,6 +822,7 @@ void tints() {
             CHECK(is(tinted.faceFillWhite, dark ? 0.125 : 1) && is(clear.faceMaxLuminance, dark ? 0.72 : 0.94) && is(tinted.faceMaxLuminance, standard.faceMaxLuminance));
             CHECK(is(dark ? clear.blurFillDarkenOpacity : clear.blurFillLightenOpacity, dark ? 0.15 : 0.2) && is(dark ? clear.blurFillLightenOpacity : clear.blurFillDarkenOpacity, 0));
             CHECK(is(at(0.25).blurFillRadius, 5.75) && is(at(0.75).faceFillOpacity, dark ? 0.25 : 0.35));
+            CHECK(is(clearLayerTint(0), 0) && is(clearLayerTint(0.5), 0.05) && is(clearLayerTint(1), 0.5) && is(clearLayerTint(-1), 0.05));
             auto last = clear;
             for (int k = 1; k <= 100; ++k) {
                 const auto next = at(k / 100.0);

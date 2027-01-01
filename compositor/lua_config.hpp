@@ -21,6 +21,7 @@ struct LuaHost : ControlV1 {
     void (*setShading)(void*, bool) noexcept{};
     void (*setGlassTint)(void*, double) noexcept{}; // 0 to 1
     void (*setToneSets)(void*, ToneSets&&) noexcept{};
+    void (*setClearLayers)(void*, ClearLayers&&) noexcept{};
     void (*stats)(void*, Stats&){};
     Result (*setWindowRules)(void*, WindowRules&&) noexcept{};
 };

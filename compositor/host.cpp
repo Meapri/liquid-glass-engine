@@ -452,6 +452,9 @@ class Host {
     const Binding* leaderOf(const Binding&) const;
     ToneHome homeOf(const Binding&) const; // where its backdrop does not decide
     void setToneSets(ToneSets&&);
+    ClearLayers clearLayers;
+    void setClearLayers(ClearLayers&&);
+    double tintFor(const Binding&) const noexcept;
     void setGlassTint(double);
     void changed(Binding&, AdaptiveTone::Change);
     void collect(u64 patience = 0);
@@ -1293,6 +1296,22 @@ void Host::setAdaptive(bool on) {
     rearm();
 }
 
+void Host::setClearLayers(ClearLayers&& next) {
+    if (clearLayers == next)
+        return;
+    clearLayers = std::move(next);
+    for (auto& [id, b] : bindings)
+        damageCards(*b);
+}
+
+double Host::tintFor(const Binding& b) const noexcept {
+    if (clearLayers.empty())
+        return tint;
+    if (const auto layer = layerOf(b); layer && std::ranges::find(clearLayers, layer->m_namespace) != clearLayers.end())
+        return clearLayerTint(tint);
+    return tint;
+}
+
 // The finish alone: what is behind the glass has not changed, so nothing is captured or measured again.
 void Host::setGlassTint(double next) {
     if (!validTint(next) || std::exchange(tint, next) == next)
@@ -2005,7 +2024,7 @@ std::shared_ptr<Plane> Host::plane(Binding& b, CSurfacePassElement& element, boo
             island.paint = island.paint.clip(p->shape->box);
         const auto f = lensFootprint(island.paint, screen.x1, screen.y1, island.lens);
         island.key = {{b.id}, card.id, o.epoch, 0, 0, 2, f.tile, f.read};
-        View view{.scale = map.scale(), .tint = tint};
+        View view{.scale = map.scale(), .tint = tintFor(b)};
         const auto state = b.cards.find({p->monitor, card.id});
         if (state != b.cards.end() && state->second.light)
             view.light = *state->second.light;
@@ -3359,6 +3378,7 @@ void start() {
     luaHost.setShading = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setShading(on); };
     luaHost.setGlassTint = [](void* h, double tint) noexcept { static_cast<Host*>(h)->setGlassTint(tint); };
     luaHost.setToneSets = [](void* h, ToneSets&& sets) noexcept { static_cast<Host*>(h)->setToneSets(std::move(sets)); };
+    luaHost.setClearLayers = [](void* h, ClearLayers&& layers) noexcept { static_cast<Host*>(h)->setClearLayers(std::move(layers)); };
     luaHost.stats = [](void* h, Stats& out) { static_cast<Host*>(h)->stats(out); };
     for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette}, {"set_window_rules", &lua::set_window_rules},
                                    {"ready", &lua::ready}, {"stats", &lua::stats}})

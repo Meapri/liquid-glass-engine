@@ -15,6 +15,7 @@ struct Fake {
     double tint = -1;
     int tinted = 0;
     ToneSets sets;
+    ClearLayers clearLayers;
     int configured = 0, painted = 0;
     Result answer = Result::ok;
     WindowRules rules;
@@ -64,15 +65,20 @@ int main() {
     luaHost.setShading = [](void* f, bool on) noexcept { static_cast<Fake*>(f)->shading = on; };
     luaHost.setGlassTint = [](void* f, double v) noexcept { static_cast<Fake*>(f)->tint = v; ++static_cast<Fake*>(f)->tinted; };
     luaHost.setToneSets = [](void* f, ToneSets&& s) noexcept { static_cast<Fake*>(f)->sets = std::move(s); };
+    luaHost.setClearLayers = [](void* f, ClearLayers&& c) noexcept { static_cast<Fake*>(f)->clearLayers = std::move(c); };
     luaHost.stats = [](void*, Stats& s) { s.push_back({"d1", {Stat::Kind::integer, 7, {}}}); s.push_back({"mode", {Stat::Kind::text, 0, "dark"}}); s.push_back({"enabled", {Stat::Kind::boolean, 1, {}}}); s.push_back({"glass_tint", {Stat::Kind::real, 0, {}, 0.35}}); };
 
     CHECK(run(L, "assert(lg.configure{ enabled = true, budget_mib = 16, attribution = false, adaptive = false, wallpaper_shade = false, palette = good })"));
     CHECK(fake.options.enabled == 1 && fake.options.budgetMiB == 16 && !fake.attribution && !fake.adaptive && !fake.shading && fake.painted == 1);
     CHECK(fake.palette.revision == "42" && !fake.palette.isLight && fake.palette.dark.guard == 0.086F && fake.palette.light.sigma[1] == 0.017F);
-    CHECK(run(L, "assert(lg.configure{ tone_follows = { menu = 'bar', ['os-tip'] = 'bubbles' } })") && fake.sets == ToneSets{{"menu", "bar"}, {"os-tip", "bubbles"}});
+    CHECK(run(L, "assert(lg.configure{ tone_follows = { menu = 'bar', ['os-tip'] = 'bubbles' }, clear_layers = { 'os-bar', 'os-osd', 'os-bubbles' } })") &&
+          fake.sets == ToneSets{{"menu", "bar"}, {"os-tip", "bubbles"}} &&
+          fake.clearLayers == ClearLayers{"os-bar", "os-osd", "os-bubbles"});
+    CHECK(run(L, "no(lg.configure{ clear_layers = 'os-bar' }) no(lg.configure{ clear_layers = { '' } }) no(lg.configure{ clear_layers = { a = 'os-bar' } }) no(lg.configure{ clear_layers = { 1 } })"));
+    CHECK(run(L, "local t = {} for i = 1, 17 do t[i] = 'a' .. i end no(lg.configure{ clear_layers = t })") && fake.clearLayers.size() == 3);
     CHECK(run(L, "no(lg.configure{ tone_follows = 'bar' }) no(lg.configure{ tone_follows = { 'bar' } }) no(lg.configure{ tone_follows = { bar = 'bar' } }) no(lg.configure{ tone_follows = { a = 1 } }) no(lg.configure{ tone_follows = { [''] = 'b' } })"));
     CHECK(run(L, "local t = {} for i = 1, 17 do t['a' .. i] = 'b' end no(lg.configure{ tone_follows = t })") && fake.sets.size() == 2);
-    CHECK(run(L, "assert(lg.configure{})") && fake.sets.empty());
+    CHECK(run(L, "assert(lg.configure{})") && fake.sets.empty() && fake.clearLayers.empty());
     CHECK(run(L, "assert(lg.configure{}) assert(lg.ready()) local s = lg.stats() assert(s.d1 == 7 and s.mode == 'dark' and s.enabled == true and s.glass_tint == 0.35)"));
     CHECK(fake.options.enabled == 0 && fake.options.budgetMiB == 96 && fake.attribution && fake.adaptive && fake.shading); // both unless told otherwise
     CHECK(fake.tint == 0.5);

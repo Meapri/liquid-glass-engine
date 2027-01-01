@@ -265,6 +265,7 @@ struct Request {
     bool adaptive{true}; // glass follows what is behind it, not the theme
     bool shade{true};    // over the wallpaper, as it asks for
     ToneSets sets;       // who follows whom
+    ClearLayers clearLayers; // layers that use Clear-leaning glass
     double tint{standardTint};
     bool tintOnly{}; // a slider moves: everything else stays as it is
     std::optional<Palette> colors;
@@ -311,6 +312,19 @@ bool request(lua_State* L, Request& out, Error& error) {
                 lua_pop(L, 1);
             }
         }
+        else if (key == "clear_layers" && type == LUA_TTABLE) {
+            const Pop inner(L);
+            lua_pushnil(L);
+            while (lua_next(L, -2)) {
+                const auto name = string(L, -1);
+                if (!lua_isinteger(L, -2) || !name || name->empty() || name->size() > 64 || out.clearLayers.size() == 16) {
+                    error = "clear_layers: must be a list of up to 16 non-empty layer namespaces";
+                    return false;
+                }
+                out.clearLayers.push_back(*name);
+                lua_pop(L, 1);
+            }
+        }
         else if (key == "palette") {
             if (!palette(L, -1, out.colors.emplace(), error)) {
                 error = "palette: " + error;
@@ -352,6 +366,8 @@ int lua::configure(lua_State* L) {
     luaHost.setAdaptive(luaHost.instance, r.adaptive);
     luaHost.setShading(luaHost.instance, r.shade);
     luaHost.setToneSets(luaHost.instance, std::move(r.sets));
+    if (luaHost.setClearLayers)
+        luaHost.setClearLayers(luaHost.instance, std::move(r.clearLayers));
     luaHost.setGlassTint(luaHost.instance, r.tint);
     const auto result = static_cast<Result>(luaHost.configure(luaHost.instance, &r.options));
     if (result != Result::ok)

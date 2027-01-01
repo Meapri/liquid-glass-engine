@@ -86,6 +86,12 @@ struct ResolvedGlass {
 // How dense all glass is: 0 clear, 0.5 as Apple has it, 1 tinted.
 inline constexpr double standardTint = 0.5;
 [[nodiscard]] constexpr bool validTint(double tint) noexcept { return tint >= 0 && tint <= 1; } // not NaN either
+// Floating chrome (bar, OSD, bubbles) leans toward Clear while still following the user's glass_tint slider:
+// 0 -> 0 (pure clear), 0.5 -> 0.05 (crystal clear macOS 26 dock feel), 1 -> 0.5 (standard regular).
+[[nodiscard]] constexpr double clearLayerTint(double globalTint) noexcept {
+    const double t = validTint(globalTint) ? globalTint : standardTint;
+    return t <= standardTint ? t * 0.10 : 0.05 + (t - standardTint) * 0.90;
+}
 [[nodiscard]] ResolvedGlass resolveGlass(double width, double height, bool dark, double displayScale, double tint = standardTint) noexcept;
 // Light glass at 0 and dark glass at 1, both to the bit. In between every length, weight and angle is on its way.
 [[nodiscard]] ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& dark, double darkMix) noexcept;
@@ -178,9 +184,9 @@ struct ToneBand {
     float dark;  // light glass turns dark below
     float light; // dark glass turns light above
 };
-// The ink that a surface shares with another one stays as long as it can be read.
+// Prefer white ink across dark, mid-tone, and colorful backdrops; switch to black ink only over genuinely bright white windows.
 [[nodiscard]] constexpr ToneBand toneBand(ToneHome home) noexcept {
-    return !home.member ? ToneBand{0.48F, 0.55F} : home.light ? ToneBand{0.38F, 0.5F} : ToneBand{0.72F, 0.76F};
+    return !home.member ? ToneBand{0.68F, 0.75F} : home.light ? ToneBand{0.58F, 0.68F} : ToneBand{0.78F, 0.84F};
 }
 inline constexpr double toneFade = 220, toneHold = 100; // ms
 inline constexpr float kSameBackdrop = 0.1F; // as far as two looks at one backdrop may be apart
@@ -231,6 +237,8 @@ class AdaptiveTone {
 // Namespaces of layers that belong to another one, like a menu to its bar: they are as light or as dark as that, as
 // long as their own backdrop lets the ink be read.
 using ToneSets = std::map<std::string, std::string, std::less<>>;
+// Layer namespaces rendered with Clear-leaning glass (bar, OSD, bubbles) while text-heavy panels stay Regular.
+using ClearLayers = std::vector<std::string>;
 
 struct LumaPart {
     float luma{};
