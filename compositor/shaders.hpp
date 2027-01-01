@@ -138,7 +138,8 @@ uniform vec4 u[31];
 #define keyLight      u[23] // height, cos spread, bias, curvature
 #define diffuseLight  u[24] // height, cos spread, bias
 #define catchlight    u[25] // white next to the light, far from it, unused, px per bevel unit
-#define contour       u[26] // unused, unused, tint around the light, shade behind the gleam
+#define fillRamp      u[26].xy // the wide blur at the outline, and the depth where it is blurFill.x
+#define contour       u[26] // the two above, tint around the light, shade behind the gleam
 #define spot          u[27] // light from the center, its height, its distance to the outline
 #define dropShadow    u[28] // offset down, radius, opacity
 #define windowBox     u[29] // center and half extents px of the window, relative to the paint origin
@@ -439,10 +440,10 @@ vec4 applyHighlightVibrancy(vec4 color, float highlight) {
 // degrees within a few points of a corner, and any term of it cuts the light off or leaves a
 // dark notch on the flank. A distance cannot change faster than one walks along the outline.
 float pointLight(vec2 q) {
-    float rise = min(spot.w, 120.0) + spot.z;
+    float rise = min(spot.w, 240.0) + spot.z;
     vec2 d = spot.xy - q;
     float near = rise * rise / (rise * rise + max(dot(d, d) - spot.w * spot.w, 0.0));
-    return near * near * (1.0 - smoothstep(8.0, 96.0, spot.w)); // nothing is left for a far pointer
+    return near * near * (1.0 - smoothstep(16.0, 200.0, spot.w)); // nothing is left for a far pointer
 }
 
 // White over the bevel, brighter the nearer the light. A crisp core
@@ -462,7 +463,7 @@ vec4 applyBevelCatchlight(vec4 color, float dist, float coverage, float lit, flo
     if (contour.z > 0.0) {
         vec3 tint = mix(vec3(0.36, 0.70, 1.0), vec3(1.0, 0.50, 0.74), smoothstep(-55.0, 55.0, along));
         float band = smoothstep(0.6, 2.0, depth) * (1.0 - smoothstep(2.0, 8.0, depth));
-        float close = 1.0 - smoothstep(10.0, 90.0, spot.w);
+        float close = 1.0 - smoothstep(16.0, 180.0, spot.w);
         color = mix(color, vec4(tint, 1.0), contour.z * lit * band * close * coverage);
     }
 
@@ -540,7 +541,7 @@ void main() {
     if (coverage > 0.0) {
         float innerShift = bevelDisplacement(depth, 0.0, refraction.x, refraction.y);
         float amp = bevelDisplacement(depth, dispersion.z, dispersion.x, dispersion.y);
-        float lod = blurSigmaToLod(evaluateLayeredBlurSigma(dist + innerShift));
+        float lod = blurSigmaToLod(evaluateLayeredBlurSigma(dist));
         if (innerShift != 0.0 || amp != 0.0) {
             normal = ovalizeNormal(v, grad);
             uvAxis = projectNormalToUV(normal, halfTexSize);
@@ -560,7 +561,12 @@ void main() {
         float darken = blurFill.y;
         float lighten = blurFill.z;
         if (darken + lighten + blurFill.w > 0.0) {
-            vec3 fillRGB = sampleBackdrop(sourceUV, blurSigmaToLod(blurFill.x));
+            // Bent like the face, and at the outline as sharp as it: one picture that only grows softer. A second,
+            // straight one below it would show where the lens ends.
+            float deep = saturate(depth / fillRamp.y);
+            deep = deep * deep * deep * (deep * (deep * 6.0 - 15.0) + 10.0);
+            vec2 fillUV = innerShift != 0.0 ? sourceUV + innerShift * uvAxis : sourceUV;
+            vec3 fillRGB = sampleBackdrop(fillUV, blurSigmaToLod(mix(fillRamp.x, blurFill.x, deep)));
             vec3 blended = lighten * max(face, fillRGB) + darken * min(face, fillRGB) + (1.0 - darken - lighten) * face;
             face = mix(blended, fillRGB, blurFill.w);
         }

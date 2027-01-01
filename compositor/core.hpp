@@ -6,6 +6,7 @@
 
 #include <array>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -67,7 +68,8 @@ struct ResolvedGlass {
     double outerRefractionAmount{}, outerRefractionHeight{}, outerRefractionDistance{}, outerRefractionOpacity{};
     double blurRadius{}, blurDistance{}, blurDistance1{};
     double blurOpacity0{}, blurOpacity1{}, blurOpacity2{}, blurOpacity3{};
-    double blurFillRadius{}, blurFillDarkenOpacity{}, blurFillLightenOpacity{}, blurFillNormalOpacity{};
+    double blurFillRadius{}, blurFillRimRadius{}, blurFillDepth{}; // from the rim's radius at the outline to its own that deep in
+    double blurFillDarkenOpacity{}, blurFillLightenOpacity{}, blurFillNormalOpacity{};
     double faceWhite{1}, faceBlack{}, faceSaturation{1}, faceFillOpacity{}, faceFillWhite{1}, faceOpacity{};
     double faceMaxLuminance{1};
     double bleed{}, bleedBlurRadius{}, bleedOpacity{}, bleedDistance{};
@@ -78,16 +80,12 @@ struct ResolvedGlass {
     double lightingAmount{}, lightingHeight{}, lightingSpread{}, lightingOffset{}, lightingColorBias{-0.3};
     double highlightSpread{};
     double aberrationAmount{}, aberrationHeight{}, aberrationAngle{};
-    double fixedBackdropScale{}; // 0: perceptual, chosen from the blur
 };
-[[nodiscard]] double tintAmount(Profile) noexcept;
-// UiUi's own values, number by number: clearLiquid is its Clear at 1, where all that shows through is blurred as
-// wide as in Regular and no letter behind it stays legible, balancedOptical its Regular at 0.5 and
-// focusedSheet its Regular at 0.72. Only the light on the rim is ours, see finishBlock().
-[[nodiscard]] ResolvedGlass resolveGlass(Profile, double width, double height, bool dark, double displayScale) noexcept;
+// The one glass of every card, whatever its profile. Geometry, bleed, shadow and light are UiUi's Regular, number by number.
+// Ours are the blur, without a seam between rim and middle, and a face that lets more of the backdrop through.
+[[nodiscard]] ResolvedGlass resolveGlass(double width, double height, bool dark, double displayScale) noexcept;
 // Light glass at 0 and dark glass at 1, both to the bit. In between every length, weight and angle is on its way.
 [[nodiscard]] ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& dark, double darkMix) noexcept;
-[[nodiscard]] double backdropScale(const ResolvedGlass&) noexcept; // GlassLayers.cpp, below 3x
 
 using Row = std::array<float, 4>; // three weights and a bias
 [[nodiscard]] std::array<Row, 3> yccComposite(float white, float black, float saturation, float fillWhite, float fillAlpha) noexcept;
@@ -103,7 +101,7 @@ struct View {
 // The light a pointer casts on a card, all in points. Up to half of `lightReach` off its box
 // the light is where the pointer is. Beyond, it nears `lightReach` ever more slowly, so far
 // moves change little and the finish shader still knows near from far. Keeps `last` for a pointer that is nowhere.
-inline constexpr double lightReach = 120;
+inline constexpr double lightReach = 240;
 [[nodiscard]] Direction pointerLight(double pointerX, double pointerY, double centerX, double centerY, double width,
                                      double height, Direction last) noexcept;
 inline constexpr float lightStep = 0.5F; // points, smaller moves do not repaint
@@ -162,18 +160,23 @@ struct WindowShape {
 
 // ---- adaptive tone -------------------------------------------------------
 
-// Perceptual luminance of the backdrop, where a gray is its display value. Between the outer two nothing changes for
-// glass that is as the theme has it.
+// What the tone falls back on. A panel of the shell can change its ink and has white, or the ink of the panel it belongs to.
+// The ink of an application is that of its theme.
+struct ToneHome {
+    bool light{true}, panel{};
+    constexpr ToneHome(bool isLight, bool isPanel = false) noexcept : light(isLight), panel(isPanel) {}
+    bool operator==(const ToneHome&) const = default;
+};
+// Perceptual luminance of the backdrop, where a gray is its display value. In between nothing changes.
 struct ToneBand {
     float dark;  // light glass turns dark below
-    float back;  // the other glass returns to the theme here: what passed behind it does not decide about what stays there
     float light; // dark glass turns light above
 };
-inline constexpr ToneBand regularBand{0.38F, 0.5F, 0.62F};
-// Clear glass puts no white or black of its own under the ink and lifts what is behind it a little, so light ink
-// is lost sooner and dark ink holds longer. Either has 3 : 1 to the ends of the band.
-inline constexpr ToneBand clearBand{0.33F, 0.39F, 0.45F};
-[[nodiscard]] const ToneBand& toneBand(std::span<const Profile> cards) noexcept; // a surface with nothing but clear glass has a band of its own
+// White ink stays until the backdrop is as bright as paper. The black that a panel shares with another one stays as long
+// as it can be read.
+[[nodiscard]] constexpr ToneBand toneBand(ToneHome home) noexcept {
+    return !home.panel ? ToneBand{0.48F, 0.55F} : home.light ? ToneBand{0.38F, 0.5F} : ToneBand{0.72F, 0.76F};
+}
 inline constexpr double toneFade = 220, toneHold = 100; // ms
 inline constexpr float kSameBackdrop = 0.1F; // as far as two looks at one backdrop may be apart
 
@@ -188,17 +191,16 @@ class AdaptiveTone {
         bool operator==(const Known&) const = default;
     };
     // What a first look at a backdrop decides.
-    [[nodiscard]] static Known first(float luma, bool systemLight, const ToneBand& = regularBand) noexcept;
-    // Fresh: at once what the client knows already, else the system theme until the first sample. No-op while active.
-    void activate(bool systemLight, std::optional<Known> known = {}, const ToneBand& = regularBand) noexcept;
-    void judgeBy(const ToneBand& band) noexcept { band_ = band; } // its cards may become others
+    [[nodiscard]] static Known first(float luma, ToneHome) noexcept;
+    // Fresh: at once what the client knows already, else its home until the first sample. No-op while active.
+    void activate(ToneHome, std::optional<Known> known = {}) noexcept;
     void reset() noexcept { *this = {}; }
     // The first sample decides at once, also about a backdrop that is not the one from before. Later ones need a second in a row past the threshold, or
     // toneHold without one that disagrees.
     Change sample(float luma, double now) noexcept;
     Change settle(double now) noexcept; // the held time may have passed
-    // A new system theme decides wherever the backdrop does not.
-    Change follow(bool systemLight, double now) noexcept;
+    // A new home decides wherever the backdrop does not.
+    Change follow(ToneHome, double now) noexcept;
 
     [[nodiscard]] bool active() const noexcept { return active_; }
     [[nodiscard]] bool resolved() const noexcept { return resolved_; }
@@ -214,12 +216,16 @@ class AdaptiveTone {
   private:
     void turn(bool light, double now) noexcept;
     [[nodiscard]] bool disagrees() const noexcept; // the backdrop, with the tone it has
-    bool active_{}, resolved_{}, foretold_{}, light_{true}, system_{true};
-    ToneBand band_{regularBand};
+    bool active_{}, resolved_{}, foretold_{}, light_{true};
+    ToneHome home_{true};
     float luma_{}, from_{};
     double start_{-1e300};      // of the fade
     std::optional<double> since_; // of the disagreement
 };
+
+// Namespaces of layers that belong to another one, like a menu to its bar: they are as light or as dark as that, as
+// long as their own backdrop lets the ink be read.
+using ToneSets = std::map<std::string, std::string, std::less<>>;
 
 struct LumaPart {
     float luma{};

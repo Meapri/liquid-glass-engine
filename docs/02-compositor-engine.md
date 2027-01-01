@@ -60,7 +60,7 @@ A surface receives `replace(serial_hi, serial_lo, phase, width, height, cards:ar
 
 Use little-endian words, exactly 32 bytes per card and at most 64 cards (2 KiB). Check length and alignment-independent decoding before [validate](/home/naen/Projects/liquid-glass-engine/compositor/DESIGN.hpp:64). Reject invalid phases, repeated or decreasing serials, duplicate IDs, invalid ranges, excess memory or unsupported roles atomically. Limit pending states per surface and total live leases per client. Keep the last good **applied** snapshot until its replacement, clear or revocation. Copy data before returning from the Wayland handler.
 
-`style` specifies ink polarity. Select material defaults separately from a pre-agreed surface profile and theme revision. The optional `set_profile(card_id, profile_id, palette_revision)` sideband stages a bounded lookup for the next replacement. Map Clear Liquid, Balanced Optical and Focused Sheet to IDs 0, 1 and 2 respectively. Intern the validated revision string as a server-local token. Reject unknown revisions, duplicate profile bindings and IDs absent from the card list. An omitted profile selects the configured surface default. This preserves the wire record and distinguishes two different quartic materials. A theme-only change can reuse the pyramid when its footprint and filter are unchanged.
+`style` specifies ink polarity. Select material defaults separately from a pre-agreed surface profile and theme revision. The optional `set_profile(card_id, profile_id, palette_revision)` sideband stages a bounded lookup for the next replacement. Clear Liquid, Balanced Optical and Focused Sheet are the IDs 0, 1 and 2, today three names of one glass. Intern the validated revision string as a server-local token. Reject unknown revisions, duplicate profile bindings and IDs absent from the card list. An omitted profile selects the configured surface default. This preserves the wire record and distinguishes two different quartic materials. A theme-only change can reuse the pyramid when its footprint and filter are unchanged.
 
 ### Getting the right Qt frame
 
@@ -161,19 +161,30 @@ Use a bounded inward displacement that vanishes at the outer rim and flat interi
 
 **Budget example.** For `B=[8,328)×[8,52)` and `d=13`, `T=[−20,356)×[−20,80)`. D1 writes 188×50 and D2 writes 94×25. Both RGBA8 levels use 47,000 bytes before driver overhead. F covers at most 14,080 pixels. The two levels together occupy `5/16` of the virtual tile's texels. RGBA16F doubles storage and requires renderable/filterable format support. Test FBO completeness, maximum texture dimensions, safe byte arithmetic and pool capacity before activation. These are area and storage estimates, never power measurements.
 
+### One glass
+
+Every card has the same glass. The three profiles stay in the protocol and in Lua, and all of them select it. Geometry, bleed, drop shadow and light are UiUi's Regular, number by number, which `uiuiParity()` and `iprParity()` check. Two things are its own:
+
+1. **Blur without a seam.** The narrow and the wide blur show one picture, both bent by the lens, and at the outline both are 1.4 points wide (UiUi's radius, of a large sheet; a small card has less). Inwards the wide one grows along a smootherstep until it has 5 points, 44 points deep. UiUi bends only the narrow one and has the wide one at 8 points everywhere, which puts a frame where the lens ends. The backdrop is always captured at half its size: a quarter would take the crispness from the rim. There is no dispersion.
+2. **A clearer face.** Light glass: black level 0.14, 2 % white film, lighten 0.35. Dark glass: luminance ceiling 0.6, darken 0.25, no film.
+
+`interiorRect()` begins where the ramp has ended, so that the slim interior shader needs one width only and gives what the whole one does to the bit (`seamless()`).
+
 ### Adaptive tone
 
 Glass follows the brightness of what is behind it, for clients that bind version 2 of the protocol and unless Lua says `adaptive = false`. A version 1 client cannot hear `backdrop_tone`, so its glass stays with its committed ink.
 
 1. **Measure.** Only a rebuilt D2 is measured. One draw averages the quarter level and its mips under the card into 4 × 4 texels of a shared atlas. Each texel counts as bright as the eye takes it, `sqrt(0.2126 r² + 0.7152 g² + 0.0722 b²)` of its display values: a gray is itself, a pure red 0.46 and a pure blue 0.27. The cards of one surface leave together, through one pixel pack buffer behind one fence. Later frames poll the fence with a timeout of zero. Without a later frame, a one-shot timer polls every 20 ms until the fence has passed, and is then disarmed. Nothing waits for the GPU.
-2. **Decide.** All visible cards of a surface share one tone, from the mean of their luminances weighted by area. Above 0.62 it is light, below 0.38 dark, and in between it stays as it is, but glass that is not as the theme has it returns to the theme at 0.5. A surface with nothing but Clear Liquid cards has 0.45, 0.33 and 0.39 instead: that glass puts no white or black of its own under the ink, so light ink is lost sooner and dark ink holds longer. The first measurement decides at once and starts from the system theme. Later ones need a second in a row, or 100 ms without one that disagrees. A theme change decides only where the backdrop does not.
+2. **Decide.** All visible cards of a surface share one tone, from the mean of their luminances weighted by area. White ink on dark glass is the default, in either theme. Only over something as bright as paper, above 0.76, the glass turns light and the ink black, and below 0.72 it turns back. White ink has 2.6 : 1 at its end of that band, not counting the shadow that the shell gives it, and 70 % black ink 6.3 : 1 at the other. The first measurement decides at once. Later ones need a second in a row, or 100 ms without one that disagrees. The glass in the bar of an application is judged by the color of that bar, which goes with ink that the shell cannot change: light above 0.55, dark below 0.48, and in between as the theme.
 3. **Fade.** `finishBlock(…, darkMix)` moves recipe and rim from light (0) to dark (1) over 220 ms. Each frame asks for the next until the end is drawn. The pyramids stay, and both ends are the static glass to the bit.
+
+Surfaces that belong together keep one tone, too: `tone_follows = { ["os-tray-menu"] = "os-bar" }` names, by layer namespace, whose tone a surface takes for its home (at most 16). It turns in the same frame as the one it follows. Only where its own backdrop would make that ink hard to read does it decide for itself: black ink below 0.38, until 0.5, and white ink above 0.76, until 0.72.
 
 `stats()` counts `luma_reads`, `adaptive_flips` and `wakeups`, and shows in `timers` whether the timer is armed. At rest the counts stand still and `timers` is 0.
 
 ### Wallpaper shade
 
-White ink and clear glass need a ground that is not too bright. The engine lays black over the whole wallpaper, as deep as that wallpaper asks for, unless Lua says `wallpaper_shade = false`. The depth is one number for each monitor. Panels, windows and menus never change it. Only another wallpaper does.
+White ink and glass need a ground that is not too bright. The engine lays black over the whole wallpaper, as deep as that wallpaper asks for, unless Lua says `wallpaper_shade = false`. The depth is one number for each monitor. Panels, windows and menus never change it. Only another wallpaper does.
 
 1. **Measure.** The wallpaper is the topmost mapped surface of the background layer. When it commits, its own texture is averaged into 4 × 4 parts, like the backdrop of a card, so that windows in front do not matter. The second brightest part is its brightness: one lamp in a dark picture does not count. This is the one readback that waits, about 1 ms, so that a new wallpaper has its shade in its first frame. A wallpaper that plays is measured at most once a second, and a change of less than 0.02 is none.
 2. **Decide.** `shade = 1 − 0.654 / brightness`, from 0 to 0.35. The bright parts of every wallpaper come down to 0.654, and a darker one stays as it is.

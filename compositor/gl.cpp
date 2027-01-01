@@ -18,8 +18,8 @@ void drainErrors() noexcept { // bounded: a lost context reports forever
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
 }
 
-// Conservative integer rectangle strictly deeper than corner radii, inner/outer refraction,
-// dispersion, ring shadow, rim/key/fill highlights, and bevel catchlight.
+// Conservative integer rectangle strictly deeper than corner radii, inner/outer refraction, the ramp of
+// the blur, dispersion, ring shadow, rim/key/fill highlights, and bevel catchlight.
 Rect interiorRect(const FinishBlock& b, Rect paint) noexcept {
     const auto& shape0 = b.v[FinishBlock::shape0];
     const auto& shape1 = b.v[FinishBlock::shape1];
@@ -39,6 +39,7 @@ Rect interiorRect(const FinishBlock& b, Rect paint) noexcept {
     float inset = r + 1.5F;
     if (refr[0] != 0.0F)
         inset = std::max(inset, std::max(0.0F, refr[1]) * scale + 1.5F);
+    inset = std::max(inset, b.v[FinishBlock::contour][1] * scale + 1.5F); // from here on the blur has one width
     if (disp[0] != 0.0F)
         inset = std::max(inset, std::max(0.0F, disp[1] + disp[2]) * scale + 1.5F);
     if (outer[2] > 0.0F) {
@@ -765,7 +766,6 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
                 return blurBase >= 4.0F;
             return blurBase + (12.0F / 11.0F) * sigma * sigma >= 4.0F;
         };
-        const auto& bD = block.v[FinishBlock::blurDistances];
         const auto& bW = block.v[FinishBlock::blurWidths];
         const float minW = std::min({bW[0], bW[1], bW[2], bW[3]});
         const bool hasFill = block.v[FinishBlock::blurFill][1] + block.v[FinishBlock::blurFill][2] + block.v[FinishBlock::blurFill][3] > 0.0F;
@@ -775,7 +775,6 @@ Result GlesPipeline::finishWithBlock(const Target& target, const Island& island,
             lodAtLeast1(block.v[FinishBlock::outerAndBlur][3] * minW) &&
             (!hasFill || lodAtLeast1(block.v[FinishBlock::blurFill][0])) &&
             (!hasBleed || lodAtLeast1(block.v[FinishBlock::bleedParams][2]));
-        (void)bD;
         const auto& ip = plain ? interiorPlain_ : quarterOnly ? interiorQuarter_ : interior_;
         const float halfW = static_cast<float>(levels.half.width);
         const float halfH = static_cast<float>(levels.half.height);

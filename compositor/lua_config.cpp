@@ -264,6 +264,7 @@ struct Request {
     bool attribution{true};
     bool adaptive{true}; // glass follows what is behind it, not the theme
     bool shade{true};    // over the wallpaper, as it asks for
+    ToneSets sets;       // who follows whom
     std::optional<Palette> colors;
 };
 
@@ -287,6 +288,19 @@ bool request(lua_State* L, Request& out, Error& error) {
             out.adaptive = lua_toboolean(L, -1);
         else if (key == "wallpaper_shade" && type == LUA_TBOOLEAN)
             out.shade = lua_toboolean(L, -1);
+        else if (key == "tone_follows" && type == LUA_TTABLE) {
+            const Pop inner(L);
+            lua_pushnil(L);
+            while (lua_next(L, -2)) {
+                const auto who = lua_type(L, -2) == LUA_TSTRING ? string(L, -2) : std::nullopt, whom = string(L, -1);
+                if (!who || !whom || who->empty() || whom->empty() || *who == *whom || who->size() > 64 || whom->size() > 64 || out.sets.size() == 16) {
+                    error = "tone_follows: must have up to 16 entries like [\"os-tray-menu\"] = \"os-bar\"";
+                    return false;
+                }
+                out.sets.emplace(*who, *whom);
+                lua_pop(L, 1);
+            }
+        }
         else if (key == "palette") {
             if (!palette(L, -1, out.colors.emplace(), error)) {
                 error = "palette: " + error;
@@ -320,6 +334,7 @@ int lua::configure(lua_State* L) {
     luaHost.setAttribution(luaHost.instance, r.attribution);
     luaHost.setAdaptive(luaHost.instance, r.adaptive);
     luaHost.setShading(luaHost.instance, r.shade);
+    luaHost.setToneSets(luaHost.instance, std::move(r.sets));
     const auto result = static_cast<Result>(luaHost.configure(luaHost.instance, &r.options));
     if (result != Result::ok)
         return refuse(L, std::string("configure: ") + text(result));

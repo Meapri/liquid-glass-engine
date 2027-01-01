@@ -18,6 +18,7 @@ struct LuaHost : ControlV1 {
     void (*setAttribution)(void*, bool) noexcept{};
     void (*setAdaptive)(void*, bool) noexcept{};
     void (*setShading)(void*, bool) noexcept{};
+    void (*setToneSets)(void*, ToneSets&&) noexcept{};
     void (*stats)(void*, Stats&){};
     Result (*setWindowRules)(void*, WindowRules&&) noexcept{};
 };

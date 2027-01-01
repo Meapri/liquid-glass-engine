@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 // E2E client. Reads commands from stdin, prints every glass event.
-//   client window  PATTERN          xdg_toplevel: stripes | white | black | gray | red | orange | blue | text | split (black above 540)
+//   client window  PATTERN          xdg_toplevel: stripes | white | black | gray | pale | red | orange | blue | text | split (black above 540)
 //                                   and applications: aurora | browser-light | browser-dark | sidebar-light | sidebar-dark, those without any alpha
 //                                   alphabar | clearbar: a page below a bar that is 40 % opaque, or not at all
 //   client window  app CLASS        xdg_toplevel that asks for glass itself, as a toolkit does: a header bar and a sidebar are its cards,
@@ -9,6 +9,7 @@
 // GLASS_LATE=1 asks before it maps and draws nothing before the answer, as a shell's panel does: `unmap` and
 // `remap` close and open it. Its ink is what it was told.
 // APP_SUB=1 draws a window in a subsurface over an empty one, as Chromium does.
+// GLASS_NS=NAME gives it another namespace, and a single small card away from those of the others. GLASS_OVER=1 puts it above all others, so that these see nothing of it.
 // GLASS_V1=1 binds version 1 of the glass protocol, as clients from before backdrop_tone do.
 #include "lumen-glass-v1-client.h"
 #include "viewporter-client.h"
@@ -52,7 +53,7 @@ static struct card cards[] = {
     {2, 60, 110, 520, 420, 22, 4, 2, 1, 0},  // Focused Sheet
     {3, 680, 140, 220, 64, 32, 2, 0, 0, 0},  // Clear Liquid capsule, no ink
 };
-#define CARDS (sizeof cards / sizeof *cards)
+static size_t card_count = sizeof cards / sizeof *cards;
 
 // The application with glass of its own. `side` points of sidebar below a header bar, without a sidebar it has no glass at all.
 #define HEADER 46
@@ -194,7 +195,7 @@ static void paint_window(void) {
         return;
     }
     const int stripes = !strcmp(pattern, "stripes");
-    hex(c, !strcmp(pattern, "black") ? 0x000000 : !strcmp(pattern, "gray") ? 0x808080 : !strcmp(pattern, "red") ? 0xff0000 : !strcmp(pattern, "orange") ? 0xff8c00
+    hex(c, !strcmp(pattern, "black") ? 0x000000 : !strcmp(pattern, "gray") ? 0x808080 : !strcmp(pattern, "pale") ? 0xbdbdbd : !strcmp(pattern, "red") ? 0xff0000 : !strcmp(pattern, "orange") ? 0xff8c00
          : !strcmp(pattern, "blue") ? 0x0000ff : 0xffffff, 1);
     cairo_paint(c);
     if (!strcmp(pattern, "split")) { hex(c, 0x000000, 1); cairo_rectangle(c, 0, 0, width, 540); cairo_fill(c); }
@@ -224,6 +225,7 @@ static void paint_glass(void) {
     char text[96];
     snprintf(text, sizeof text, "LumenGlass   Workspace 1   Balanced Optical bar   count %d", counter);
     label(c, cards[0].x + 20, cards[0].y + 27, 14, ink, text);
+    if (card_count < 2) { cairo_destroy(c); return; }
     label(c, cards[1].x + 26, cards[1].y + 44, 20, ink, "Focused Sheet, primary ink");
     for (int i = 0; i < 13; ++i)
         label(c, cards[1].x + 26, cards[1].y + 78 + i * 25, 13, i % 2 ? secondary : ink,
@@ -248,7 +250,7 @@ static void replace(uint32_t phase) {
     if (use_frame) wl_surface_frame(surface); // marker, as the Qt bridge sends one
     struct wl_array a;
     wl_array_init(&a);
-    for (size_t i = 0; phase != 2 && i < CARDS; ++i) {
+    for (size_t i = 0; phase != 2 && i < card_count; ++i) {
         const struct card* k = &cards[i];
         lumen_glass_surface_v1_set_profile(glass, k->id, k->profile, revision);
         const uint32_t style_word = (uint32_t)(k->ink ? (dark ? LIGHT_INK : DARK_INK) : NEUTRAL) | ((k->inv_alpha & 0xffu) << 8);
@@ -453,11 +455,11 @@ static void command(char* line) {
     else if (sscanf(line, "theme %79s", word) == 1) { dark = !strcmp(word, "dark"); replace(1); paint_glass(); attach(NULL); wl_surface_commit(surface); }
     else if (sscanf(line, "revision %79s", word) == 1) strcpy(revision, strcmp(word, "none") ? word : "");
     else if (sscanf(line, "move %d %lf %lf", &id, &a, &b) == 3) { cards[id - 1].x = a; cards[id - 1].y = b; replace(1); paint_glass(); attach(NULL); wl_surface_commit(surface); }
-    else if (sscanf(line, "size %d %lf %lf %lf %lf %lf", &id, &a, &b, &w, &h, &r) == 6 && id >= 1 && id <= (int)CARDS) {
+    else if (sscanf(line, "size %d %lf %lf %lf %lf %lf", &id, &a, &b, &w, &h, &r) == 6 && id >= 1 && id <= (int)card_count) {
         cards[id - 1].x = a; cards[id - 1].y = b; cards[id - 1].w = w; cards[id - 1].h = h; cards[id - 1].r = r;
         replace(1); paint_glass(); attach(NULL); wl_surface_commit(surface);
     }
-    else if (sscanf(line, "alpha %d %lf", &id, &a) == 2 && id >= 1 && id <= (int)CARDS) {
+    else if (sscanf(line, "alpha %d %lf", &id, &a) == 2 && id >= 1 && id <= (int)card_count) {
         long inv = (long)((1.0 - a) * 255.0 + 0.5);
         if (inv < 0) inv = 0;
         if (inv > 254) inv = 254;
@@ -504,7 +506,8 @@ int main(int argc, char** argv) {
         xdg_toplevel_set_app_id(t, argc > 3 ? argv[3] : "backdrop");
         bind_glass(); // only an application with glass of its own
     } else {
-        struct zwlr_layer_surface_v1* l = layer = zwlr_layer_shell_v1_get_layer_surface(layers, surface, NULL, paper ? ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND : ZWLR_LAYER_SHELL_V1_LAYER_TOP, paper ? "paper" : "lumen-e2e");
+        if (getenv("GLASS_NS")) { cards[0] = (struct card){1, 900, 600, 220, 64, 32, 2, 1, 1, 0}; card_count = 1; }
+        struct zwlr_layer_surface_v1* l = layer = zwlr_layer_shell_v1_get_layer_surface(layers, surface, NULL, paper ? ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND : getenv("GLASS_OVER") ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP, paper ? "paper" : getenv("GLASS_NS") ? getenv("GLASS_NS") : "lumen-e2e");
         zwlr_layer_surface_v1_set_anchor(l, 15);
         zwlr_layer_surface_v1_set_exclusive_zone(l, -1);
         zwlr_layer_surface_v1_add_listener(l, &layer_listener, NULL);

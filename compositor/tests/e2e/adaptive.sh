@@ -16,9 +16,9 @@ delta say back "pattern black" .8
 expect "one change is enough once it stays, and flips once" "D[adaptive_flips] == 1 && $(is dark) && $(tone 3) < 100 && $(tones glass | wc -l) == 2"
 expect "the fade itself builds no pyramid" "D[d2] == 3 && D[frames] >= 8 && D[frames] <= 24"
 rest "dark"
-echo "gray: between the thresholds it stays as the theme has it"
-delta say back "pattern gray" .6; expect "no flip" "D[adaptive_flips] == 0 && D[luma_reads] >= 1 && $(tones glass | wc -l) == 2"
-rest "gray"
+echo "nearly as bright as paper: between the thresholds it stays as it is"
+delta say back "pattern pale" .6; expect "no flip" "D[adaptive_flips] == 0 && D[luma_reads] >= 1 && $(tones glass | wc -l) == 2"
+rest "pale"
 echo "a stripe of white passes: black, white, black within 100 ms"
 say back "pattern black" .4
 delta bash -c "echo 'pattern white' >&${fd_back}; sleep .05; echo 'pattern black' >&${fd_back}; sleep .6"
@@ -33,7 +33,7 @@ close
 echo "light theme over a black window"; theme light
 static dark want-dark
 delta open light
-expect "client hears dark, below 100" "$(is dark) && $(tone 3) < 100 && $(tones glass | wc -l) == 1 && D[adaptive_flips] == 1"
+expect "client hears dark, below 100" "$(is dark) && $(tone 3) < 100 && $(tones glass | wc -l) == 1 && D[adaptive_flips] == 0"
 rest "dark"; look got-dark
 expect "light glass became exactly the dark glass" "$(same got-dark want-dark 0)"
 close

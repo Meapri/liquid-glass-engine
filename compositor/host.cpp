@@ -444,6 +444,10 @@ class Host {
 
     // backdrop tone
     void adapt(Binding&); // follows the scene, or stops
+    ToneSets sets;
+    const Binding* leaderOf(const Binding&) const;
+    ToneHome homeOf(const Binding&) const; // where its backdrop does not decide
+    void setToneSets(ToneSets&&);
     void changed(Binding&, AdaptiveTone::Change);
     void collect(u64 patience = 0);
     std::optional<float> lookAhead(const Binding&, const std::vector<Card>&, const std::vector<ProfileBinding>&);
@@ -1025,13 +1029,11 @@ void Host::adapt(Binding& b) {
         gl.forgetLuma(b.id);
         return;
     }
-    const bool systemLight = palettes.get(b.scene->palette).isLight;
-    const auto& band = toneBand(b.scene->profiles);
-    if (b.tone.active()) {
-        b.tone.judgeBy(band);
-        changed(b, b.tone.follow(systemLight, milliseconds()));
-    } else
-        b.tone.activate(systemLight, std::exchange(b.told, std::nullopt), band);
+    const auto home = homeOf(b);
+    if (b.tone.active())
+        changed(b, b.tone.follow(home, milliseconds()));
+    else
+        b.tone.activate(home, std::exchange(b.told, std::nullopt));
 }
 
 void Host::changed(Binding& b, AdaptiveTone::Change change) {
@@ -1044,6 +1046,35 @@ void Host::changed(Binding& b, AdaptiveTone::Change change) {
     if (accent)
         return;
     shim->backdrop_tone(b.id, b.tone.light() ? 0 : 1, b.tone.lumaFixed());
+    if (!sets.empty())
+        for (const auto& [surface, other] : bySurface) // in the same frame
+            if (other != &b && other->tone.active() && leaderOf(*other) == &b)
+                changed(*other, other->tone.follow({b.tone.light(), true}, milliseconds()));
+}
+
+const Binding* Host::leaderOf(const Binding& b) const {
+    const auto layer = sets.empty() ? nullptr : layerOf(b);
+    const auto rule = layer ? sets.find(layer->m_namespace) : sets.end();
+    if (rule == sets.end())
+        return nullptr;
+    for (const auto& [surface, other] : bySurface)
+        if (const auto l = other != &b && other->tone.resolved() ? layerOf(*other) : nullptr; l && l->m_namespace == rule->second && l->m_monitor == layer->m_monitor)
+            return other;
+    return nullptr;
+}
+
+ToneHome Host::homeOf(const Binding& b) const {
+    const auto* const leader = leaderOf(b);
+    return {leader && leader->tone.light(), true};
+}
+
+void Host::setToneSets(ToneSets&& next) {
+    if (sets == next)
+        return;
+    sets = std::move(next);
+    for (const auto& [surface, b] : bySurface)
+        adapt(*b);
+    rearm();
 }
 
 // Takes what the GPU has finished. The context is current.
@@ -1428,13 +1459,12 @@ void Host::replace(u64 id, u64 serial, u32 phase, i32 width, i32 height, const v
         registry.accept({id}, serial);
         ++counts.prepared;
         b.told.reset();
-        if (adaptive && b.version >= 2 && !b.scene)
+        if (adaptive && b.version >= 2 && !b.scene) {
             if (const auto luma = lookAhead(b, cards, profiles)) {
-                std::vector<Profile> looks(cards.size(), Profile::balancedOptical); // as for a card without one
-                std::ranges::transform(profiles, looks.begin(), &ProfileBinding::profile);
-                b.told = AdaptiveTone::first(*luma, palettes.get(msg.paletteRevision).isLight, toneBand(looks));
+                b.told = AdaptiveTone::first(*luma, homeOf(b));
                 shim->backdrop_tone(id, b.told->light ? 0 : 1, AdaptiveTone::fixed(b.told->luma));
             }
+        }
         shim->prepared(id, serial);
         return;
     }
@@ -3201,6 +3231,7 @@ void start() {
     luaHost.setAttribution = setAttribution;
     luaHost.setAdaptive = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setAdaptive(on); };
     luaHost.setShading = [](void* h, bool on) noexcept { static_cast<Host*>(h)->setShading(on); };
+    luaHost.setToneSets = [](void* h, ToneSets&& sets) noexcept { static_cast<Host*>(h)->setToneSets(std::move(sets)); };
     luaHost.stats = [](void* h, Stats& out) { static_cast<Host*>(h)->stats(out); };
     for (const auto& [name, fn] : {std::pair{"configure", &lua::configure}, {"set_palette", &lua::set_palette}, {"set_window_rules", &lua::set_window_rules},
                                    {"ready", &lua::ready}, {"stats", &lua::stats}})

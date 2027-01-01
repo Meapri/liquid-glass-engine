@@ -4,15 +4,15 @@ start back window gray
 hyprctl dispatch 'hl.dsp.cursor.move({ x = 1279, y = 799 })' >/dev/null
 for t in light dark; do
     theme $t; delta open $t
-    expect "$t theme: no flip, the tone is told" "D[adaptive_flips] == 0 && $(is $t) && $(tone 3) > 450 && $(tone 3) < 550 && $(tones glass | wc -l) == 1"
+    expect "$t theme: white ink, told without a flip" "D[adaptive_flips] == 0 && $(is dark) && $(tone 3) > 450 && $(tone 3) < 550 && $(tones glass | wc -l) == 1"
     [ $t = light ] && { rest "gray"; close; }
 done
-echo "theme change over gray"; delta sync light; expect "there the theme decides, with a fade" "D[adaptive_flips] == 1 && $(is light) && D[d2] == 0 && D[luma_reads] == 0"
+echo "theme change over gray"; delta sync light; expect "is none for a panel" "D[adaptive_flips] == 0 && $(is dark) && D[d2] == 0 && D[luma_reads] == 0"
 rest "after the theme"; close
 echo "vivid colors count as bright as they look"
 vivid() { say back "pattern $2" .5; theme $1; delta open $1; expect "$2 under the $1 theme: $3, $4 to $5" "$(is $3) && $(tone 3) >= $4 && $(tone 3) <= $5"; close; }
-vivid light red light 451 471; vivid dark red dark 451 471 # in between: the theme decides
-vivid dark orange light 644 664; vivid light blue dark 259 279
+vivid light red dark 451 471; vivid dark red dark 451 471
+vivid light orange dark 644 664; vivid light blue dark 259 279
 
 echo "a client of version 1, light ink, over white"; theme dark; say back "pattern white" .5
 static dark want-v1

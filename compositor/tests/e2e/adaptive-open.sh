@@ -28,9 +28,9 @@ done
 say glass unmap .3; hyprctl eval "hl.monitor({ output = '', mode = '1920x1200@60', position = '0x0', scale = 1.5, transform = 0 })" >/dev/null; sleep .8
 echo "it looked at another picture: a black one, and now it is gray"
 say glass unmap .3; say back "pattern black" .4; theme light
-delta bash -c "echo remap >&${fd_glass}; echo 'pattern gray' >&${fd_back}; sleep .8"; expect "the theme decides after all" "$(is light) && D[adaptive_flips] <= 1"
+delta bash -c "echo remap >&${fd_glass}; echo 'pattern gray' >&${fd_back}; sleep .8"; expect "white ink there, too" "$(is dark) && D[adaptive_flips] <= 1"
 say glass unmap .3; theme dark
-echo "gray: the theme decides"
+echo "gray: white ink"
 say back "pattern gray" .4; delta bash -c "echo remap >&${fd_glass}; sleep .8"; expect "told dark before the answer" "$(asks) && $(is dark) && $(tone 3) > 450 && $(tone 3) < 550 && D[adaptive_flips] == 0"
 close
 echo "a client of version 1"; say back "pattern white" .4; export GLASS_V1=1; delta panel dark; unset GLASS_V1

@@ -141,42 +141,41 @@ const Golden golden[] = {
 #include "ipr/golden.inc"
 };
 
-// The recipe and its uniforms are the originals', number by number, for every profile.
+// Every profile is one glass, and all but its blur and the clearness of its face are UiUi's Regular, number by number.
 void uiuiParity() {
     double worst = 0;
+    std::size_t recipes = 0;
     for (const auto& g : golden) {
+        if (static_cast<Profile>(g.profile) != Profile::balancedOptical)
+            continue;
+        ++recipes;
         const auto side = static_cast<int>(g.side);
-        const auto l = makeLens(card(1, 0, 0, side * 3 / 2, side, 5, 4, g.dark ? Style::lightInk : Style::darkInk),
-                                static_cast<Profile>(g.profile), 0, {0, 0, g.scale, g.scale}, 1);
-        const auto b = finishBlock(l, defaultPalette(), {0, 0, 1, 1}, {}, {g.scale});
+        const auto look = [&](Profile p) {
+            const auto l = makeLens(card(1, 0, 0, side * 3 / 2, side, 5, 4, g.dark ? Style::lightInk : Style::darkInk), p, 0, {0, 0, g.scale, g.scale}, 1);
+            return finishBlock(l, defaultPalette(), {0, 0, 1, 1}, {}, {g.scale});
+        };
+        const auto b = look(Profile::balancedOptical);
+        CHECK(look(Profile::clearLiquid) == b && look(Profile::focusedSheet) == b);
         const auto same = [&](u32 slot, const float (&want)[4], std::array<bool, 4> skip = {}) {
             for (std::size_t i = 0; i < 4; ++i)
                 if (!skip[i]) {
                     const double e = std::abs(double{b.v[slot][i]} - want[i]);
                     worst = std::max(worst, e);
                     if (e > 2e-4)
-                        std::printf("  profile %d dark %d scale %g side %g slot %u[%zu]: %g, UiUi %g\n", g.profile, g.dark, double{g.scale}, double{g.side}, slot, i,
-                                    double{b.v[slot][i]}, double{want[i]});
+                        std::printf("  dark %d scale %g side %g slot %u[%zu]: %g, UiUi %g\n", g.dark, double{g.scale}, double{g.side}, slot, i, double{b.v[slot][i]}, double{want[i]});
                     CHECK(e <= 2e-4);
                 }
         };
-        // Clear glass bends nothing in from outside: its opacity there is zero, and no margin is kept for it.
-        const bool still = static_cast<Profile>(g.profile) == Profile::clearLiquid;
-        CHECK(!still || g.p[1][2] == 0);
-        same(b.refraction, g.p[0], {false, false, still, false});
-        same(b.outerAndBlur, g.p[1]);
+        same(b.refraction, g.p[0]);
+        same(b.outerAndBlur, g.p[1], {false, false, false, true});
         same(b.blurDistances, g.p[2]);
-        same(b.blurWidths, g.p[3]);
-        if (still) { // the fixtures have it at a tint of 0.5, where nothing is filled. Ours is at 1: Regular's blur, all of it
-            const float full[4]{8 * g.scale, 0, 0, 1};
-            same(b.blurFill, full);
-        } else
-            same(b.blurFill, g.p[4]);
+        same(b.blurFill, g.p[4], {true, true, true, false});
         for (u32 i = 0; i < 3; ++i) {
-            same(b.faceMatrix + i, g.p[5 + i]);
+            if (g.dark)
+                same(b.faceMatrix + i, g.p[5 + i]);
             same(b.bleedMatrix + i, g.p[9 + i]);
         }
-        same(b.faceAndClamp, g.p[8], {false, false, true, true}); // ours: blur base, plate
+        same(b.faceAndClamp, g.p[8], {false, g.dark, true, true}); // ours: ceiling of dark glass, blur base, plate
         same(b.bleedParams, g.p[12], {g.p[12][3] == 0, false, false, false}); // a small card has none of it, whatever its length
         same(b.bleedBand, g.p[13]);
         same(b.rimGeometry, g.p[15]);
@@ -185,10 +184,26 @@ void uiuiParity() {
         const float rim[4]{g.p[16][0], g.p[16][1], g.p[18][0], g.p[18][1]};
         same(b.rimStyle, rim);
         CHECK(std::abs(b.v[b.shape1][3] - g.ovalization) < 1e-6F);
-        CHECK(std::abs(b.v[b.faceAndClamp][2] - 0.25F / (g.capture * g.capture)) < 1e-6F);
         CHECK(std::abs(b.v[b.keyLight][1] - std::cos(g.spread)) < 1e-6F);
     }
-    std::printf("  %zu UiUi recipes, worst parameter error %.1e\n", std::size(golden), worst);
+    CHECK(recipes > 0);
+    std::printf("  %zu UiUi recipes, worst parameter error %.1e\n", recipes, worst);
+}
+
+// The blur: as wide over the rim in the face as in the fill, 1.4 points on a large sheet, 5 points 44 points in, and less of both on
+// a small card. Nowhere does it get narrower on the way.
+void blurRamp() {
+    for (const float scale : {1.0F, 1.5F, 2.0F})
+        for (const int side : {24, 44, 64, 80, 88, 160, 400, 700})
+            for (const bool dark : {false, true}) {
+                const auto b = finishBlock(makeLens(card(1, 0, 0, side * 2, side, 5, 4, dark ? Style::lightInk : Style::darkInk), Profile::balancedOptical, 0, {0, 0, scale, scale}, 1),
+                                           defaultPalette(), {0, 0, 1, 1}, {}, {scale});
+                const float bevel = std::min(static_cast<float>(side) / 80, 1.0F), rim = b.v[b.contour][0], depth = b.v[b.contour][1];
+                CHECK(std::abs(rim - 1.4F * bevel * scale) < 1e-4F && std::abs(b.v[b.blurFill][0] - 5 * scale) < 1e-4F);
+                CHECK(std::abs(depth - std::min(44 * bevel, 0.5F * static_cast<float>(side))) < 1e-4F && depth >= b.v[b.refraction][1]);
+                const auto& w = b.v[b.blurWidths];
+                CHECK(w[0] >= w[1] && w[1] == w[2] && w[2] == w[3] && w[3] * b.v[b.outerAndBlur][3] >= rim - 1e-4F && w[0] * b.v[b.outerAndBlur][3] <= b.v[b.blurFill][0]);
+            }
 }
 
 void light() {
@@ -224,8 +239,8 @@ void geometry() {
     const auto c = card(1, 10, 20, 100, 40, 20, 2);
     const auto l = makeLens(c, Profile::clearLiquid, 0, {30, 60, 1.5, 1.5}, 1);
     CHECK(l.x == 45 && l.y == 90 && l.w == 150 && l.h == 60 && l.radius == 30);
-    CHECK(paintBox(l, {0, 0, 1920, 1200}) == Rect{44, 89, 196, 151});
-    CHECK(paintBox(l, {0, 0, 100, 100}) == Rect{44, 89, 100, 100});
+    CHECK(cardBox(l, {0, 0, 1920, 1200}) == Rect{44, 89, 196, 151});
+    CHECK(cardBox(l, {0, 0, 100, 100}) == Rect{44, 89, 100, 100});
     CHECK(variantFor(l) == 0);
     CHECK(variantFor(makeLens(card(1, 0, 0, 200, 200, 22), Profile::balancedOptical, 0, {}, 1)) == 1);
     CHECK(variantFor(makeLens(card(1, 0, 0, 200, 42, 14, 3), Profile::balancedOptical, 0, {}, 1)) == 2);
@@ -462,7 +477,7 @@ void shadows() {
         const auto lens = [&](int side, Profile p, Style s) { return makeLens(card(1, 200, 200, 400, side, 20, 4, s), p, 0, {0, 0, scale, scale}, 1); };
         struct Want { int side; float light, dark, radius; };
         for (const auto& w : {Want{44, 0.04F, 0.04F, 4}, {64, 0.04F, 0.04F, 4}, {112, 0.22F, 0.32F, 14}, {160, 0.4F, 0.6F, 24}, {390, 0.4F, 0.6F, 24}})
-            for (const auto profile : {Profile::balancedOptical, Profile::focusedSheet})
+            for (const auto profile : {Profile::clearLiquid, Profile::balancedOptical, Profile::focusedSheet})
                 for (const auto style : {Style::darkInk, Style::lightInk}) {
                     const auto l = lens(w.side, profile, style);
                     const auto paint = paintBox(l, all), inner = cardBox(l, all);
@@ -481,8 +496,6 @@ void shadows() {
                     CHECK(f.paint == inner && f.tile == g.tile && f.read == g.read && paintBox(plain, all) == inner);
                     CHECK(finishBlock(plain, defaultPalette(), inner, {}, {scale}).v[b.dropShadow] == Row{});
                 }
-        const auto clear = lens(390, Profile::clearLiquid, Style::darkInk); // UiUi gives Clear none
-        CHECK(paintBox(clear, all) == cardBox(clear, all) && finishBlock(clear, defaultPalette(), all, {}, {scale}).v[FinishBlock::dropShadow] == Row{});
     }
     const auto gone = makeLens(card(1, 0, 2000, 400, 300, 20), Profile::balancedOptical, 0, {}, 1);
     CHECK(paintBox(gone, {0, 0, 1920, 1200}).empty()); // no card, no shadow
@@ -585,9 +598,8 @@ void blocks() {
     const auto day = finishBlock(l, palette, f.paint, f.tile, {});
     l.style = Style::lightInk;
     const auto night = finishBlock(l, palette, f.paint, f.tile, {});
-    CHECK(day.v[day.faceAndClamp][1] == 0.94F && night.v[day.faceAndClamp][1] == 0.35F); // by ink, not by palette mode
+    CHECK(day.v[day.faceAndClamp][1] == 0.94F && night.v[day.faceAndClamp][1] == 0.6F); // by ink, not by palette mode
     CHECK(day.v[day.frame][2] == 1 && plateBlock(day).v[day.frame][2] == -1);
-    CHECK(tintAmount(Profile::clearLiquid) == 1 && tintAmount(Profile::balancedOptical) == 0.5 && tintAmount(Profile::focusedSheet) == 0.72);
     // Colorless: every matrix row keeps gray gray, and no palette color arrives.
     for (const auto& b : {day, night})
         for (const u32 m : {b.faceMatrix, b.bleedMatrix})
@@ -620,63 +632,65 @@ void adaptiveTone() {
         CHECK(t.sample(std::nanf(""), 0) == C::none && !t.resolved());
     }
     // The first sample decides at once, and between the thresholds for the system theme.
-    for (const auto& [system, luma, light] : {std::tuple{false, 0.63F, true}, {false, 0.62F, false}, {false, 0.5F, false}, {false, 0.0F, false}, {false, 1.0F, true},
-                                              {true, 0.37F, false}, {true, 0.38F, true}, {true, 0.5F, true}, {true, 1.0F, true}, {true, 0.0F, false}}) {
+    for (const auto& [system, luma, light] : {std::tuple{false, 0.56F, true}, {false, 0.55F, false}, {false, 0.5F, false}, {false, 0.0F, false}, {false, 1.0F, true},
+                                              {true, 0.47F, false}, {true, 0.48F, true}, {true, 0.5F, true}, {true, 1.0F, true}, {true, 0.0F, false}}) {
         const auto [t, change] = open(system, luma);
         CHECK(t.light() == light && t.resolved() && change == (light == system ? C::resolved : C::flipped) && !t.deadline());
         CHECK(t.lumaFixed() == static_cast<u32>(std::lround(luma * 1000)));
     }
-    { // the dead band never moves what is as the theme has it, and what is not comes back halfway
-        for (const bool light : {true, false}) {
-            auto t = open(light, light ? 0.9F : 0.1F).first;
-            std::mt19937 rng(3);
-            for (int i = 0; i < 5000; ++i)
-                CHECK(t.sample(std::uniform_real_distribution<float>(regularBand.dark, regularBand.light)(rng), i * 7.0) == C::none && t.light() == light && !t.deadline());
-        }
+    { // between the thresholds nothing moves, whatever the theme
+        for (const bool light : {true, false})
+            for (const bool system : {true, false}) {
+                auto t = open(system, light ? 0.9F : 0.1F).first;
+                std::mt19937 rng(3);
+                for (int i = 0; i < 5000; ++i)
+                    CHECK(t.sample(std::uniform_real_distribution<float>(toneBand(system).dark, toneBand(system).light)(rng), i * 7.0) == C::none && t.light() == light && !t.deadline());
+            }
         auto t = open(true, 0.9F).first;
-        CHECK(t.sample(0.3F, 10) == C::none && t.light() && t.sample(0.3F, 20) == C::flipped && !t.light());
-        CHECK(t.sample(0.49F, 500) == C::none && t.sample(0.5F, 510) == C::none && !t.light() && !t.deadline());
-        CHECK(t.sample(0.51F, 520) == C::none && t.sample(0.51F, 530) == C::flipped && t.light());
-        CHECK(t.sample(0.39F, 800) == C::none && t.sample(0.39F, 810) == C::none && t.light()); // and stays then
-        auto night = open(false, 0.1F).first;
-        CHECK(night.sample(0.7F, 10) == C::none && night.sample(0.7F, 20) == C::flipped && night.sample(0.51F, 300) == C::none && !night.deadline());
-        CHECK(night.sample(0.49F, 310) == C::none && night.settle(410) == C::flipped && !night.light());
+        CHECK(t.sample(0.47F, 10) == C::none && t.light() && t.sample(0.47F, 20) == C::flipped && !t.light());
+        CHECK(t.sample(0.55F, 500) == C::none && !t.deadline() && t.sample(0.56F, 520) == C::none && t.sample(0.56F, 530) == C::flipped && t.light());
+        CHECK(t.sample(0.48F, 800) == C::none && !t.deadline() && t.light());
     }
     // A bar that is there before its wallpaper has the ink that it has after it, whatever it saw first
     for (const bool system : {true, false})
-        for (const float wallpaper : {0.2F, 0.37F, 0.51F, 0.6F, 0.63F, 0.9F})
+        for (const float wallpaper : {0.2F, 0.47F, 0.56F, 0.6F, 0.9F})
             for (const float before : {0.0F, 0.3F, 0.7F, 1.0F}) {
                 auto t = open(system, before).first;
                 t.sample(wallpaper, 50);
                 t.settle(150);
-                if (system ? wallpaper > regularBand.back || wallpaper < regularBand.dark : wallpaper > regularBand.light || wallpaper < regularBand.back)
-                    CHECK(t.light() == AdaptiveTone::first(wallpaper, system).light);
+                CHECK(t.light() == AdaptiveTone::first(wallpaper, system).light);
             }
-    { // clear glass alone on its surface has a band of its own, before and after it is there
-        using P = Profile;
-        CHECK(&toneBand(std::array{P::clearLiquid, P::clearLiquid}) == &clearBand && &toneBand(std::array{P::clearLiquid, P::balancedOptical}) == &regularBand && &toneBand({}) == &regularBand);
-        for (const auto& [system, luma, light] : {std::tuple{true, 0.34F, true}, {true, 0.32F, false}, {false, 0.44F, false}, {false, 0.46F, true}}) {
-            CHECK(AdaptiveTone::first(luma, system, clearBand).light == light);
-            AdaptiveTone t;
-            t.activate(system, {}, clearBand);
-            t.sample(luma, 0);
-            CHECK(t.light() == light);
-        }
+    { // a panel has white ink unless it is over paper, and one of a set the ink of its set as long as that can be read
+        const auto member = [](bool light) { return ToneHome{light, true}; };
+        for (const auto& [set, luma, light] : {std::tuple{true, 0.39F, true}, {true, 0.37F, false}, {true, 1.0F, true}, {false, 0.76F, false}, {false, 0.77F, true}, {false, 0.0F, false}})
+            CHECK(AdaptiveTone::first(luma, member(set)).light == light);
+        AdaptiveTone alone;
+        alone.activate(member(false));
+        CHECK(!alone.light() && alone.darkMix(0) == 1 && alone.sample(0.74F, 0) == C::resolved && !alone.light());
+        CHECK(alone.sample(0.77F, 10) == C::none && alone.sample(0.77F, 20) == C::flipped && alone.light());
+        CHECK(alone.sample(0.73F, 400) == C::none && !alone.deadline() && alone.sample(0.71F, 410) == C::none && alone.settle(510) == C::flipped && !alone.light());
         AdaptiveTone t;
-        t.activate(true, {}, clearBand);
-        CHECK(t.sample(0.2F, 0) == C::flipped && t.sample(0.38F, 300) == C::none && !t.deadline());
-        CHECK(t.sample(0.4F, 310) == C::none && t.settle(410) == C::flipped && t.light());
-        t.judgeBy(regularBand);
-        CHECK(t.sample(0.37F, 800) == C::none && t.settle(900) == C::flipped && !t.light());
-        // What the ends of the band leave the ink: the face is the backdrop, a little lifted
+        t.activate(member(true));
+        CHECK(t.sample(0.42F, 0) == C::resolved && t.light());
+        CHECK(t.sample(0.3F, 10) == C::none && t.sample(0.3F, 20) == C::flipped && !t.light());
+        CHECK(t.sample(0.49F, 400) == C::none && !t.deadline() && t.sample(0.51F, 410) == C::none && t.settle(510) == C::flipped && t.light());
+        CHECK(t.follow(member(false), 800) == C::flipped && !t.light()); // the set turns, and takes it along
+        CHECK(t.follow(member(true), 1200) == C::flipped && t.light());
+        CHECK(t.sample(0.9F, 1500) == C::none && t.follow(member(false), 1600) == C::none && t.light()); // but not over paper
+        CHECK(t.follow(false, 1700) == C::none && t.light()); // on its own again
+    }
+    { // what the thresholds leave the ink, without its shadow
         const auto linear = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
-        const auto face = [&](double v) {
-            const auto b = finishBlock(makeLens(card(1, 0, 0, 300, 300, 20), P::clearLiquid, 0, {}, 1), defaultPalette(), {}, {}, {});
-            return linear(v * (double{b.v[b.faceMatrix][0]} + b.v[b.faceMatrix][1] + b.v[b.faceMatrix][2]) + b.v[b.faceMatrix][3]);
+        const auto face = [&](double v, bool dark) { // of an even backdrop, with the bleed left out
+            const auto b = finishBlock(makeLens(card(1, 0, 0, 300, 60, 20, 4, dark ? Style::lightInk : Style::darkInk), Profile::balancedOptical, 0, {}, 1), defaultPalette(), {}, {}, {});
+            const double ceiling = b.v[b.faceAndClamp][1], rolled = ceiling < 0.9999 ? v * ceiling / (ceiling + (1 - ceiling) * v) : v;
+            return rolled * (double{b.v[b.faceMatrix][0]} + b.v[b.faceMatrix][1] + b.v[b.faceMatrix][2]) + b.v[b.faceMatrix][3];
         };
-        const double white = (linear(0.98) + 0.05) / (face(clearBand.light) + 0.05), black = (face(clearBand.dark) + 0.05) / (linear(0.08) + 0.05);
-        std::printf("  clear glass at the ends of its band: light ink %.1f, dark ink %.1f\n", white, black);
-        CHECK(white >= 3 && black >= 3);
+        const auto white = [&](double v) { return 1.05 / (linear(face(v, true)) + 0.05); };
+        const auto black = [&](double v) { return (linear(face(v, false)) + 0.05) / (linear(0.3 * face(v, false)) + 0.05); }; // 70 %
+        const auto app = toneBand(true), own = toneBand({false, true}), set = toneBand({true, true});
+        std::printf("  white ink %.1f and black ink %.1f at the ends of a panel's band, black %.1f in a set, %.1f and %.1f in an application\n", white(own.light), black(own.dark), black(set.dark), white(app.light), black(app.dark));
+        CHECK(white(own.light) >= 2.4 && black(own.dark) >= 5 && black(set.dark) >= 2.5 && white(app.light) >= 3 && black(app.dark) >= 3);
     }
     { // visible: one odd sample is not enough, two in a row are, and so is one that stays
         auto t = open(false, 0.2F).first;
@@ -713,7 +727,7 @@ void adaptiveTone() {
         CHECK(early.follow(false, 0) == C::none && !early.light() && early.sample(0.5F, 5) == C::resolved && !early.light());
     }
     { // told before it was there: the first frame has it, without a fade, and the first sample is no news
-        for (const auto& [system, luma, light] : {std::tuple{false, 0.63F, true}, {false, 0.62F, false}, {false, 0.5F, false}, {true, 0.5F, true}, {true, 0.38F, true}, {true, 0.37F, false}}) {
+        for (const auto& [system, luma, light] : {std::tuple{false, 0.56F, true}, {false, 0.55F, false}, {false, 0.5F, false}, {true, 0.5F, true}, {true, 0.48F, true}, {true, 0.47F, false}}) {
             const auto known = AdaptiveTone::first(luma, system);
             CHECK(known == (AdaptiveTone::Known{light, luma}) && open(system, luma).first.known() == known);
             AdaptiveTone t;
@@ -728,10 +742,10 @@ void adaptiveTone() {
             t.activate(system, AdaptiveTone::first(told, system));
             CHECK(t.light() != light && t.sample(luma, 10) == C::flipped && t.light() == light && t.darkMix(10) == (light ? 1 : 0) && t.darkMix(230) == t.target());
         }
-        for (const float luma : {0.38F, 0.42F, 0.46F}) { // of the same, measured a little differently: no flip at the edge
+        for (const float luma : {0.48F, 0.51F, 0.55F}) { // of the same, measured a little differently: no flip at the edge
             AdaptiveTone t;
-            t.activate(true, AdaptiveTone::first(0.37F, true));
-            CHECK(!t.light() && t.sample(luma, 10) == C::none && t.sample(0.5F, 20) == C::none && !t.light());
+            t.activate(true, AdaptiveTone::first(0.47F, true));
+            CHECK(!t.light() && t.sample(luma, 10) == C::none && t.sample(0.54F, 20) == C::none && !t.light());
         }
         AdaptiveTone t; // later changes are seen: as any other they need two samples, and fade
         t.activate(false, AdaptiveTone::first(0.9F, false));
@@ -758,7 +772,7 @@ void toneFades() {
     for (const auto profile : {Profile::clearLiquid, Profile::balancedOptical, Profile::focusedSheet})
         for (const float scale : {1.0F, 1.5F, 2.0F, 3.0F})
             for (const int side : {24, 44, 64, 80, 100, 160, 700}) {
-                const auto light = resolveGlass(profile, side * 1.5, side, false, scale), dark = resolveGlass(profile, side * 1.5, side, true, scale);
+                const auto light = resolveGlass(side * 1.5, side, false, scale), dark = resolveGlass(side * 1.5, side, true, scale);
                 const auto bits = [](const ResolvedGlass& a, const ResolvedGlass& b) { return std::memcmp(&a, &b, sizeof a) == 0; };
                 CHECK(bits(interpolateGlass(light, dark, 0), light) && bits(interpolateGlass(light, dark, 1), dark));
                 CHECK(bits(interpolateGlass(light, dark, -1), light) && bits(interpolateGlass(light, dark, 2), dark) && bits(interpolateGlass(light, dark, std::nan("")), light));
@@ -922,6 +936,7 @@ int main() {
     decoding();
     footprints();
     uiuiParity();
+    blurRamp();
     light();
     geometry();
     planning();

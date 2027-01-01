@@ -123,19 +123,15 @@ namespace {
 constexpr double pi = std::numbers::pi;
 constexpr double mixed(double a, double b, double t) noexcept { return a + (b - a) * t; }
 
-// GlassMaterialProvider.cpp. A parameter follows the tint amount in two straight
-// lines: `clear` at 0, `standard` at 0.5, `tinted` at 1.
-constexpr double standardTintAmount = 0.5;
 constexpr double shadowBlack = 0.3; // ResolvedGlass::shadowColor: black at this alpha
-double tinting(double clear, double standard, double tinted, double amount) noexcept {
-    const double end = amount < standardTintAmount ? clear : tinted;
-    return standard + (end - standard) * std::abs(2 * amount - 1);
-}
 double highlightSpread(double m) noexcept {
     return mixed(80 * pi / 180, pi / 2, std::clamp((m - 96) / 96, 0.0, 1.0));
 }
 
-ResolvedGlass resolveRegular(double m, bool dark, double tint) noexcept {
+} // namespace
+
+ResolvedGlass resolveGlass(double width, double height, bool dark, double displayScale) noexcept {
+    const double m = std::max(0.0, std::min(width, height));
     const double t = std::clamp((m - 64) / 96, 0.0, 1.0);
     ResolvedGlass g;
     g.innerRefractionAmount = -std::min(m / 2, 60.0);
@@ -144,26 +140,32 @@ ResolvedGlass resolveRegular(double m, bool dark, double tint) noexcept {
     g.outerRefractionHeight = std::max(16.0, m / 5);
     g.outerRefractionDistance = -1;
     g.outerRefractionOpacity = 0.6;
-    g.blurRadius = 5;
+
+    // Ours: crisp over the bevel and ever softer behind it, until no line of text can be made out. UiUi's own blur has
+    // an edge where the lens ends, and large glass looks like a frame around a picture.
+    const double bevel = g.innerRefractionHeight / 20; // of a large sheet's
+    g.blurFillRadius = 5;
+    g.blurFillRimRadius = 1.4 * bevel;
+    g.blurFillDepth = std::min(44 * bevel, m / 2);
+    g.blurRadius = 3.9;
     g.blurDistance = -m / 2;
     g.blurDistance1 = -1;
-    g.blurOpacity0 = 0.8 * t;
-    g.blurOpacity1 = 0.4 * t;
-    g.blurOpacity2 = 0.5;
-    g.blurOpacity3 = 1;
-    g.blurFillRadius = 8;
-    const double fill = tinting(0.675, 0.9, 0.9, tint);
-    g.blurFillDarkenOpacity = dark ? fill : 0;
-    g.blurFillLightenOpacity = dark ? 0 : fill;
-    g.blurFillNormalOpacity = tint;
+    const auto atLeastRim = [&](double opacity) { return std::max(opacity, g.blurFillRimRadius / g.blurRadius); };
+    g.blurOpacity0 = atLeastRim(0.8 * t);
+    g.blurOpacity1 = g.blurOpacity2 = g.blurOpacity3 = atLeastRim(0.4 * t);
+
+    // Ours: clearer than UiUi's, which hides most of the backdrop's own light and color.
+    g.blurFillDarkenOpacity = dark ? 0.25 : 0;
+    g.blurFillLightenOpacity = dark ? 0 : 0.35;
+    g.blurFillNormalOpacity = 0.5;
     g.faceWhite = dark ? 1.125 : 1.03;
-    g.faceBlack = dark ? 0.125 : 0.4;
+    g.faceBlack = dark ? 0.125 : 0.14;
     g.faceSaturation = dark ? 1.3 : 1.2;
-    g.faceFillOpacity = dark ? tinting(0, 0, 0.5, tint) : tinting(0, 0.2, 0.5, tint);
-    g.faceFillWhite = dark ? tinting(0.125, 0, 0.125, tint) : 1;
+    g.faceFillOpacity = dark ? 0 : 0.02;
+    g.faceFillWhite = dark ? 0 : 1;
     g.faceOpacity = 1;
-    g.faceMaxLuminance =
-        dark ? mixed(0.6, tinting(0.45, 0.35, 0.35, tint), std::clamp((m - 64) / 40, 0.0, 1.0)) : 0.94;
+    g.faceMaxLuminance = dark ? 0.6 : 0.94;
+
     g.bleed = 0.35 * m;
     g.bleedBlurRadius = t > 0 ? std::min(0.35 * m, 160.0) : 0;
     g.bleedOpacity = (dark ? 0.8 : 0.5) * t;
@@ -184,48 +186,6 @@ ResolvedGlass resolveRegular(double m, bool dark, double tint) noexcept {
     g.lightingAmount = 0.4;
     g.lightingSpread = dark ? 5.0 * pi / 12.0 : 106.0 * pi / 180.0;
     g.highlightSpread = highlightSpread(m);
-    return g;
-}
-
-ResolvedGlass resolveClear(double m, double tint) noexcept {
-    ResolvedGlass g;
-    g.fixedBackdropScale = 0.5;
-    g.ringShadowMask = 0;
-    g.innerRefractionAmount = -std::min(0.65 * m, 60.0);
-    g.innerRefractionHeight = std::min(0.36 * m, 20.0);
-    g.outerRefractionAmount = 0.2 * m; // its opacity is zero in this recipe
-    g.outerRefractionHeight = 0.125 * m;
-    g.outerRefractionDistance = -1;
-    g.blurRadius = tinting(0, 0.75, 0.75, tint);
-    g.blurDistance = -m / 2;
-    g.blurDistance1 = -1;
-    g.blurOpacity0 = 1;
-    g.blurOpacity1 = 0.5;
-    g.blurOpacity2 = 0.5;
-    g.blurOpacity3 = 1;
-    if (tint > standardTintAmount) {
-        g.blurFillRadius = 8;
-        g.blurFillNormalOpacity = tinting(0, 0, 1, tint);
-    }
-    g.faceWhite = 1.08;
-    g.faceBlack = 0.125;
-    g.faceSaturation = 1.06;
-    g.faceOpacity = 1;
-    g.bleedDistance = 1;
-    g.bleedBlack = 0.75;
-    g.bleedSaturation = 1.2;
-    g.lightingAmount = 0.4;
-    g.lightingSpread = 5.0 * pi / 12.0;
-    g.highlightSpread = highlightSpread(m);
-    return g;
-}
-} // namespace
-
-double tintAmount(Profile p) noexcept { return p == Profile::clearLiquid ? 1.0 : p == Profile::focusedSheet ? 0.72 : 0.5; }
-
-ResolvedGlass resolveGlass(Profile p, double width, double height, bool dark, double displayScale) noexcept {
-    const double m = std::max(0.0, std::min(width, height));
-    auto g = p == Profile::clearLiquid ? resolveClear(m, tintAmount(p)) : resolveRegular(m, dark, tintAmount(p));
     // withPixelLengthLighting(): a one pixel contour just outside the outline.
     const double pixel = 1 / (displayScale > 0 ? displayScale : 1);
     g.lightingHeight = pixel < 0.5 ? 1.6 * pixel : pixel;
@@ -243,32 +203,18 @@ ResolvedGlass interpolateGlass(const ResolvedGlass& light, const ResolvedGlass& 
     static constexpr std::array fields{
         &G::gradientOvalization, &G::innerRefractionAmount, &G::innerRefractionHeight, &G::outerRefractionAmount,
         &G::outerRefractionHeight, &G::outerRefractionDistance, &G::outerRefractionOpacity, &G::blurRadius, &G::blurDistance,
-        &G::blurDistance1, &G::blurOpacity0, &G::blurOpacity1, &G::blurOpacity2, &G::blurOpacity3, &G::blurFillRadius,
+        &G::blurDistance1, &G::blurOpacity0, &G::blurOpacity1, &G::blurOpacity2, &G::blurOpacity3, &G::blurFillRadius, &G::blurFillRimRadius, &G::blurFillDepth,
         &G::blurFillDarkenOpacity, &G::blurFillLightenOpacity, &G::blurFillNormalOpacity, &G::faceWhite, &G::faceBlack,
         &G::faceSaturation, &G::faceFillOpacity, &G::faceFillWhite, &G::faceOpacity, &G::faceMaxLuminance, &G::bleed,
         &G::bleedBlurRadius, &G::bleedOpacity, &G::bleedDistance, &G::bleedWhite, &G::bleedBlack, &G::bleedSaturation,
         &G::bleedDarkenBlend, &G::ringShadowWidth, &G::ringShadowBlurRadius, &G::ringShadowOffset, &G::ringShadowOpacity,
         &G::ringShadowMask, &G::shadowOpacity, &G::shadowRadius, &G::shadowOffset, &G::lightingAmount, &G::lightingHeight, &G::lightingSpread, &G::lightingOffset,
-        &G::lightingColorBias, &G::highlightSpread, &G::aberrationAmount, &G::aberrationHeight, &G::aberrationAngle,
-        &G::fixedBackdropScale};
+        &G::lightingColorBias, &G::highlightSpread, &G::aberrationAmount, &G::aberrationHeight, &G::aberrationAngle};
     static_assert(sizeof(G) == fields.size() * sizeof(double)); // a new field must fade too
     G g;
     for (const auto field : fields)
         g.*field = mixed(light.*field, dark.*field, darkMix);
     return g;
-}
-
-double backdropScale(const ResolvedGlass& g) noexcept {
-    if (g.fixedBackdropScale > 0)
-        return g.fixedBackdropScale;
-    const double blur = g.blurRadius * g.blurOpacity0;
-    for (const double bucket : {0.125, 0.25}) {
-        const auto kept = [&](double radius) { return std::exp(-pi * pi * radius * radius * bucket * bucket * 0.25); };
-        if ((1 - g.faceFillOpacity) *
-                (g.blurFillNormalOpacity * kept(g.blurFillRadius) + (1 - g.blurFillNormalOpacity) * kept(blur)) <= 0.05)
-            return bucket;
-    }
-    return 0.5;
 }
 
 // GlassBackgroundRender.cpp: levels and saturation in Rec. 709 YCbCr, then a gray fill.
@@ -373,7 +319,7 @@ Lens makeLens(const Card& c, Profile profile, u64 palette, const Mapping& m, flo
 
     // The inner bend points into the card. Outer refraction and bleed leave it,
     // and finishBlock() shortens both to what this reserves.
-    const auto g = resolveGlass(profile, l.w / scale, l.h / scale, false, scale);
+    const auto g = resolveGlass(l.w / scale, l.h / scale, false, scale);
     const double outward = std::max(g.outerRefractionOpacity > 0 ? g.outerRefractionAmount : 0.0,
                                     g.bleedOpacity > 0 ? g.bleed : 0.0);
     if (g.shadowOpacity > 0) { // its falloff ends two radii out; light and dark differ in opacity alone
@@ -485,20 +431,13 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
         return Row{fade(light[0], dark[0]), fade(light[1], dark[1]), fade(light[2], dark[2]), fade(light[3], dark[3])};
     };
     const double scale = view.scale > 0 ? view.scale : 1;
-    const auto recipe = [&](bool dark) { return resolveGlass(l.profile, l.w / scale, l.h / scale, dark, scale); };
+    const auto recipe = [&](bool dark) { return resolveGlass(l.w / scale, l.h / scale, dark, scale); };
     const auto g = m == 0 ? recipe(false) : m == 1 ? recipe(true) : interpolateGlass(recipe(false), recipe(true), m);
     const auto f = [](double v) { return static_cast<float>(v); };
     const auto ox = static_cast<float>(paint.x0), oy = static_cast<float>(paint.y0);
     // Gaussian sigma of a radius in points: twice the radius, here in half-level texels.
     const double sigma = 2 * scale * 0.5;
     const double outward = l.refractionPx / scale;
-    // The capture scale IPR would pick, as the sharpness of LOD 0 in half-level texels.
-    // It comes in steps, so a fade goes between the squares of its two ends.
-    const auto sharpness = [&](const ResolvedGlass& of) {
-        const double capture = 0.5 / backdropScale(of);
-        return f(capture * capture);
-    };
-    const float capture = m == 0 || m == 1 ? sharpness(g) : fade(sharpness(recipe(false)), sharpness(recipe(true)));
 
     const double w = l.w / scale, h = l.h / scale;
     const auto light = withinReach(view.light, w, h);
@@ -527,7 +466,7 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
         b.v[b.faceMatrix + i] = face[i];
         b.v[b.bleedMatrix + i] = bleed[i];
     }
-    b.v[b.faceAndClamp] = {f(g.faceOpacity), f(g.faceMaxLuminance), capture, fade(1.0F, 18.0F / 255.0F)};
+    b.v[b.faceAndClamp] = {f(g.faceOpacity), f(g.faceMaxLuminance), 1.0F, fade(1.0F, 18.0F / 255.0F)};
     b.v[b.bleedParams] = {f(std::min(g.bleed, outward)), f(g.bleed), f(0.5 * g.bleedBlurRadius * sigma), f(g.bleedOpacity)};
     b.v[b.bleedBand] = {f(g.bleedDistance), 0.0F, f(g.bleedDarkenBlend), 0.0F};
     b.v[b.dispersion] = {f(g.aberrationAmount), f(g.aberrationHeight), 0.0F, 0.0F};
@@ -544,14 +483,14 @@ FinishBlock finishBlock(const Lens& l, Rect paint, Rect tile, const View& view, 
     // tint around the light and a faint wide shade behind the gleam.
     const float on = view.catchlight;
     const auto white = fadeRow({1.0F, 0.10F}, {0.92F, 0.08F});
-    const auto black = fadeRow({0.0F, 0.0F, 0.41F, 0.05F}, {});
+    const auto black = fadeRow({0.41F, 0.05F}, {});
     // Pixels of the display up to 1.5x, constant in points above.
     b.v[b.catchlight] = {on * white[0], on * white[1], 0.0F, f(std::max(1.0, scale / 1.5))};
     // The light stands this high over the glass. Its distance to the outline is what the
     // nearest point has, and every other point is dimmer for having more.
-    b.v[b.spot] = {light[0], light[1], f(std::clamp(0.8 * std::min(w, h), 20.0, 48.0)),
+    b.v[b.spot] = {light[0], light[1], f(std::clamp(1.25 * std::min(w, h), 36.0, 104.0)),
                    f(outlineDistance(light[0], light[1], w, h, l.radius / scale, l.power))};
-    b.v[b.contour] = {on * black[0], on * black[1], on * black[2], on * black[3]};
+    b.v[b.contour] = {f(g.blurFillRimRadius * sigma), f(g.blurFillDepth), on * black[0], on * black[1]};
     if (l.shadowPx > 0)
         b.v[b.dropShadow] = {f(g.shadowOffset), f(g.shadowRadius), f(shadowBlack * g.shadowOpacity)};
     return b;
@@ -587,22 +526,19 @@ float wallpaperShade(float brightness) noexcept {
     return brightness > shadeBright ? std::min(1 - shadeBright / brightness, shadeMost) : 0.0F;
 }
 
-const ToneBand& toneBand(std::span<const Profile> cards) noexcept {
-    return !cards.empty() && std::ranges::all_of(cards, [](Profile p) { return p == Profile::clearLiquid; }) ? clearBand : regularBand;
-}
-
-AdaptiveTone::Known AdaptiveTone::first(float luma, bool systemLight, const ToneBand& band) noexcept {
+AdaptiveTone::Known AdaptiveTone::first(float luma, ToneHome home) noexcept {
     luma = std::clamp(luma, 0.0F, 1.0F);
-    return {systemLight ? luma >= band.dark : luma > band.light, luma};
+    const auto band = toneBand(home);
+    return {home.light ? luma >= band.dark : luma > band.light, luma};
 }
 
-void AdaptiveTone::activate(bool systemLight, std::optional<Known> known, const ToneBand& band) noexcept {
+void AdaptiveTone::activate(ToneHome home, std::optional<Known> known) noexcept {
     if (active_)
         return;
     reset();
     active_ = true;
-    band_ = band;
-    light_ = system_ = systemLight;
+    home_ = home;
+    light_ = home.light;
     if (known) { // no fade: its first frame has it
         light_ = known->light;
         luma_ = known->luma;
@@ -620,9 +556,8 @@ void AdaptiveTone::turn(bool light, double now) noexcept {
 }
 
 bool AdaptiveTone::disagrees() const noexcept {
-    if (light_ != system_)
-        return light_ ? luma_ < band_.back : luma_ > band_.back;
-    return light_ ? luma_ < band_.dark : luma_ > band_.light;
+    const auto band = toneBand(home_);
+    return light_ ? luma_ < band.dark : luma_ > band.light;
 }
 
 AdaptiveTone::Change AdaptiveTone::sample(float luma, double now) noexcept {
@@ -631,7 +566,7 @@ AdaptiveTone::Change AdaptiveTone::sample(float luma, double now) noexcept {
     const float before = std::exchange(luma_, std::clamp(luma, 0.0F, 1.0F));
     // Foretold from another picture, like the empty screen a session starts with: between the thresholds that
     // would stay for good.
-    if (std::exchange(foretold_, false) && std::abs(luma_ - before) > kSameBackdrop && first(luma_, system_, band_).light != light_) {
+    if (std::exchange(foretold_, false) && std::abs(luma_ - before) > kSameBackdrop && first(luma_, home_).light != light_) {
         turn(!light_, now);
         return Change::flipped;
     }
@@ -661,12 +596,13 @@ AdaptiveTone::Change AdaptiveTone::settle(double now) noexcept {
     return Change::flipped;
 }
 
-AdaptiveTone::Change AdaptiveTone::follow(bool systemLight, double now) noexcept {
-    if (!active_ || std::exchange(system_, systemLight) == systemLight)
+AdaptiveTone::Change AdaptiveTone::follow(ToneHome home, double now) noexcept {
+    if (!active_ || std::exchange(home_, home) == home)
         return Change::none;
-    if (light_ == systemLight || (resolved_ && (luma_ < band_.dark || luma_ > band_.light)))
+    const bool light = resolved_ ? first(luma_, home).light : home.light;
+    if (light == light_)
         return Change::none;
-    turn(systemLight, now);
+    turn(light, now);
     return resolved_ ? Change::flipped : Change::none; // else the first sample tells
 }
 

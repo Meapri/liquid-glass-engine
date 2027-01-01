@@ -44,9 +44,9 @@
     </enum>
 
     <enum name="profile">
-      <entry name="clear_liquid" value="0" summary="icon pills, handles, thumbs (power 2, bevel 12dp, blur 0.08)"/>
-      <entry name="balanced_optical" value="1" summary="bar, menus, control center, OSD (power 4, bevel 20dp, blur 1.0)"/>
-      <entry name="focused_sheet" value="2" summary="settings, launcher, hub (power 4, bevel 20dp, blur 1.0)"/>
+      <entry name="clear_liquid" value="0" summary="icon pills, handles, thumbs; the same glass as the others"/>
+      <entry name="balanced_optical" value="1" summary="bar, menus, control center, OSD"/>
+      <entry name="focused_sheet" value="2" summary="settings, launcher, hub; the same glass as the others"/>
     </enum>
 
     <enum name="reason">
