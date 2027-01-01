@@ -19,7 +19,7 @@ namespace lumen::glass {
 namespace {
 constexpr std::array<GLenum, 5> caps{GL_SCISSOR_TEST, GL_BLEND, GL_STENCIL_TEST, GL_DEPTH_TEST, GL_CULL_FACE};
 
-std::string powerOf(u32 variant) { return "#define LG_POWER " + std::to_string(variant == 2 ? 0 : 2 * (variant + 1)) + "\n"; }
+std::string powerOf(u32 variant) { return "#define LG_POWER " + std::to_string(variant == 3 ? 3 : variant == 2 ? 0 : 2 * (variant + 1)) + "\n"; }
 
 void drainErrors() noexcept { // bounded: a lost context reports forever
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
@@ -195,7 +195,7 @@ Rect interiorRect(const FinishBlock& b, Rect paint) noexcept {
     const float scale = b.v[FinishBlock::frame][3];
     if (!(scale > 0.0F))
         return {};
-    const float r = std::min(shape1[0], std::min(shape0[2], shape0[3]));
+    const float r = std::min(shape1[0], std::min(shape0[2], shape0[3])) * (shape1[1] == 0.0F ? 1.516390F : 1.0F);
     float inset = r + 1.5F;
     if (refr[0] != 0.0F)
         inset = std::max(inset, std::max(0.0F, refr[1]) * scale + 1.5F);

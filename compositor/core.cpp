@@ -394,7 +394,7 @@ Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens& l) noexce
     return f;
 }
 
-u32 variantFor(const Lens& l) noexcept { return l.windowCorners ? 2 : l.power == 2.0F ? 0 : l.power == 4.0F ? 1 : 2; }
+u32 variantFor(const Lens& l) noexcept { return l.windowCorners ? 2 : l.power == 0.0F ? 3 : l.power == 2.0F ? 0 : l.power == 4.0F ? 1 : 2; }
 
 bool sameButLight(const FinishBlock& a, const FinishBlock& b) noexcept {
     auto c = b;

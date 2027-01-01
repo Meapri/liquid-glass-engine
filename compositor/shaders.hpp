@@ -135,7 +135,7 @@ void main() {
 }
 )";
 
-// LG_POWER 2, 4 or 0 (any): the corner norm of the card. LG_CUT 1: glass of a window, which ends where the window does.
+// LG_POWER 2, 4, 3 (continuous G2/G3 corner) or 0 (any): the corner norm of the card. LG_CUT 1: glass of a window, which ends where the window does.
 inline constexpr char finish[] = R"(
 precision highp float;
 uniform sampler2D fineLevel;
@@ -205,6 +205,60 @@ float cornerRadius(vec2 v) {
 #endif
 }
 
+#if LG_POWER == 3
+// IPR / Apple G2/G3 continuous corner (20 deg cubic-Bezier shoulders + 50 deg circular arc, E = 1.516390).
+const float kContE = 1.516390;
+const float kContInset = 0.516390;
+const float kContInvE = 1.0 / 1.516390;
+const float kContBlendScale = 1.0 / 0.516390;
+
+float contQuartic(float t) {
+    return (((-0.5398552 * t + 1.8142069) * t - 1.9336953) * t + 0.3369532) * t + 0.4460091;
+}
+
+float contCircOffset(vec2 u) {
+    vec2 local = max(kContE * u - kContInset, vec2(0.0));
+    return length(local) * kContInvE - kContInvE;
+}
+
+float contBoxValue(vec2 p, vec2 halfSize, float r) {
+    if (r <= 0.0) {
+        vec2 d = abs(p) - halfSize;
+        return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0);
+    }
+    vec2 blend = clamp((kContE - halfSize / r) * kContBlendScale, 0.0, 1.0);
+    float er = kContE * r;
+    vec2 q = abs(p) - halfSize + er;
+    if (min(q.x, q.y) <= 0.0)
+        return max(q.x, q.y) - er;
+    vec2 u = q / er;
+    float big = max(u.x, u.y);
+    float t = min(u.x, u.y) / max(big, kEps);
+    float invRho = 1.0 - t * t * contQuartic(t);
+    float val = length(u) - 1.0 / invRho;
+    float w = u.y > u.x ? blend.x : blend.y;
+    if (w > 0.0)
+        val = mix(val, contCircOffset(u), w);
+    return er * val;
+}
+
+float contDistanceGrad(vec2 p, vec2 halfSize, float r, out vec2 grad) {
+    float er = kContE * r;
+    vec2 q = abs(p) - halfSize + er;
+    if (r <= 0.0 || min(q.x, q.y) <= 0.0) {
+        grad = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+        return max(q.x, q.y) - er;
+    }
+    const float eps = 0.05;
+    vec2 ap = abs(p);
+    float d0 = contBoxValue(ap, halfSize, r);
+    float gx = (contBoxValue(ap + vec2(eps, 0.0), halfSize, r) - contBoxValue(ap - vec2(eps, 0.0), halfSize, r)) * (0.5 / eps);
+    float gy = (contBoxValue(ap + vec2(0.0, eps), halfSize, r) - contBoxValue(ap - vec2(0.0, eps), halfSize, r)) * (0.5 / eps);
+    float gl = max(length(vec2(gx, gy)), 0.5);
+    grad = vec2(gx, gy) / gl;
+    return d0 / gl;
+}
+#else
 // Length of v >= 0 in the card's corner norm, and its gradient.
 float lpNorm(vec2 v, out vec2 grad) {
 #if LG_POWER == 2
@@ -225,6 +279,7 @@ float lpNorm(vec2 v, out vec2 grad) {
     return s * big;
 #endif
 }
+#endif
 
 vec2 ovalizeNormal(vec2 px, vec2 grad) {
     vec2 halfSize = shape0.zw;
@@ -238,6 +293,10 @@ vec2 ovalizeNormal(vec2 px, vec2 grad) {
 float elementDistance(vec2 px) {
     vec2 halfSize = shape0.zw;
     float r = cornerRadius(px);
+#if LG_POWER == 3
+    vec2 grad;
+    return contDistanceGrad(px, halfSize, r, grad) / frame.w;
+#else
     vec2 q = abs(px) - halfSize + r;
     float d = max(q.x, q.y) - r;
     if (min(q.x, q.y) > 0.0) {
@@ -246,6 +305,7 @@ float elementDistance(vec2 px) {
         d *= inversesqrt(max(dot(grad, grad), 0.25));
     }
     return d / frame.w;
+#endif
 }
 
 // ---- Common.glsl ----------------------------------------------------------
@@ -548,6 +608,11 @@ void main() {
     vec2 v = p - shape0.xy;
     vec2 halfSize = shape0.zw;
     float r = cornerRadius(v);
+#if LG_POWER == 3
+    vec2 q = abs(v) - halfSize + kContE * r;
+    vec2 grad;
+    float dPx = contDistanceGrad(v, halfSize, r, grad);
+#else
     vec2 q = abs(v) - halfSize + r;
     vec2 grad = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
     float dPx = max(q.x, q.y) - r;
@@ -557,11 +622,13 @@ void main() {
         dPx *= slope;
         grad = normalize(grad);
     }
+#endif
     grad *= vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
 
     float dist = dPx / frame.w;
     float depth = -dist;
-    float fw = (abs(grad.x) + abs(grad.y)) / frame.w;
+    // Isotropic 1-pixel AA width: avoids the +41% L1 thickening/dimming kink on curves.
+    float fw = 1.0 / frame.w;
     vec2 invFineTex = aux.zw;
     vec2 sourceUV = (sourceMap.xy + p * sourceMap.zw) * invFineTex;
 

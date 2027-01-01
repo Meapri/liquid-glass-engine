@@ -100,7 +100,7 @@ enum class Result : u32 { ok, stale, invalid, unavailable, overBudget };
         if (!c.id || c.x < -limit || c.x > limit || c.y < -limit || c.y > limit ||
             c.w <= 0 || c.w > limit || c.h <= 0 || c.h > limit ||
             c.r < 0 || c.r > std::min(c.w, c.h) / 2 ||
-            c.power < 2 * unit || c.power > 8 * unit ||
+            (c.power != 0 && (c.power < 2 * unit || c.power > 8 * unit)) ||
             styleLow > static_cast<u32>(Style::darkInk) || invAlpha > 254u || (styleWord >> 16) != 0u)
             return Result::invalid;
         for (std::size_t j = 0; j < i; ++j)

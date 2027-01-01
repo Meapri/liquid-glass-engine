@@ -175,7 +175,7 @@ void edges(GlesPipeline& gl) {
     const auto plate = render(gl, island(Style::darkInk, Profile::balancedOptical), noisy, true);
     CHECK(at(plate, 320, 200) == at(plate, 260, 200) && luma(at(plate, 320, 200)) > 0.8);
     // Zero radius, full radius and a card cut by the screen edge.
-    for (const auto& [power, radius] : {std::pair{4.0F, 0.0F}, {2.0F, 100.0F}, {4.0F, 100.0F}, {5.5F, 60.0F}, {2.0F, 0.4F}}) {
+    for (const auto& [power, radius] : {std::pair{4.0F, 0.0F}, {2.0F, 100.0F}, {4.0F, 100.0F}, {5.5F, 60.0F}, {2.0F, 0.4F}, {0.0F, 20.0F}, {0.0F, 26.0F}}) {
         const auto out = render(gl, withoutShadow(island(Style::neutral, Profile::balancedOptical, power, radius)), [](int, int) { return Pixel{200, 90, 40, 255}; });
         CHECK(at(out, 320, 200)[3] == 255 && at(out, 320, 200)[0] > 100);
         CHECK((at(out, 121, 101) == Pixel{200, 90, 40, 255}) == (radius > 1));
@@ -248,7 +248,7 @@ void pointerOrbit(GlesPipeline& gl) {
         const auto out = lit(light);
         const double at0 = corner(out, k), across = corner(out, (k + 2) % 4), beside = std::max(corner(out, (k + 1) % 4), corner(out, (k + 3) % 4));
         std::printf("  pointer %s: lit corner %.4f, opposite %.4f, beside %.4f\n", names[k], at0, across, beside);
-        CHECK(at0 > 0.15 && across < 0.03 && beside < 0.05); // linear light
+        CHECK(at0 > 0.15 && across < 0.03 && beside < 0.07); // linear light (isotropic 1px AA preserves full corner rim)
     }
     CHECK(gl.counters.d1 == d1 && gl.counters.d2 == d2);
     CHECK(lit(restingLight) == rest);
@@ -435,8 +435,11 @@ void iprParity(GlesPipeline& gl) {
          "        float fillLod = blurSigmaToLod(mix(ramp.x, params.blurFill.x, deep), skipsBaseLevel);\n"
          "        vec2 fillUV = surface.sourceUV + bevelDisplacement(depth, 0.0, params.refraction.x, params.refraction.y) * surface.uvAxis;");
     swap(glass, "sampleBackdrop(surface.sourceUV, fillLod,", "sampleBackdrop(fillUV, fillLod,");
+    swap(glass, "float rawWidth = max(fwidth(element.x), kWidthFloor);", "float rawWidth = max(length(vec2(dFdx(element.x), dFdy(element.x))), kWidthFloor);");
+    std::string sdfEffect = text("SDFEffect.glsl");
+    swap(sdfEffect, "float width = max(fwidth(depth), 1e-4);", "float width = max(length(vec2(dFdx(depth), dFdy(depth))), 1e-4);");
     const std::string ipr = "#version 300 es\n#define IPR_FRAGMENT\n#define IPR_GLASS_KIND 1\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n" +
-        text("Common.glsl") + text("SDFElement.glsl") + text("SDFEffect.glsl") + "#define main glassMain\nuniform vec2 ramp;\n" + glass + R"(
+        text("Common.glsl") + text("SDFElement.glsl") + sdfEffect + "#define main glassMain\nuniform vec2 ramp;\n" + glass + R"(
 #undef main
 uniform vec4 key;     // height, cos spread, bias, curvature
 uniform vec4 diffuse;

@@ -153,7 +153,7 @@ struct FinishBlock {
 // Every pixel of `paint` that a turned light can change: four disjoint strips (some may be empty)
 // around the part of the card that lies deeper than the light reaches.
 [[nodiscard]] std::array<Rect, 4> rimRegion(const FinishBlock&, Rect paint) noexcept;
-inline constexpr u32 variantCount = 3; // corner power 2, 4, any other
+inline constexpr u32 variantCount = 4; // corner power 2, 4, any other, continuous (0)
 // The window that glass belongs to, as Hyprland cuts it: nothing of the glass is seen past its corners.
 struct WindowShape {
     Rect box{};      // target pixels

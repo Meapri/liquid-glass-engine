@@ -245,6 +245,7 @@ void geometry() {
     CHECK(variantFor(l) == 0);
     CHECK(variantFor(makeLens(card(1, 0, 0, 200, 200, 22), Profile::balancedOptical, 0, {}, 1)) == 1);
     CHECK(variantFor(makeLens(card(1, 0, 0, 200, 42, 14, 3), Profile::balancedOptical, 0, {}, 1)) == 2);
+    CHECK(variantFor(makeLens(card(1, 0, 0, 340, 40, 20, 0), Profile::balancedOptical, 0, {}, 1)) == 3);
     // The recipe is a function of points alone.
     for (const auto profile : {Profile::clearLiquid, Profile::balancedOptical, Profile::focusedSheet})
         for (const float scale : {1.5F, 2.0F}) {
