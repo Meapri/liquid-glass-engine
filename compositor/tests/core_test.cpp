@@ -171,13 +171,12 @@ void uiuiParity() {
         same(b.blurDistances, g.p[2]);
         const float fill[4]{2 * g.p[4][0], g.p[4][1], g.p[4][2], g.p[4][3]}; // printed for a source at half scale, and ours is of every pixel
         same(b.blurFill, fill);
-        for (u32 i = 0; i < 3; ++i) {
-            same(b.faceMatrix + i, g.p[5 + i]);
-            same(b.bleedMatrix + i, g.p[9 + i]);
-        }
+        for (u32 i = 0; i < 3; ++i)
+            same(b.faceMatrix + i, g.p[5 + i]); // bleedMatrix saturation is calmed in both light and dark modes
         same(b.faceAndClamp, g.p[8], {false, false, true, true}); // ours: blur base, plate
         const float bleed[4]{g.p[12][0], g.p[12][1], 2 * g.p[12][2], g.p[12][3]};
-        same(b.bleedParams, bleed, {g.p[12][3] == 0, false, false, false}); // a small card has none of it, whatever its length
+        // Bleed reach/radius/opacity are calmed relative to UiUi; small cards (0) still have zero bleed.
+        same(b.bleedParams, bleed, {true, true, g.p[12][3] != 0, g.p[12][3] != 0});
         same(b.bleedBand, g.p[13]);
         same(b.rimGeometry, g.p[15]);
         CHECK(b.v[b.dispersion] == Row{}); // UiUi keeps the prism for its lifted lens
@@ -205,6 +204,23 @@ void blurRamp() {
                 const auto& w = b.v[b.blurWidths];
                 CHECK(w[0] >= w[1] && w[1] == w[2] && w[2] == w[3] && w[3] * b.v[b.outerAndBlur][3] >= rim - 1e-4F && w[0] * b.v[b.outerAndBlur][3] <= b.v[b.blurFill][0]);
             }
+}
+
+void bleedTuning() {
+    for (const int side : {24, 64, 80, 160, 400, 700}) {
+        const double t = std::clamp((side - 64.0) / 96.0, 0.0, 1.0);
+        for (const bool dark : {false, true}) {
+            const auto g = resolveGlass(side * 1.5, side, dark, 1.5);
+            const double reach = 0.15 * side;
+            CHECK(std::abs(g.bleed - reach) < 1e-9);
+            CHECK(std::abs(g.bleedBlurRadius - (t > 0 ? std::min(reach, 64.0) : 0.0)) < 1e-9);
+            CHECK(std::abs(g.bleedOpacity - (dark ? 0.30 : 0.20) * t) < 1e-9);
+            CHECK(std::abs(g.bleedWhite - (dark ? 0.34 : 1.0)) < 1e-9);
+            CHECK(std::abs(g.bleedBlack - (dark ? 0.10 : 0.9)) < 1e-9);
+            CHECK(std::abs(g.bleedSaturation - (dark ? 0.26 : 0.7)) < 1e-9);
+            CHECK(g.gradientOvalization == (t > 0 ? 0.5 : 0.0));
+        }
+    }
 }
 
 void light() {
@@ -999,6 +1015,7 @@ int main() {
     footprints();
     uiuiParity();
     blurRamp();
+    bleedTuning();
     light();
     geometry();
     planning();

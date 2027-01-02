@@ -81,8 +81,8 @@ struct ResolvedGlass {
     double highlightSpread{};
     double aberrationAmount{}, aberrationHeight{}, aberrationAngle{};
 };
-// The one glass of every card, whatever its profile. Geometry, bleed, shadow and light are UiUi's Regular, number by number.
-// Ours are the blur, without a seam between rim and middle, and a face that lets more of the backdrop through.
+// The one glass of every card, whatever its profile. Geometry, shadow and light are UiUi's Regular, number by number.
+// Ours are the blur (without a seam between rim and middle), a clearer face, and a calmer edge bleed.
 // How dense all glass is: 0 clear, 0.5 as Apple has it, 1 tinted.
 inline constexpr double standardTint = 0.5;
 [[nodiscard]] constexpr bool validTint(double tint) noexcept { return tint >= 0 && tint <= 1; } // not NaN either

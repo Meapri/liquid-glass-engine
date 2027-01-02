@@ -173,14 +173,18 @@ ResolvedGlass resolveGlass(double width, double height, bool dark, double displa
     g.faceOpacity = 1;
     g.faceMaxLuminance = dark ? mixed(tinting(0.72, 0.6, 0.6, tint), tinting(0.72, 0.35, 0.35, tint), std::clamp((m - 64) / 40, 0.0, 1.0)) : 0.94;
 
-    g.bleed = 0.35 * m;
-    g.bleedBlurRadius = t > 0 ? std::min(0.35 * m, 160.0) : 0;
-    g.bleedOpacity = (dark ? 0.8 : 0.5) * t;
+    // Calm edge bleed for both light and dark glass relative to UiUi's 0.35*m / 160 pt /
+    // (0.5 light, 0.8 dark) opacity so vivid wallpaper beside a window doesn't wash a tinted
+    // band across the glass. Dark bleed white/saturation (0.34 / 0.26) match its compressed
+    // luma range so warm backdrops stay neutral smoked glass instead of muddy yellow/brown.
+    g.bleed = 0.15 * m;
+    g.bleedBlurRadius = t > 0 ? std::min(g.bleed, 64.0) : 0;
+    g.bleedOpacity = (dark ? 0.30 : 0.20) * t;
     g.gradientOvalization = g.bleedOpacity > 0 ? 0.5 : 0;
     g.bleedDistance = 1;
-    g.bleedWhite = dark ? 0.5 : 1;
-    g.bleedBlack = dark ? 0.125 : 0.9;
-    g.bleedSaturation = dark ? 1 : 1.2;
+    g.bleedWhite = dark ? 0.34 : 1;
+    g.bleedBlack = dark ? 0.10 : 0.9;
+    g.bleedSaturation = dark ? 0.26 : 0.7;
     g.bleedDarkenBlend = dark ? 0 : 1;
     g.ringShadowWidth = 4;
     g.ringShadowBlurRadius = 5;
@@ -389,6 +393,15 @@ Footprint lensFootprint(Rect paint, i32 width, i32 height, const Lens& l) noexce
     f.read = f.read.clip({b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad});
     constexpr auto down = [](i32 v) { return v & ~(tileGrid - 1); };
     // A large card reads far, and past the screen there is only its mirror image: no texture for more than a strip of it.
+    // Once a side already leaves the screen, snap it to the offscreen limit so scale animations reuse one tile.
+    if (f.tile.x0 < 0)
+        f.tile.x0 = -offscreen;
+    if (f.tile.y0 < 0)
+        f.tile.y0 = -offscreen;
+    if (f.tile.x1 > width)
+        f.tile.x1 = width + offscreen;
+    if (f.tile.y1 > height)
+        f.tile.y1 = height + offscreen;
     f.tile = f.tile.clip({-offscreen, -offscreen, width + offscreen, height + offscreen});
     f.tile = {down(f.tile.x0), down(f.tile.y0), down(f.tile.x1 + tileGrid - 1), down(f.tile.y1 + tileGrid - 1)};
     return f;
